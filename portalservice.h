@@ -34,6 +34,8 @@ struct PortalCard
     bool hidden = false;
 
     QString protoText() const { return Ports::protoLabel(proto); }
+    // 排序用的稳定键（与 portal.toml 里的 order 一致）："tcp/8088"
+    QString key() const { return QString("%1/%2").arg(protoText().toLower()).arg(int(port)); }
 };
 
 struct PortalMetrics

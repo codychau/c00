@@ -252,6 +252,8 @@ PortalPage::PortalPage(QWidget *parent)
 
     // 网页版：数据与这一页同源（同一个 PortalData），端口来自 portal.toml
     m_web = new PortalWebServer(&m_data, this);
+    // 网页版上拖动排序会写进 portal.toml：这一页跟着重排，别让两处顺序不一样
+    connect(m_web, &PortalWebServer::orderChanged, this, &PortalPage::refreshAll);
     if (m_data.store().webEnabled())
         m_web->start(m_data.store().webPort());   // 失败会自己重试，状态在 refreshWebUi 里说
 

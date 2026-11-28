@@ -52,6 +52,15 @@ bool PortalCardStore::load()
             }
         }
 
+        // 顺序：一层字符串数组，键是 "tcp/8088"
+        m_order.clear();
+        if (const toml::array *ord = tbl.get_as<toml::array>("order")) {
+            for (const auto &el : *ord) {
+                const QString key = QString::fromStdString(el.value_or(""));
+                if (!key.isEmpty() && !m_order.contains(key)) m_order << key;
+            }
+        }
+
         const toml::node *arrNode = tbl.get("card");
         if (!arrNode || !arrNode->is_array()) return true;
 
@@ -78,6 +87,7 @@ bool PortalCardStore::load()
             m_edits.append(e);
         }
     } catch (const toml::parse_error &) {
+        m_order.clear();
         // 文件坏了就当没有覆盖项：卡片退回自动扫描，不能让一个手滑的字符
         // 把整页变成"读不出配置"。
         m_edits.clear();
@@ -102,6 +112,12 @@ bool PortalCardStore::save() const
         if (!e.url.isEmpty()) t.emplace("url", e.url.toStdString());
         cards.push_back(std::move(t));
     }
+    if (!m_order.isEmpty()) {
+        toml::array ord;
+        for (const QString &k : m_order) ord.push_back(k.toStdString());
+        root.emplace("order", std::move(ord));
+    }
+
     toml::table web;
     web.emplace("enabled", m_webEnabled);
     web.emplace("port", int64_t(m_webPort));

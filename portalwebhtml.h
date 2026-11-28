@@ -1,0 +1,398 @@
+#ifndef PORTALWEBHTML_H
+#define PORTALWEBHTML_H
+
+// 网页版的整页（HTML + CSS + JS 都在这一份里）。
+//
+// 视觉与交互照搬原来那个 nginx 门户：深色渐变底、卡片顶部一道 accent 色、
+// 右上角抓手可拖动排序、状态圆点带呼吸。区别只有数据来源 —— 这里不再是
+// 写死的 SERVICES 数组，而是每 10 秒从 /api/state 拉一次扫描结果。
+//
+// 拖动排序落库：松手后把当前的 key 顺序 POST 到 /api/order，服务端写进
+// portal.toml 的 order。所以换浏览器、换设备看到的顺序是一致的（原来那个
+// 门户只能存在本机 localStorage 里）。
+//
+// 单独放一个头文件而不是塞进 portalwebserver.cpp：这一坨是"页面"，改样式
+// 时不该翻 C++ 的请求处理代码。
+namespace PortalWeb {
+
+inline const char *kHtml = R"HTML(<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>服务门户 · Service Portal</title>
+<style>
+  :root{
+    --bg:#0b1020; --panel:rgba(255,255,255,.045); --panel-brd:rgba(255,255,255,.10);
+    --text:#e7ecf5; --muted:#98a3b8; --line:rgba(255,255,255,.08);
+    --online:#2ee56b; --offline:#8c98ad;
+    --radius:16px;
+  }
+  *{box-sizing:border-box}
+  html,body{margin:0;padding:0}
+  body{
+    min-height:100vh; background:var(--bg); color:var(--text);
+    font-family:-apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Hiragino Sans GB","Microsoft YaHei",sans-serif;
+    -webkit-font-smoothing:antialiased; text-rendering:optimizeLegibility;
+    background-image:
+      radial-gradient(900px 520px at 12% -8%, rgba(96,120,255,.28), transparent 60%),
+      radial-gradient(760px 480px at 88% 0%, rgba(255,120,180,.20), transparent 60%),
+      radial-gradient(900px 600px at 50% 110%, rgba(46,229,107,.14), transparent 60%);
+    background-attachment:fixed;
+  }
+  .wrap{max-width:1180px;margin:0 auto;padding:28px 22px 56px}
+  header{display:flex;align-items:flex-end;justify-content:space-between;gap:16px;flex-wrap:wrap;margin-bottom:20px}
+  .brand{display:flex;align-items:center;gap:14px}
+  .logo{width:46px;height:46px;border-radius:13px;display:grid;place-items:center;
+        background:linear-gradient(140deg,#6a8dff,#b06bff 55%,#ff7ab6);box-shadow:0 10px 26px rgba(120,90,220,.35)}
+  .logo svg{width:24px;height:24px;fill:none;stroke:#fff;stroke-width:1.8;stroke-linecap:round}
+  h1{font-size:21px;margin:0;letter-spacing:.4px;font-weight:650}
+  .sub{font-size:12.5px;color:var(--muted);margin-top:3px}
+  .meta{display:flex;gap:12px;align-items:center;font-size:12.5px;color:var(--muted);flex-wrap:wrap}
+  .meta .clock{font-variant-numeric:tabular-nums;color:var(--text)}
+  .pill{padding:6px 11px;border-radius:999px;border:1px solid var(--panel-brd);background:var(--panel)}
+  button.pill{font:inherit;font-size:12.5px;color:var(--muted);cursor:pointer}
+  button.pill:hover{color:var(--text);border-color:rgba(255,255,255,.25)}
+  h2{font-size:13.5px;color:var(--muted);font-weight:600;margin:30px 0 12px;letter-spacing:.4px}
+  h2 .hint{font-weight:400;font-size:12px;opacity:.8;margin-left:8px}
+
+  /* 资源卡 */
+  .stats{display:grid;grid-template-columns:repeat(auto-fit,minmax(240px,1fr));gap:16px}
+  .metric{border:1px solid var(--panel-brd);border-radius:var(--radius);padding:16px;
+          background:linear-gradient(180deg,rgba(255,255,255,.055),rgba(255,255,255,.02))}
+  .metric .t{font-size:12.5px;color:var(--muted)}
+  .metric .v{font-size:30px;font-weight:650;margin:4px 0 8px;font-variant-numeric:tabular-nums}
+  .bar{height:7px;border-radius:999px;background:rgba(255,255,255,.09);overflow:hidden}
+  .bar i{display:block;height:100%;border-radius:999px;background:var(--accent,#6a8dff);transition:width .4s}
+  .bar.warn i{background:#ffb347}.bar.bad i{background:#f2555a}
+  .metric .d{font-size:12px;color:var(--muted);margin-top:9px;line-height:1.55;white-space:pre-line}
+
+  /* 服务卡片 */
+  .grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(252px,1fr));gap:16px}
+  .card{position:relative;overflow:hidden;border:1px solid var(--panel-brd);border-radius:var(--radius);
+        background:linear-gradient(180deg,rgba(255,255,255,.055),rgba(255,255,255,.02));
+        padding:16px 16px 14px;display:flex;flex-direction:column;gap:10px;
+        transition:transform .16s ease, border-color .16s ease, box-shadow .16s ease}
+  .card::before{content:"";position:absolute;inset:0 0 auto 0;height:3px;background:var(--accent,#6a8dff);opacity:.85}
+  .card:hover{transform:translateY(-3px);border-color:rgba(255,255,255,.22);box-shadow:0 18px 34px rgba(4,8,22,.55)}
+  .top{display:flex;align-items:center;gap:11px}
+  .icon{width:38px;height:38px;border-radius:11px;display:grid;place-items:center;flex:none;
+        background:color-mix(in srgb,var(--accent,#6a8dff) 22%,transparent);
+        border:1px solid color-mix(in srgb,var(--accent) 35%,transparent)}
+  .icon svg{width:20px;height:20px;fill:none;stroke:var(--accent,#6a8dff);stroke-width:1.7;
+            stroke-linecap:round;stroke-linejoin:round}
+  .name{font-size:15px;font-weight:620;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+  .port{margin-left:auto;flex:none;font-size:11.5px;color:var(--muted);font-variant-numeric:tabular-nums;
+        border:1px solid var(--line);padding:3px 7px;border-radius:8px;background:rgba(0,0,0,.22)}
+  .desc{font-size:12.5px;color:var(--muted);line-height:1.55;min-height:34px;
+        display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden}
+  .meta2{font-size:11.5px;color:var(--muted);font-variant-numeric:tabular-nums;
+         white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+  .row{display:flex;align-items:center;gap:10px;margin-top:auto}
+  .status{display:flex;align-items:center;gap:7px;font-size:12px;color:var(--muted);white-space:nowrap}
+  .dot{width:8px;height:8px;border-radius:50%;background:var(--offline)}
+  .dot.on{background:var(--online);animation:pulse 2.6s ease-out infinite}
+  @keyframes pulse{0%{box-shadow:0 0 0 0 rgba(46,229,107,.45)}
+                   70%{box-shadow:0 0 0 8px rgba(46,229,107,0)}100%{box-shadow:0 0 0 0 rgba(46,229,107,0)}}
+  .acts{margin-left:auto;display:flex;gap:8px;flex-wrap:wrap;justify-content:flex-end}
+  .btn{display:inline-flex;align-items:center;gap:6px;font-size:12.5px;font-weight:600;text-decoration:none;
+       color:#0b1020;background:var(--accent,#6a8dff);padding:6px 11px;border-radius:9px;border:0;cursor:pointer;
+       transition:filter .15s ease}
+  .btn:hover{filter:brightness(1.12)}
+  .ghost{background:transparent;color:var(--muted);border:1px solid var(--line);font-weight:500;
+         padding:6px 10px;border-radius:9px;cursor:pointer;font-size:12.5px}
+  .ghost:hover{color:var(--text);border-color:rgba(255,255,255,.25)}
+  .btn[disabled],.btn.disabled{opacity:.45;cursor:not-allowed;filter:none}
+
+  /* 拖动排序：抓手在卡片右上角 */
+  .grip{margin-left:2px;flex:none;width:15px;height:26px;display:grid;place-items:center;
+        color:var(--muted);opacity:.32;cursor:grab;touch-action:none;user-select:none}
+  .grip svg{width:11px;height:15px;fill:currentColor;stroke:none}
+  .card:hover .grip{opacity:.9}
+  .grip:active{cursor:grabbing}
+  body.dragging-on{user-select:none}
+  .card.dragging{opacity:.4;transform:none;border-style:dashed;box-shadow:none}
+  .drag-ghost{position:fixed;z-index:60;pointer-events:none;margin:0;opacity:.96;transition:none;
+              border-color:color-mix(in srgb,var(--accent,#6a8dff) 60%,transparent);
+              box-shadow:0 24px 50px rgba(4,8,22,.6);transform:rotate(.7deg) scale(1.02)}
+  .card.drop-before{box-shadow:-9px 0 0 -3px var(--accent,#6a8dff)}
+  .card.drop-after{box-shadow:9px 0 0 -3px var(--accent,#6a8dff)}
+  .grid.drop-in{outline:2px dashed rgba(255,255,255,.3);outline-offset:8px;border-radius:18px}
+
+  /* 表格 */
+  table{width:100%;border-collapse:collapse;font-size:12.5px}
+  th,td{text-align:left;padding:9px 10px;border-bottom:1px solid var(--line)}
+  th{color:var(--muted);font-weight:600;font-size:11.5px;letter-spacing:.3px}
+  td{font-variant-numeric:tabular-nums}
+  td.p{color:#7fd1ff;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;white-space:nowrap}
+  td.note{color:var(--muted)}
+  footer{margin-top:26px;font-size:12px;color:var(--muted);display:flex;justify-content:space-between;
+         gap:12px;flex-wrap:wrap}
+  .toast{position:fixed;left:50%;bottom:26px;transform:translateX(-50%) translateY(14px);opacity:0;
+         background:rgba(20,26,44,.92);border:1px solid var(--panel-brd);color:var(--text);
+         padding:10px 16px;border-radius:11px;font-size:12.5px;transition:opacity .18s ease,transform .18s ease;
+         pointer-events:none;z-index:80}
+  .toast.show{opacity:1;transform:translateX(-50%) translateY(0)}
+  .empty{color:var(--muted);padding:18px 0}
+  @media (prefers-reduced-motion:reduce){.card{transition:none}.dot.on{animation:none}.drag-ghost{transform:none}}
+</style>
+</head>
+<body>
+<div class="wrap">
+  <header>
+    <div class="brand">
+      <div class="logo" aria-hidden="true">
+        <svg viewBox="0 0 24 24"><path d="M4 6h16M4 12h16M4 18h10"/><circle cx="19" cy="18" r="2.4"/></svg>
+      </div>
+      <div>
+        <h1>服务门户</h1>
+        <div class="sub" id="sub">扫描本机监听端口</div>
+      </div>
+    </div>
+    <div class="meta">
+      <span class="clock" id="clock">--:--:--</span>
+      <span class="pill" id="count">—</span>
+      <button class="pill" id="resetOrder" title="把卡片顺序恢复成默认（在跑的在前、按端口号）">恢复默认顺序</button>
+    </div>
+  </header>
+
+  <section class="stats" id="stats"></section>
+
+  <h2>服务入口 <span class="hint">按住卡片右上角的抓手可以拖动排序，顺序保存在工具箱里（换浏览器也一样）</span></h2>
+  <section class="grid" id="grid"><div class="empty">加载中…</div></section>
+
+  <h2>端口速查表</h2>
+  <section><table id="notes"><tr><th>端口</th><th>用途</th><th>说明</th></tr></table></section>
+
+  <footer>
+    <span>工具箱自带的服务门户 · 只读（不启停、不改任何服务）</span>
+    <span>数据每 10 秒刷新</span>
+  </footer>
+</div>
+<div class="toast" id="toast"></div>
+
+<script>
+const ACCENTS = ['#6a8dff','#a98bff','#7fd1ff','#ffd166','#f2836b','#8ce8c1','#ff7ab6','#5ec8ff'];
+const ICON_WEB = '<path d="M12 3a9 9 0 1 0 0 18a9 9 0 0 0 0-18Z"/><path d="M3.6 9h16.8M3.6 15h16.8"/><path d="M12 3c2.4 2.4 3.6 5.4 3.6 9s-1.2 6.6-3.6 9c-2.4-2.4-3.6-5.4-3.6-9S9.6 5.4 12 3Z"/>';
+const ICON_PLUG = '<path d="M9 3v5M15 3v5"/><path d="M6 8h12v3a6 6 0 0 1-6 6a6 6 0 0 1-6-6V8Z"/><path d="M12 17v4"/>';
+const GRIP = '<span class="grip" title="按住拖动可挪位置，顺序存在工具箱里" aria-label="拖动排序"><svg viewBox="0 0 12 16"><circle cx="4" cy="3.2" r="1.25"/><circle cx="8" cy="3.2" r="1.25"/><circle cx="4" cy="8" r="1.25"/><circle cx="8" cy="8" r="1.25"/><circle cx="4" cy="12.8" r="1.25"/><circle cx="8" cy="12.8" r="1.25"/></svg></span>';
+
+let state = null;
+let dragging = false;
+let lastOrder = [];
+
+function esc(s){return String(s===undefined||s===null?'':s).replace(/[&<>"']/g,function(c){
+  return {'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c];});}
+function accentFor(key){
+  let h = 0;
+  for (let i=0;i<key.length;i++) h = (h*31 + key.charCodeAt(i)) >>> 0;
+  return ACCENTS[h % ACCENTS.length];
+}
+function pctClass(p){return p>=90?'bad':(p>=75?'warn':'');}
+function toast(msg){
+  const t = document.getElementById('toast');
+  t.textContent = msg; t.classList.add('show');
+  clearTimeout(t._h); t._h = setTimeout(function(){ t.classList.remove('show'); }, 1800);
+}
+function copyText(text){
+  if (navigator.clipboard && window.isSecureContext){
+    navigator.clipboard.writeText(text).then(function(){ toast('已复制：' + text); },
+                                            function(){ fallback(); });
+  } else { fallback(); }
+  function fallback(){
+    const ta = document.createElement('textarea');
+    ta.value = text; ta.style.position = 'fixed'; ta.style.opacity = '0';
+    document.body.appendChild(ta); ta.select();
+    try { document.execCommand('copy'); toast('已复制：' + text); }
+    catch (e) { toast('复制失败，请手动选中地址'); }
+    ta.remove();
+  }
+}
+
+function metricCard(t, v, d, pct){
+  const bar = (pct >= 0) ? '<div class="bar ' + pctClass(pct) + '"><i style="width:' +
+                            Math.min(100, Math.max(0, pct)) + '%"></i></div>' : '';
+  return '<div class="metric" style="--accent:' + (pct >= 90 ? '#f2555a' : (pct >= 75 ? '#ffb347' : '#6a8dff')) + '">' +
+         '<div class="t">' + esc(t) + '</div><div class="v">' + esc(v) + '</div>' + bar +
+         '<div class="d">' + esc(d) + '</div></div>';
+}
+
+function cardHtml(c){
+  const key = c.proto.toLowerCase() + '/' + c.port;
+  const accent = accentFor(key);
+  const open = c.web
+    ? '<a class="btn" href="' + esc(c.url) + '" target="_blank" rel="noopener">打开</a>'
+    : '<span class="btn disabled" title="端口表里这个不是网页服务">打开</span>';
+  const meta = c.listening ? ((c.process || '归属未知') + ' · ' + (c.binds || '-'))
+                           : '没有在监听（手动卡片）';
+  return '<article class="card" data-key="' + esc(key) + '" style="--accent:' + accent + '">' +
+    '<div class="top">' +
+      '<div class="icon"><svg viewBox="0 0 24 24">' + (c.web ? ICON_WEB : ICON_PLUG) + '</svg></div>' +
+      '<div class="name" title="' + esc(c.name) + '">' + esc(c.name) + '</div>' +
+      '<span class="port">' + esc(c.proto) + ' ' + c.port + '</span>' + GRIP +
+    '</div>' +
+    '<div class="desc" title="' + esc(c.note) + '">' + esc(c.note) + '</div>' +
+    '<div class="meta2" title="' + esc(meta) + '">' + esc(meta) + '</div>' +
+    '<div class="row">' +
+      '<span class="status"><i class="dot ' + (c.listening ? 'on' : '') + '"></i>' +
+        (c.listening ? '监听中' : '未监听') + '</span>' +
+      '<span class="acts"><button class="ghost" data-copy="' + esc(c.url) + '">复制</button>' + open + '</span>' +
+    '</div>' +
+  '</article>';
+}
+
+function render(s){
+  state = s;
+  document.getElementById('sub').textContent =
+    '扫描本机监听端口 · ' + s.host + ':' + s.port;
+  document.getElementById('count').textContent = (s.cards || []).length + ' 个服务';
+
+  const m = s.metrics || {}, cpu = m.cpu || {}, mem = m.mem || {}, vols = m.vols || [];
+  const top = vols[0];
+  document.getElementById('stats').innerHTML =
+      metricCard('CPU 占用', cpu.valid ? (cpu.pct + '%') : '—',
+                 (cpu.cores || '?') + ' 核　负载 ' + (cpu.load || '—'), cpu.valid ? cpu.pct : -1)
+    + metricCard('内存', (typeof mem.pct === 'number') ? (mem.pct + '%') : '—',
+                 '已用 ' + (mem.usedText || '—') + ' / ' + (mem.totalText || '—'),
+                 (typeof mem.pct === 'number') ? mem.pct : -1)
+    + metricCard('磁盘（最满的卷）', top ? (top.pct + '%') : '—',
+                 vols.slice(0,3).map(function(v){ return v.mount + '  ' + v.pct + '%'; }).join('\n') ||
+                 '没有找到块设备挂载点', top ? top.pct : -1);
+
+  const cards = s.cards || [];
+  const grid = document.getElementById('grid');
+  grid.innerHTML = cards.length ? cards.map(cardHtml).join('')
+                                : '<div class="empty">没有可显示的端口</div>';
+
+  const rows = ['<tr><th>端口</th><th>用途</th><th>说明</th></tr>'];
+  (s.notes || []).forEach(function(n){
+    rows.push('<tr><td class="p">' + esc(n.port) + '</td><td>' + esc(n.name) +
+              '</td><td class="note">' + esc(n.detail) + '</td></tr>');
+  });
+  document.getElementById('notes').innerHTML = rows.join('');
+  lastOrder = cards.map(function(c){ return c.proto.toLowerCase() + '/' + c.port; });
+}
+
+async function saveOrder(){
+  const keys = Array.from(document.querySelectorAll('#grid .card'))
+    .map(function(el){ return el.getAttribute('data-key'); });
+  try{
+    const r = await fetch('api/order', {
+      method:'POST', headers:{'Content-Type':'application/json'},
+      body: JSON.stringify({ order: keys })
+    });
+    if (!r.ok) throw new Error('HTTP ' + r.status);
+    lastOrder = keys;
+    toast('顺序已保存（换浏览器也一样）');
+  }catch(err){
+    toast('顺序没保存成功：' + err.message + '（页面刷新后会回到原顺序）');
+  }
+}
+
+async function load(){
+  if (dragging) { setTimeout(load, 1000); return; }
+  try{
+    const r = await fetch('api/state', {cache:'no-store'});
+    if (!r.ok) throw new Error('HTTP ' + r.status);
+    render(await r.json());
+  }catch(err){
+    document.getElementById('sub').textContent = '刷新失败：' + err.message + '（会自动重试）';
+  }
+  setTimeout(load, 10000);
+}
+
+document.addEventListener('click', function(e){
+  const b = e.target.closest('[data-copy]');
+  if (b) copyText(b.getAttribute('data-copy'));
+});
+document.getElementById('resetOrder').addEventListener('click', async function(){
+  document.querySelectorAll('#grid .card').forEach(function(el){ el.remove(); });
+  try{
+    const r = await fetch('api/order', {method:'POST', headers:{'Content-Type':'application/json'},
+                                        body: JSON.stringify({ order: [] })});
+    if (!r.ok) throw new Error('HTTP ' + r.status);
+    toast('已恢复默认顺序');
+    await load();
+  }catch(err){ toast('恢复失败：' + err.message); await load(); }
+});
+
+/* ── 拖动排序：Pointer Events（鼠标/触屏同一套），松手后 POST 顺序 ── */
+function clearMarks(){
+  document.querySelectorAll('.drop-before,.drop-after,.drop-in').forEach(function(el){
+    el.classList.remove('drop-before','drop-after','drop-in');
+  });
+}
+let dg = null;
+document.addEventListener('pointerdown', function(e){
+  const grip = e.target.closest('.grip');
+  if (!grip) return;
+  const card = grip.closest('.card');
+  if (!card) return;
+  e.preventDefault();
+  dragging = true;
+  const r = card.getBoundingClientRect();
+  const ghost = card.cloneNode(true);
+  ghost.querySelectorAll('[id]').forEach(function(el){ el.removeAttribute('id'); });
+  ghost.classList.add('drag-ghost');
+  ghost.style.cssText += ';width:' + r.width + 'px;height:' + r.height + 'px;left:' + r.left + 'px;top:' + r.top + 'px';
+  document.body.appendChild(ghost);
+  card.classList.add('dragging');
+  document.body.classList.add('dragging-on');
+  dg = { card: card, ghost: ghost, dx: e.clientX - r.left, dy: e.clientY - r.top, target: null };
+});
+document.addEventListener('pointermove', function(e){
+  if (!dg) return;
+  dg.ghost.style.left = (e.clientX - dg.dx) + 'px';
+  dg.ghost.style.top  = (e.clientY - dg.dy) + 'px';
+  clearMarks();
+  dg.target = null;
+  const under = document.elementsFromPoint(e.clientX, e.clientY);
+  const other = under.find(function(el){
+    return el.classList && el.classList.contains('card') && el !== dg.card && el.parentElement;
+  });
+  const overSelf = under.some(function(el){ return el === dg.card || (el.closest && el.closest('.card') === dg.card); });
+  if (other){
+    const rr = other.getBoundingClientRect();
+    const before = (e.clientX - rr.left) < rr.width / 2;
+    other.classList.add(before ? 'drop-before' : 'drop-after');
+    dg.target = { ref: other, before: before };
+  } else if (!overSelf){
+    const g = under.find(function(el){ return el.id === 'grid'; });
+    if (g){ g.classList.add('drop-in'); dg.target = { ref: null, before: true }; }
+  }
+});
+function endDrag(commit){
+  if (!dg) return;
+  const wasDragging = dg;
+  clearMarks();
+  wasDragging.card.classList.remove('dragging');
+  wasDragging.ghost.remove();
+  document.body.classList.remove('dragging-on');
+  dg = null;
+  dragging = false;
+  if (commit && wasDragging.target){
+    const grid = document.getElementById('grid');
+    if (wasDragging.target.ref) grid.insertBefore(wasDragging.card,
+        wasDragging.target.before ? wasDragging.target.ref : wasDragging.target.ref.nextSibling);
+    else grid.appendChild(wasDragging.card);
+    saveOrder();
+  }
+}
+document.addEventListener('pointerup', function(){ endDrag(true); });
+document.addEventListener('pointercancel', function(){ endDrag(false); });
+window.addEventListener('blur', function(){ endDrag(false); });
+
+setInterval(function(){
+  const d = new Date();
+  const p = function(n){ return String(n).padStart(2,'0'); };
+  document.getElementById('clock').textContent = p(d.getHours()) + ':' + p(d.getMinutes()) + ':' + p(d.getSeconds());
+}, 1000);
+
+load();
+</script>
+</body>
+</html>)HTML";
+
+} // namespace PortalWeb
+
+#endif // PORTALWEBHTML_H

@@ -24,6 +24,9 @@
 //      manual = false
 //      url = ""
 //
+//  网页版拖动卡片后的顺序也记在这里（顶层 `order`，键是 "tcp/8088" 这种）：
+//      order = ["tcp/63569", "tcp/8088"]
+//
 //  同一份文件里还有网页版的两个设置（`[web]`）：
 //      [web]
 //      enabled = true
@@ -59,6 +62,10 @@ public:
     quint16 webPort() const { return m_webPort; }
     void    setWeb(bool enabled, quint16 port) { m_webEnabled = enabled; m_webPort = port ? port : 8088; }
 
+    // 卡片顺序（拖动排序的结果）。空 = 用默认顺序（在监听的在前面，按端口号）。
+    const QStringList &order() const { return m_order; }
+    void setOrder(const QStringList &order) { m_order = order; }
+
     const PortalCardEdit *find(quint16 port, Ports::Proto proto) const;
     void upsert(const PortalCardEdit &edit);      // 同端口覆盖，否则追加
     void remove(quint16 port, Ports::Proto proto);
@@ -68,6 +75,7 @@ private:
     QVector<PortalCardEdit> m_edits;
     bool    m_webEnabled = true;
     quint16 m_webPort = 8088;
+    QStringList m_order;
 };
 
 #endif // PORTALCONFIG_H

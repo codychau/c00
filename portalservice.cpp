@@ -10,6 +10,7 @@
 #include <QStorageInfo>
 
 #include <algorithm>
+#include <climits>
 
 PortalData::PortalData(const QString &configPath)
     : m_store(configPath)
@@ -92,11 +93,30 @@ void PortalData::refresh(bool includeUdp)
         m_cards << c;
     }
 
-    std::sort(m_cards.begin(), m_cards.end(), [](const PortalCard &a, const PortalCard &b) {
+    // 默认顺序：在跑的排前面，然后按协议、端口号。
+    auto defaultLess = [](const PortalCard &a, const PortalCard &b) {
         if (a.listening != b.listening) return a.listening;   // 在跑的排前面
         if (a.proto != b.proto) return int(a.proto) < int(b.proto);
         return a.port < b.port;
-    });
+    };
+
+    // 用户在网页版上拖动过就按那份顺序（存在 portal.toml 的 order 里）。
+    // 没出现在 order 里的卡片（新开的端口、新加的手动卡）排在后面，仍按默认序 ——
+    // 这样"拖动过的位置"不会被一次扫描结果打乱，新东西也不会插到中间。
+    const QStringList order = m_store.order();
+    if (order.isEmpty()) {
+        std::stable_sort(m_cards.begin(), m_cards.end(), defaultLess);
+    } else {
+        QHash<QString, int> rank;
+        for (int i = 0; i < order.size(); ++i) rank.insert(order.at(i), i);
+        std::stable_sort(m_cards.begin(), m_cards.end(),
+                         [&](const PortalCard &a, const PortalCard &b) {
+                             const int ra = rank.value(a.key(), INT_MAX);
+                             const int rb = rank.value(b.key(), INT_MAX);
+                             if (ra != rb) return ra < rb;
+                             return defaultLess(a, b);
+                         });
+    }
 }
 
 PortalMetrics PortalData::sampleMetrics()

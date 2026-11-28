@@ -43,12 +43,16 @@ A Qt6 desktop tool for Linux, for driving the various jobs a home server has to 
   - **Edit cards** — rename, add a note, hide ports you do not care about, or write a card by hand for something that is not listening (a stopped service, an external link). Stored in `~/.config/ServerToolbox/portal.toml` (inside the container that is the host's `c00-app/config`)
   - **Resource cards** — CPU (interval usage from two `/proc/stat` samples), memory (`MemAvailable`), the fullest disk volume (one entry per block device)
   - **Port lookup table** — the portal's port → purpose table plus the extra rows this machine needs (22 / 111 / 6801 / 33901-33903)
-  - **Web version (8088)** — the same data layer in a browser: the toolbox serves HTTP itself, default
-    `http://<host IP>:8088`, with no nginx and no static files; the page polls `/api/state` every 10 s.
-    Read-only routes: `/`, `/api/state`, `/healthz`. If 8088 is taken (say the old nginx portal is still
-    running) it does not pretend to start: the desktop page says why and retries every 5 s, and the
-    "stop the nginx portal" button stops and removes the host pod `portal` (a confirmation dialog lists
-    the exact commands). The port lives under `[web]` in `~/.config/ServerToolbox/portal.toml`.
+  - **Web version (8088)** — the same data layer in a browser, styled and behaving like the old nginx
+    portal: dark gradient background, an accent stripe on top of each card, breathing status dots, and a
+    grip in the top-right corner for **drag-to-reorder** (saved on drop, plus a "restore default order"
+    button). The toolbox serves HTTP itself, default `http://<host IP>:8088`, with no nginx and no static
+    files; the page polls `/api/state` every 10 s. The order is POSTed to `/api/order` and stored in
+    `portal.toml` under `order`, so every browser and device sees the same order (the old version could
+    only keep it in local storage). If 8088 is taken (say the old nginx portal is still running) it does
+    not pretend to start: the desktop page says why and retries every 5 s, and the "stop the nginx
+    portal" button stops and removes the host pod `portal`. The port lives under `[web]` in
+    `~/.config/ServerToolbox/portal.toml`.
 - **📋 Logs** — application logs plus system log viewing
 - **📂 File mounting** — mount management for disk devices
 - **📁 NAS** — pick partitions and drag lines between them: mdadm builds a RAID exported as iSCSI, mergerfs merges several partitions into one directory, or the mirror keeps two copies and exports via SMB

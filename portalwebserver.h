@@ -38,6 +38,10 @@ public:
     int servedRequests() const { return m_served; }
     QString lastRequestAt() const { return m_lastRequestAt; }
 
+signals:
+    // 网页版改了卡片顺序（已写进 portal.toml）—— 桌面页据此重排
+    void orderChanged();
+
 private:
     void onNewConnection();
     void handleRequest(QTcpSocket *sock, const QByteArray &head);
