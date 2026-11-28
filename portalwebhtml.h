@@ -4,8 +4,10 @@
 // 网页版的整页（HTML + CSS + JS 都在这一份里）。
 //
 // 视觉与交互照搬原来那个 nginx 门户：深色渐变底、卡片顶部一道 accent 色、
-// 右上角抓手可拖动排序、状态圆点带呼吸。区别只有数据来源 —— 这里不再是
-// 写死的 SERVICES 数组，而是每 10 秒从 /api/state 拉一次扫描结果。
+// 右上角抓手可拖动排序、状态圆点带呼吸。区别只有两处：
+//   · 数据来自 /api/state 的扫描结果，不是写死的 SERVICES 数组；
+//   · 性能卡（CPU/内存/磁盘）和服务卡在**同一个网格**里，一起拖 —— 可以把
+//     CPU 那张拖到某个服务卡片后面，也可以只调服务卡之间的顺序。
 //
 // 拖动排序落库：松手后把当前的 key 顺序 POST 到 /api/order，服务端写进
 // portal.toml 的 order。所以换浏览器、换设备看到的顺序是一致的（原来那个
@@ -56,18 +58,7 @@ inline const char *kHtml = R"HTML(<!doctype html>
   h2{font-size:13.5px;color:var(--muted);font-weight:600;margin:30px 0 12px;letter-spacing:.4px}
   h2 .hint{font-weight:400;font-size:12px;opacity:.8;margin-left:8px}
 
-  /* 资源卡 */
-  .stats{display:grid;grid-template-columns:repeat(auto-fit,minmax(240px,1fr));gap:16px}
-  .metric{border:1px solid var(--panel-brd);border-radius:var(--radius);padding:16px;
-          background:linear-gradient(180deg,rgba(255,255,255,.055),rgba(255,255,255,.02))}
-  .metric .t{font-size:12.5px;color:var(--muted)}
-  .metric .v{font-size:30px;font-weight:650;margin:4px 0 8px;font-variant-numeric:tabular-nums}
-  .bar{height:7px;border-radius:999px;background:rgba(255,255,255,.09);overflow:hidden}
-  .bar i{display:block;height:100%;border-radius:999px;background:var(--accent,#6a8dff);transition:width .4s}
-  .bar.warn i{background:#ffb347}.bar.bad i{background:#f2555a}
-  .metric .d{font-size:12px;color:var(--muted);margin-top:9px;line-height:1.55;white-space:pre-line}
-
-  /* 服务卡片 */
+  /* 统一网格：性能卡与服务卡一起排、一起拖 */
   .grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(252px,1fr));gap:16px}
   .card{position:relative;overflow:hidden;border:1px solid var(--panel-brd);border-radius:var(--radius);
         background:linear-gradient(180deg,rgba(255,255,255,.055),rgba(255,255,255,.02));
@@ -103,6 +94,17 @@ inline const char *kHtml = R"HTML(<!doctype html>
          padding:6px 10px;border-radius:9px;cursor:pointer;font-size:12.5px}
   .ghost:hover{color:var(--text);border-color:rgba(255,255,255,.25)}
   .btn[disabled],.btn.disabled{opacity:.45;cursor:not-allowed;filter:none}
+
+  /* 性能卡：同一个 .card，只是把大数字放进来 */
+  .metric .v{font-size:30px;font-weight:650;margin:-2px 0 0;font-variant-numeric:tabular-nums;
+             letter-spacing:.5px}
+  .metric .bar{height:7px;border-radius:999px;background:rgba(255,255,255,.09);overflow:hidden}
+  .metric .bar i{display:block;height:100%;border-radius:999px;background:var(--accent,#6a8dff);
+                 transition:width .4s}
+  .metric .bar.warn i{background:#ffb347}
+  .metric .bar.bad i{background:#f2555a}
+  .metric .detail{font-size:12px;color:var(--muted);line-height:1.55;white-space:pre-line;
+                  min-height:32px}
 
   /* 拖动排序：抓手在卡片右上角 */
   .grip{margin-left:2px;flex:none;width:15px;height:26px;display:grid;place-items:center;
@@ -152,13 +154,11 @@ inline const char *kHtml = R"HTML(<!doctype html>
     <div class="meta">
       <span class="clock" id="clock">--:--:--</span>
       <span class="pill" id="count">—</span>
-      <button class="pill" id="resetOrder" title="把卡片顺序恢复成默认（在跑的在前、按端口号）">恢复默认顺序</button>
+      <button class="pill" id="resetOrder" title="把卡片顺序恢复成默认（性能卡在前，服务按端口号）">恢复默认顺序</button>
     </div>
   </header>
 
-  <section class="stats" id="stats"></section>
-
-  <h2>服务入口 <span class="hint">按住卡片右上角的抓手可以拖动排序，顺序保存在工具箱里（换浏览器也一样）</span></h2>
+  <h2>服务与资源 <span class="hint">按住卡片右上角的抓手可以拖动排序——性能卡也能拖到服务卡片后面，顺序存在工具箱里（换浏览器也一样）</span></h2>
   <section class="grid" id="grid"><div class="empty">加载中…</div></section>
 
   <h2>端口速查表</h2>
@@ -173,13 +173,14 @@ inline const char *kHtml = R"HTML(<!doctype html>
 
 <script>
 const ACCENTS = ['#6a8dff','#a98bff','#7fd1ff','#ffd166','#f2836b','#8ce8c1','#ff7ab6','#5ec8ff'];
+const STAT_ACCENT = { 'stat/cpu':'#6a8dff', 'stat/mem':'#a98bff', 'stat/disk':'#ffd166' };
 const ICON_WEB = '<path d="M12 3a9 9 0 1 0 0 18a9 9 0 0 0 0-18Z"/><path d="M3.6 9h16.8M3.6 15h16.8"/><path d="M12 3c2.4 2.4 3.6 5.4 3.6 9s-1.2 6.6-3.6 9c-2.4-2.4-3.6-5.4-3.6-9S9.6 5.4 12 3Z"/>';
 const ICON_PLUG = '<path d="M9 3v5M15 3v5"/><path d="M6 8h12v3a6 6 0 0 1-6 6a6 6 0 0 1-6-6V8Z"/><path d="M12 17v4"/>';
+const ICON_GAUGE = '<path d="M4 18a8 8 0 1 1 16 0"/><path d="M12 18l4.2-5"/><circle cx="12" cy="18" r="1.6"/>';
 const GRIP = '<span class="grip" title="按住拖动可挪位置，顺序存在工具箱里" aria-label="拖动排序"><svg viewBox="0 0 12 16"><circle cx="4" cy="3.2" r="1.25"/><circle cx="8" cy="3.2" r="1.25"/><circle cx="4" cy="8" r="1.25"/><circle cx="8" cy="8" r="1.25"/><circle cx="4" cy="12.8" r="1.25"/><circle cx="8" cy="12.8" r="1.25"/></svg></span>';
 
 let state = null;
 let dragging = false;
-let lastOrder = [];
 
 function esc(s){return String(s===undefined||s===null?'':s).replace(/[&<>"']/g,function(c){
   return {'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c];});}
@@ -209,15 +210,7 @@ function copyText(text){
   }
 }
 
-function metricCard(t, v, d, pct){
-  const bar = (pct >= 0) ? '<div class="bar ' + pctClass(pct) + '"><i style="width:' +
-                            Math.min(100, Math.max(0, pct)) + '%"></i></div>' : '';
-  return '<div class="metric" style="--accent:' + (pct >= 90 ? '#f2555a' : (pct >= 75 ? '#ffb347' : '#6a8dff')) + '">' +
-         '<div class="t">' + esc(t) + '</div><div class="v">' + esc(v) + '</div>' + bar +
-         '<div class="d">' + esc(d) + '</div></div>';
-}
-
-function cardHtml(c){
+function serviceCard(c){
   const key = c.proto.toLowerCase() + '/' + c.port;
   const accent = accentFor(key);
   const open = c.web
@@ -241,28 +234,71 @@ function cardHtml(c){
   '</article>';
 }
 
+function metricCard(key, title, value, pct, detail, accent){
+  const bar = (pct >= 0)
+    ? '<div class="bar ' + pctClass(pct) + '"><i style="width:' +
+      Math.min(100, Math.max(0, pct)) + '%"></i></div>'
+    : '<div class="bar"><i style="width:0"></i></div>';
+  return '<article class="card metric" data-key="' + esc(key) + '" style="--accent:' + accent + '">' +
+    '<div class="top">' +
+      '<div class="icon"><svg viewBox="0 0 24 24">' + ICON_GAUGE + '</svg></div>' +
+      '<div class="name">' + esc(title) + '</div>' +
+      '<span class="port">资源</span>' + GRIP +
+    '</div>' +
+    '<div class="v">' + esc(value) + '</div>' + bar +
+    '<div class="detail">' + esc(detail) + '</div>' +
+    '<div class="row"><span class="status"><i class="dot on"></i>每 10 秒采样</span></div>' +
+  '</article>';
+}
+
+function buildGrid(s){
+  const m = s.metrics || {}, cpu = m.cpu || {}, mem = m.mem || {}, vols = m.vols || [];
+  const top = vols[0];
+  const statHtml = {
+    'stat/cpu': metricCard('stat/cpu', 'CPU 占用',
+                           cpu.valid ? (cpu.pct + '%') : '—', cpu.valid ? cpu.pct : -1,
+                           (cpu.cores || '?') + ' 核　负载 ' + (cpu.load || '—'), STAT_ACCENT['stat/cpu']),
+    'stat/mem': metricCard('stat/mem', '内存',
+                           (typeof mem.pct === 'number') ? (mem.pct + '%') : '—',
+                           (typeof mem.pct === 'number') ? mem.pct : -1,
+                           '已用 ' + (mem.usedText || '—') + ' / ' + (mem.totalText || '—'),
+                           STAT_ACCENT['stat/mem']),
+    'stat/disk': metricCard('stat/disk', '磁盘（最满的卷）',
+                            top ? (top.pct + '%') : '—', top ? top.pct : -1,
+                            vols.slice(0,3).map(function(v){ return v.mount + '  ' + v.pct + '%'; }).join('\n') ||
+                            '没有找到块设备挂载点', STAT_ACCENT['stat/disk']),
+  };
+  const byKey = {};
+  (s.cards || []).forEach(function(c){ byKey[c.proto.toLowerCase() + '/' + c.port] = c; });
+
+  // 顺序：先按服务端记的 order 排（性能卡与服务卡混在一起），
+  // 没出现在 order 里的（新开的端口、新加的手动卡）按默认序补在后面。
+  const seen = {};
+  const out = [];
+  (s.order || []).forEach(function(k){
+    if (statHtml[k]) { out.push(statHtml[k]); seen[k] = 1; }
+    else if (byKey[k]) { out.push(serviceCard(byKey[k])); seen[k] = 1; }
+  });
+  ['stat/cpu', 'stat/mem', 'stat/disk'].forEach(function(k){
+    if (!seen[k]) { out.push(statHtml[k]); seen[k] = 1; }
+  });
+  (s.cards || []).forEach(function(c){
+    const k = c.proto.toLowerCase() + '/' + c.port;
+    if (!seen[k]) { out.push(serviceCard(c)); seen[k] = 1; }
+  });
+  return out;
+}
+
 function render(s){
   state = s;
   document.getElementById('sub').textContent =
     '扫描本机监听端口 · ' + s.host + ':' + s.port;
-  document.getElementById('count').textContent = (s.cards || []).length + ' 个服务';
+  document.getElementById('count').textContent =
+    ((s.cards || []).length) + ' 个服务 · 3 项资源';
 
-  const m = s.metrics || {}, cpu = m.cpu || {}, mem = m.mem || {}, vols = m.vols || [];
-  const top = vols[0];
-  document.getElementById('stats').innerHTML =
-      metricCard('CPU 占用', cpu.valid ? (cpu.pct + '%') : '—',
-                 (cpu.cores || '?') + ' 核　负载 ' + (cpu.load || '—'), cpu.valid ? cpu.pct : -1)
-    + metricCard('内存', (typeof mem.pct === 'number') ? (mem.pct + '%') : '—',
-                 '已用 ' + (mem.usedText || '—') + ' / ' + (mem.totalText || '—'),
-                 (typeof mem.pct === 'number') ? mem.pct : -1)
-    + metricCard('磁盘（最满的卷）', top ? (top.pct + '%') : '—',
-                 vols.slice(0,3).map(function(v){ return v.mount + '  ' + v.pct + '%'; }).join('\n') ||
-                 '没有找到块设备挂载点', top ? top.pct : -1);
-
-  const cards = s.cards || [];
   const grid = document.getElementById('grid');
-  grid.innerHTML = cards.length ? cards.map(cardHtml).join('')
-                                : '<div class="empty">没有可显示的端口</div>';
+  const html = buildGrid(s);
+  grid.innerHTML = html.length ? html.join('') : '<div class="empty">没有可显示的端口</div>';
 
   const rows = ['<tr><th>端口</th><th>用途</th><th>说明</th></tr>'];
   (s.notes || []).forEach(function(n){
@@ -270,7 +306,6 @@ function render(s){
               '</td><td class="note">' + esc(n.detail) + '</td></tr>');
   });
   document.getElementById('notes').innerHTML = rows.join('');
-  lastOrder = cards.map(function(c){ return c.proto.toLowerCase() + '/' + c.port; });
 }
 
 async function saveOrder(){
@@ -282,7 +317,6 @@ async function saveOrder(){
       body: JSON.stringify({ order: keys })
     });
     if (!r.ok) throw new Error('HTTP ' + r.status);
-    lastOrder = keys;
     toast('顺序已保存（换浏览器也一样）');
   }catch(err){
     toast('顺序没保存成功：' + err.message + '（页面刷新后会回到原顺序）');
@@ -306,14 +340,13 @@ document.addEventListener('click', function(e){
   if (b) copyText(b.getAttribute('data-copy'));
 });
 document.getElementById('resetOrder').addEventListener('click', async function(){
-  document.querySelectorAll('#grid .card').forEach(function(el){ el.remove(); });
   try{
     const r = await fetch('api/order', {method:'POST', headers:{'Content-Type':'application/json'},
                                         body: JSON.stringify({ order: [] })});
     if (!r.ok) throw new Error('HTTP ' + r.status);
     toast('已恢复默认顺序');
-    await load();
-  }catch(err){ toast('恢复失败：' + err.message); await load(); }
+  }catch(err){ toast('恢复失败：' + err.message); }
+  await load();
 });
 
 /* ── 拖动排序：Pointer Events（鼠标/触屏同一套），松手后 POST 顺序 ── */

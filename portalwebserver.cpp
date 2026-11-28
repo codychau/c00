@@ -126,7 +126,9 @@ void PortalWebServer::handleRequest(QTcpSocket *sock, const QByteArray &head)
                     R"({"ok":false,"error":"order 太长了"})");
             return;
         }
-        static const QRegularExpression keyRe(QStringLiteral("^(tcp|udp)/[0-9]{1,5}$"));
+        // 服务卡是 "tcp/8088"，性能卡是 "stat/cpu|mem|disk" —— 别的都不认
+        static const QRegularExpression keyRe(
+            QStringLiteral("^(tcp|udp)/[0-9]{1,5}$|^stat/(cpu|mem|disk)$"));
         QStringList keys;
         for (const QJsonValue &v : arr) {
             const QString key = v.toString();
@@ -261,6 +263,12 @@ QByteArray PortalWebServer::stateJson()
     root["port"] = int(m_port);
     root["takenAt"] = QDateTime::currentDateTime().toString("yyyy-MM-dd HH:mm:ss");
     root["cards"] = cardArr;
+    {
+        // 前端要在一个网格里同时排性能卡与服务卡，所以把原始顺序一起给它
+        QJsonArray orderArr;
+        for (const QString &k : m_data->store().order()) orderArr.append(k);
+        root["order"] = orderArr;
+    }
     root["metrics"] = metrics;
     root["notes"] = noteArr;
 

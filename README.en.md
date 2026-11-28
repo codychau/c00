@@ -46,7 +46,8 @@ A Qt6 desktop tool for Linux, for driving the various jobs a home server has to 
   - **Web version (8088)** — the same data layer in a browser, styled and behaving like the old nginx
     portal: dark gradient background, an accent stripe on top of each card, breathing status dots, and a
     grip in the top-right corner for **drag-to-reorder** (saved on drop, plus a "restore default order"
-    button). The toolbox serves HTTP itself, default `http://<host IP>:8088`, with no nginx and no static
+    button). The performance cards (CPU / memory / disk) live in the **same grid** as the service cards,
+    so a performance card can be dragged below a service card too. The toolbox serves HTTP itself, default `http://<host IP>:8088`, with no nginx and no static
     files; the page polls `/api/state` every 10 s. The order is POSTed to `/api/order` and stored in
     `portal.toml` under `order`, so every browser and device sees the same order (the old version could
     only keep it in local storage). If 8088 is taken (say the old nginx portal is still running) it does
