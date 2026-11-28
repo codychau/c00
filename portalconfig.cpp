@@ -43,6 +43,7 @@ bool PortalCardStore::load()
     m_host.clear();
     m_webEnabled = true;
     m_webPort = 8088;
+    m_gateUser = QStringLiteral("cody");
     if (!QFileInfo::exists(m_path)) return true;
 
     try {
@@ -67,6 +68,14 @@ bool PortalCardStore::load()
             for (const auto &el : *ord) {
                 const QString key = QString::fromStdString(el.value_or(""));
                 if (!key.isEmpty() && !m_order.contains(key)) m_order << key;
+            }
+        }
+
+        // [gate]：解锁 token 用的"当前用户"
+        if (const toml::table *gate = tbl.get_as<toml::table>("gate")) {
+            if (auto *v = gate->get("user")) {
+                const QString u = QString::fromStdString(v->value_or("cody")).trimmed();
+                if (!u.isEmpty()) m_gateUser = u;
             }
         }
 
@@ -126,6 +135,10 @@ bool PortalCardStore::save() const
         for (const QString &k : m_order) ord.push_back(k.toStdString());
         root.emplace("order", std::move(ord));
     }
+
+    toml::table gate;
+    gate.emplace("user", m_gateUser.toStdString());
+    root.emplace("gate", std::move(gate));
 
     toml::table web;
     web.emplace("enabled", m_webEnabled);

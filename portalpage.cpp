@@ -1,6 +1,7 @@
 #include "portalpage.h"
 
 #include "nasmodel.h"
+#include "portalgate.h"
 #include "portalwebserver.h"
 #include "theme.h"
 
@@ -15,7 +16,9 @@
 #include <QFrame>
 #include <QHBoxLayout>
 #include <QHeaderView>
+#include <QInputDialog>
 #include <QLabel>
+#include <QLineEdit>
 #include <QLayout>
 #include <QMessageBox>
 #include <QProcess>
@@ -25,6 +28,8 @@
 #include <QShowEvent>
 #include <QStandardPaths>
 #include <QTableWidget>
+#include <QUrl>
+#include <QUrlQuery>
 #include <QTimer>
 #include <QVBoxLayout>
 
@@ -339,6 +344,9 @@ void PortalPage::refreshPortTable()
 void PortalPage::refreshAll()
 {
     m_data.refresh(m_udp && m_udp->isChecked());
+    // 打码 token / 是否可用：每次刷新重读（DSH 重启换 token 时这里能跟上）
+    for (const Gate::Spec &spec : Gate::specs())
+        m_gateInfo.insert(spec.port, Gate::tokenFor(spec.port));
     rebuildCards();
     refreshResources();
     refreshHint();
@@ -358,6 +366,18 @@ void PortalPage::refreshAll()
 void PortalPage::rebuildCards()
 {
     m_rows = m_data.cards();
+    // 已解锁的卡片：把 token 拼进地址（每次重建都重新拼，token 变了也不会用旧的）
+    for (PortalCard &c : m_rows) {
+        const QString tok = m_tokens.value(c.port);
+        Gate::Spec spec;
+        if (tok.isEmpty() || !Gate::specFor(c.port, &spec)) continue;
+        QUrl u(c.url);
+        QUrlQuery q(u);
+        q.removeAllQueryItems(spec.query);
+        q.addQueryItem(spec.query, tok);
+        u.setQuery(q);
+        c.url = u.toString();
+    }
 
     m_cardViews.clear();
     for (const PortalCard &c : m_rows) {
@@ -429,6 +449,27 @@ QWidget *PortalPage::makeCard(const PortalCard &v)
     url->setTextInteractionFlags(Qt::TextSelectableByMouse);
     lay->addWidget(url);
 
+    // 需要 token 的卡片（DSH）：打码显示，锁着时给「解锁」
+    Gate::Spec gateSpec;
+    const bool gated = Gate::specFor(v.port, &gateSpec);
+    const bool unlocked = gated && m_tokens.contains(v.port);
+    if (gated) {
+        const Gate::TokenInfo ti = m_gateInfo.value(v.port);
+        auto *tk = new QLabel();
+        tk->setProperty("role", "mute");
+        QString text;
+        if (unlocked)
+            text = QString("token：%1").arg(m_tokens.value(v.port));
+        else if (ti.ok)
+            text = QString("token %1　输密码解锁").arg(ti.mask);
+        else
+            text = QString("token 不可用：%1").arg(ti.error);
+        tk->setText(elide(tk, text, kCardWidth - 26));
+        tk->setToolTip(text);
+        tk->setTextInteractionFlags(Qt::TextSelectableByMouse);
+        lay->addWidget(tk);
+    }
+
     auto *btns = new QHBoxLayout();
     btns->setSpacing(6);
     auto *copy = new QPushButton("复制");
@@ -437,15 +478,26 @@ QWidget *PortalPage::makeCard(const PortalCard &v)
     connect(copy, &QPushButton::clicked, this, [this, u = v.url]() { copyToClipboard(u); });
     btns->addWidget(copy);
 
-    auto *open = new QPushButton("打开");
-    open->setProperty("role", "tool");
-    const bool canOpen = v.web || v.manual;
-    open->setEnabled(canOpen);
-    open->setToolTip(canOpen ? QString("交给本机浏览器打开；本机没有浏览器时会明确报错")
-                             : QString("端口表里这个端口不是网页服务，打开也没意义"));
-    if (canOpen)
-        connect(open, &QPushButton::clicked, this, [this, u = v.url]() { openUrl(u); });
-    btns->addWidget(open);
+    if (gated && !unlocked) {
+        // 锁着：不给「打开」（地址里还没有 token，打开只会看到 DSH 的拒绝页）
+        auto *unlock = new QPushButton("解锁 token");
+        unlock->setProperty("role", "tool");
+        unlock->setToolTip(QString("输入当前用户（%1）的登录密码，拿回完整 token 后再打开")
+                               .arg(m_data.store().gateUser()));
+        connect(unlock, &QPushButton::clicked, this,
+                [this, port = v.port]() { unlockToken(port); });
+        btns->addWidget(unlock);
+    } else {
+        auto *open = new QPushButton("打开");
+        open->setProperty("role", "tool");
+        const bool canOpen = v.web || v.manual;
+        open->setEnabled(canOpen);
+        open->setToolTip(canOpen ? QString("交给本机浏览器打开；本机没有浏览器时会明确报错")
+                                 : QString("端口表里这个端口不是网页服务，打开也没意义"));
+        if (canOpen)
+            connect(open, &QPushButton::clicked, this, [this, u = v.url]() { openUrl(u); });
+        btns->addWidget(open);
+    }
 
     auto *edit = new QPushButton("改卡片");
     edit->setProperty("role", "tool");
@@ -825,6 +877,35 @@ void PortalPage::openUrl(const QString &url)
             .arg(QStandardPaths::findExecutable("exo-open").isEmpty()
                      ? QString("也没有") : QString("有，但它没有可启动的浏览器"),
                  url));
+}
+
+// ── 解锁 token（DSH 这类卡片）──────────────────────────────────
+void PortalPage::unlockToken(quint16 port)
+{
+    Gate::Spec spec;
+    if (!Gate::specFor(port, &spec)) return;
+    const QString user = m_data.store().gateUser();
+    bool ok = false;
+    const QString pw = QInputDialog::getText(
+        this, QString("解锁 %1 的 token").arg(int(port)),
+        QString("输入当前用户（%1）的登录密码。\n密码只用于这一次校验，不会保存。").arg(user),
+        QLineEdit::Password, QString(), &ok);
+    if (!ok || pw.isEmpty()) return;
+
+    QString err;
+    if (!Gate::verifyPassword(user, pw, &err)) {
+        QMessageBox::warning(this, "解锁失败", err);
+        return;
+    }
+    const Gate::TokenInfo ti = Gate::tokenFor(port);
+    if (!ti.ok) {
+        QMessageBox::warning(this, "拿不到 token", ti.error);
+        return;
+    }
+    m_tokens.insert(port, ti.token);
+    m_gateInfo.insert(port, ti);
+    rebuildCards();
+    setStatus(QString("端口 %1 的 token 已解锁（本次运行有效）").arg(int(port)));
 }
 
 // ── 停掉宿主上的 nginx 门户（8088 让给工具箱）──────────────────

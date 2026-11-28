@@ -42,6 +42,8 @@ set(APP_SOURCES
     portalconfig.h
     portalservice.cpp
     portalservice.h
+    portalgate.cpp
+    portalgate.h
     portalwebserver.cpp
     portalwebserver.h
     portalpage.cpp
@@ -101,10 +103,13 @@ add_executable(server-toolbox
     ${APP_SOURCES}
 )
 
+# libcrypt：解锁 token 时要拿 shadow 里的 crypt 哈希比对密码
+find_library(CRYPT_LIBRARY crypt REQUIRED)
 target_link_libraries(server-toolbox PRIVATE
     Qt6::Core
     Qt6::Widgets
     Qt6::Network
+    ${CRYPT_LIBRARY}
 )
 
 # ── 安装 ────────────────────────────────────────────────────

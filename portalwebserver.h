@@ -57,6 +57,8 @@ private:
     quint16 m_port = 8088;
     QString m_lastError;
     int m_served = 0;
+    int m_pwFails = 0;            // 解锁失败次数（简单的防暴力：60 秒内 5 次就 429）
+    qint64 m_pwFirstFailMs = 0;
     QString m_lastRequestAt;
     qint64 m_lastRefreshMs = 0;
 };

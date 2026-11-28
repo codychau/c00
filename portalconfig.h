@@ -66,6 +66,11 @@ public:
     void    setHost(const QString &h) { m_host = h.trimmed(); }
     void    setWeb(bool enabled, quint16 port) { m_webEnabled = enabled; m_webPort = port ? port : 8088; }
 
+    // 解锁 token 用哪个"当前用户"的登录密码（默认 cody）。密码本身不存这里，
+    // 校验走宿主 /etc/shadow。
+    QString gateUser() const { return m_gateUser; }
+    void setGateUser(const QString &u) { m_gateUser = u.trimmed().isEmpty() ? QStringLiteral("cody") : u.trimmed(); }
+
     // 卡片顺序（拖动排序的结果）。空 = 用默认顺序（在监听的在前面，按端口号）。
     const QStringList &order() const { return m_order; }
     void setOrder(const QStringList &order) { m_order = order; }
@@ -80,6 +85,7 @@ private:
     bool    m_webEnabled = true;
     quint16 m_webPort = 8088;
     QString m_host;
+    QString m_gateUser = QStringLiteral("cody");
     QStringList m_order;
 };
 

@@ -1,10 +1,12 @@
 #include "portalwebserver.h"
 
+#include "portalgate.h"
 #include "portalservice.h"
 #include "portalwebhtml.h"
 
 #include <QRegularExpression>
 
+#include <QDateTime>
 #include <QDateTime>
 #include <QHostAddress>
 #include <QJsonArray>
@@ -160,6 +162,69 @@ void PortalWebServer::handleRequest(QTcpSocket *sock, const QByteArray &head)
         return;
     }
 
+    // 打码 token：不需要密码，只露前 4 后 4
+    if (method == "GET" && path == "/api/dsh/mask") {
+        const Gate::TokenInfo ti = Gate::tokenFor(63569);
+        QJsonObject o;
+        o["available"] = ti.ok;
+        if (ti.ok) {
+            o["mask"] = ti.mask;
+            o["len"] = ti.len;
+        } else {
+            o["error"] = ti.error;
+        }
+        respond(sock, ti.ok ? 200 : 503, "application/json; charset=utf-8",
+                QJsonDocument(o).toJson(QJsonDocument::Compact));
+        return;
+    }
+
+    // 解锁 token：密码校验在工具箱里（宿主 /etc/shadow，兜底门户 htpasswd）
+    if (method == "POST" && path == "/api/dsh/token") {
+        const qint64 now = QDateTime::currentMSecsSinceEpoch();
+        if (m_pwFails >= 5 && now - m_pwFirstFailMs < 60000) {
+            respond(sock, 429, "application/json; charset=utf-8",
+                    R"({"ok":false,"error":"密码错误次数太多，等一分钟再试"})");
+            return;
+        }
+        QJsonParseError perr{};
+        const QJsonDocument doc = QJsonDocument::fromJson(body, &perr);
+        const QString pw = doc.isObject()
+                               ? doc.object().value("password").toString() : QString();
+        if (perr.error != QJsonParseError::NoError || pw.isEmpty()) {
+            respond(sock, 400, "application/json; charset=utf-8",
+                    R"({"ok":false,"error":"要一个 password 字段"})");
+            return;
+        }
+        const QString user = m_data->store().gateUser();
+        QString err;
+        if (!Gate::verifyPassword(user, pw, &err)) {
+            if (m_pwFails == 0) m_pwFirstFailMs = now;
+            ++m_pwFails;
+            QJsonObject o;
+            o["ok"] = false;
+            o["error"] = err;
+            respond(sock, 401, "application/json; charset=utf-8",
+                    QJsonDocument(o).toJson(QJsonDocument::Compact));
+            return;
+        }
+        m_pwFails = 0;
+        const Gate::TokenInfo ti = Gate::tokenFor(63569);
+        if (!ti.ok) {
+            QJsonObject o;
+            o["ok"] = false;
+            o["error"] = ti.error;
+            respond(sock, 503, "application/json; charset=utf-8",
+                    QJsonDocument(o).toJson(QJsonDocument::Compact));
+            return;
+        }
+        QJsonObject o;
+        o["ok"] = true;
+        o["token"] = ti.token;
+        respond(sock, 200, "application/json; charset=utf-8",
+                QJsonDocument(o).toJson(QJsonDocument::Compact));
+        return;
+    }
+
     if (method != "GET") {
         respond(sock, 405, "text/plain; charset=utf-8", "只支持 GET（/api/order 除外）");
         return;
@@ -260,6 +325,24 @@ QByteArray PortalWebServer::stateJson()
     }
 
     QJsonObject root;
+
+    // 需要解锁的卡片（目前只有 DSH）：前端据此把「打开」换成「解锁」
+    {
+        const Gate::TokenInfo ti = Gate::tokenFor(63569);
+        QJsonObject gate;
+        gate["port"] = 63569;
+        gate["query"] = QStringLiteral("token");
+        gate["available"] = ti.ok;
+        if (ti.ok) {
+            gate["mask"] = ti.mask;
+            gate["len"] = ti.len;
+        } else {
+            gate["error"] = ti.error;
+        }
+        gate["user"] = m_data->store().gateUser();
+        root["gate"] = gate;
+    }
+
     root["host"] = m_data->host();
     root["port"] = int(m_port);
     root["takenAt"] = QDateTime::currentDateTime().toString("yyyy-MM-dd HH:mm:ss");

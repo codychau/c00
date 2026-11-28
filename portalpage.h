@@ -3,10 +3,12 @@
 
 #include <QWidget>
 #include <QVector>
+#include <QHash>
 #include <QStringList>
 
 #include <functional>
 
+#include "portalgate.h"
 #include "portalservice.h"
 #include "portalconfig.h"
 
@@ -62,6 +64,8 @@ private:
     QWidget *makeMetricCard(const QString &title, const QString &detailHint,
                             QLabel **value, QLabel **detail, QProgressBar **bar);
     void editCards();
+    // 输当前用户密码 → 换 token（只存在内存里，关掉程序就没了）
+    void unlockToken(quint16 port);
 
     void copyToClipboard(const QString &text);
     void openUrl(const QString &url);
@@ -78,6 +82,8 @@ private:
     PortalWebServer *m_web = nullptr;
     QVector<PortalCard> m_rows;        // 全部（含隐藏）—— 编辑对话框用它
     QVector<PortalCard> m_cardViews;   // 真正显示出来的
+    QHash<quint16, QString> m_tokens;        // 已解锁的 token（端口 → token）
+    QHash<quint16, Gate::TokenInfo> m_gateInfo;  // 打码/可用性，每次刷新重读
 
     QWidget *m_cardHost = nullptr;
     QLabel *m_status = nullptr;

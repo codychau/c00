@@ -121,6 +121,21 @@ inline const char *kHtml = R"HTML(<!doctype html>
   .card.drop-after{box-shadow:9px 0 0 -3px var(--accent,#6a8dff)}
   .grid.drop-in{outline:2px dashed rgba(255,255,255,.3);outline-offset:8px;border-radius:18px}
 
+  /* 解锁 token 的模态框（照旧门户） */
+  .modal{position:fixed;inset:0;display:grid;place-items:center;background:rgba(6,10,22,.62);
+    backdrop-filter:blur(6px);opacity:0;pointer-events:none;transition:opacity .18s ease;z-index:50}
+  .modal.show{opacity:1;pointer-events:auto}
+  .sheet{width:min(420px,92vw);border:1px solid var(--panel-brd);border-radius:16px;
+    background:linear-gradient(180deg,rgba(24,32,54,.98),rgba(14,19,34,.98));padding:22px;
+    box-shadow:0 30px 60px rgba(0,0,0,.55)}
+  .sheet h3{margin:0 0 8px;font-size:15px}
+  .sheet p{margin:0 0 14px;font-size:12.5px;color:var(--muted);line-height:1.6}
+  .sheet input{width:100%;font-size:14px;padding:10px 12px;border-radius:10px;
+    border:1px solid var(--panel-brd);background:rgba(0,0,0,.3);color:var(--text);outline:none}
+  .sheet input:focus{border-color:#a98bff}
+  .perr{color:#ff9aa0;font-size:12px;min-height:18px;margin:8px 0 2px}
+  .sheet .row{display:flex;justify-content:flex-end;gap:8px;margin-top:10px}
+
   /* 表格 */
   table{width:100%;border-collapse:collapse;font-size:12.5px}
   th,td{text-align:left;padding:9px 10px;border-bottom:1px solid var(--line)}
@@ -169,6 +184,20 @@ inline const char *kHtml = R"HTML(<!doctype html>
     <span>数据每 10 秒刷新</span>
   </footer>
 </div>
+<div class="modal" id="pwModal">
+  <div class="sheet">
+    <h3 id="pwTitle">解锁 token</h3>
+    <p>输入本用户（<span id="pwUser">cody</span>）的登录密码。密码只用于这一次校验，不会保存。</p>
+    <form id="pwForm" autocomplete="off">
+      <input type="password" id="pwInput" placeholder="登录密码" aria-label="登录密码">
+      <div class="perr" id="pwErr"></div>
+      <div class="row">
+        <button type="button" class="ghost" id="pwCancel">取消</button>
+        <button type="submit" class="btn" id="pwSubmit">解锁</button>
+      </div>
+    </form>
+  </div>
+</div>
 <div class="toast" id="toast"></div>
 
 <script>
@@ -181,7 +210,13 @@ const GRIP = '<span class="grip" title="按住拖动可挪位置，顺序存在�
 
 let state = null;
 let dragging = false;
+let unlocked = {};        // 端口 → token（只在本页内存里，刷新页面就没了）
+let gatePort = 0;
 
+function withToken(base, tok, q){
+  const sep = base.indexOf('?') >= 0 ? '&' : '?';
+  return base + sep + q + '=' + encodeURIComponent(tok);
+}
 function esc(s){return String(s===undefined||s===null?'':s).replace(/[&<>"']/g,function(c){
   return {'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c];});}
 function accentFor(key){
@@ -213,9 +248,27 @@ function copyText(text){
 function serviceCard(c){
   const key = c.proto.toLowerCase() + '/' + c.port;
   const accent = accentFor(key);
-  const open = c.web
-    ? '<a class="btn" href="' + esc(c.url) + '" target="_blank" rel="noopener">打开</a>'
-    : '<span class="btn disabled" title="端口表里这个不是网页服务">打开</span>';
+  const g = (state && state.gate) ? state.gate : null;
+  const gated = !!(g && c.port === g.port);
+  const tok = gated ? unlocked[c.port] : null;
+  const locked = gated && !tok;
+  const url = tok ? withToken(c.url, tok, g.query || 'token') : c.url;
+
+  let open;
+  if (locked){
+    open = '<button class="btn" data-unlock="' + c.port + '">解锁 token</button>';
+  } else if (c.web){
+    open = '<a class="btn" href="' + esc(url) + '" target="_blank" rel="noopener">打开</a>';
+  } else {
+    open = '<span class="btn disabled" title="端口表里这个不是网页服务">打开</span>';
+  }
+
+  let desc = c.note;
+  if (gated){
+    if (tok) desc = 'token（已解锁，仅本页有效）：' + tok;
+    else if (g.available) desc = 'token ' + g.mask + ' · 输密码解锁后「打开」会自动带上 token';
+    else desc = 'token 不可用：' + (g.error || '读不到');
+  }
   const meta = c.listening ? ((c.process || '归属未知') + ' · ' + (c.binds || '-'))
                            : '没有在监听（手动卡片）';
   return '<article class="card" data-key="' + esc(key) + '" style="--accent:' + accent + '">' +
@@ -224,12 +277,12 @@ function serviceCard(c){
       '<div class="name" title="' + esc(c.name) + '">' + esc(c.name) + '</div>' +
       '<span class="port">' + esc(c.proto) + ' ' + c.port + '</span>' + GRIP +
     '</div>' +
-    '<div class="desc" title="' + esc(c.note) + '">' + esc(c.note) + '</div>' +
+    '<div class="desc" title="' + esc(desc) + '">' + esc(desc) + '</div>' +
     '<div class="meta2" title="' + esc(meta) + '">' + esc(meta) + '</div>' +
     '<div class="row">' +
       '<span class="status"><i class="dot ' + (c.listening ? 'on' : '') + '"></i>' +
         (c.listening ? '监听中' : '未监听') + '</span>' +
-      '<span class="acts"><button class="ghost" data-copy="' + esc(c.url) + '">复制</button>' + open + '</span>' +
+      '<span class="acts"><button class="ghost" data-copy="' + esc(url) + '">复制</button>' + open + '</span>' +
     '</div>' +
   '</article>';
 }
@@ -337,7 +390,46 @@ async function load(){
 
 document.addEventListener('click', function(e){
   const b = e.target.closest('[data-copy]');
-  if (b) copyText(b.getAttribute('data-copy'));
+  if (b) { copyText(b.getAttribute('data-copy')); return; }
+  const u = e.target.closest('[data-unlock]');
+  if (u) { openPw(parseInt(u.getAttribute('data-unlock'), 10)); return; }
+  if (e.target.id === 'pwCancel' ||
+      e.target === document.getElementById('pwModal')) closePw();
+});
+
+/* ── 输密码解锁 token（卡片上「解锁」→ 模态框 → POST /api/dsh/token）── */
+function openPw(port){
+  gatePort = port;
+  const g = (state && state.gate) ? state.gate : {};
+  document.getElementById('pwTitle').textContent = '解锁 ' + port + ' 的 token';
+  document.getElementById('pwUser').textContent = g.user || 'cody';
+  document.getElementById('pwErr').textContent = '';
+  document.getElementById('pwInput').value = '';
+  document.getElementById('pwModal').classList.add('show');
+  setTimeout(function(){ document.getElementById('pwInput').focus(); }, 60);
+}
+function closePw(){ document.getElementById('pwModal').classList.remove('show'); }
+
+document.getElementById('pwForm').addEventListener('submit', async function(e){
+  e.preventDefault();
+  const pw = document.getElementById('pwInput').value;
+  const errEl = document.getElementById('pwErr');
+  if (!pw) { errEl.textContent = '请输入密码'; return; }
+  try{
+    const r = await fetch('api/dsh/token', {
+      method: 'POST', headers: {'Content-Type':'application/json'},
+      body: JSON.stringify({ password: pw })
+    });
+    const d = await r.json().catch(function(){ return {}; });
+    if (r.status === 401) { errEl.textContent = d.error || '密码不对'; return; }
+    if (!r.ok) { errEl.textContent = d.error || ('HTTP ' + r.status); return; }
+    unlocked[gatePort] = d.token;
+    closePw();
+    render(state);
+    toast('已解锁：卡片里的「打开」会带上 token');
+  }catch(err){
+    errEl.textContent = '请求失败：' + err.message;
+  }
 });
 document.getElementById('resetOrder').addEventListener('click', async function(){
   try{
