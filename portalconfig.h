@@ -58,6 +58,10 @@ public:
     void setEdits(const QVector<PortalCardEdit> &edits) { m_edits = edits; }
 
     // 网页版（工具箱自己起的那个）。默认开、8088。
+    // 只看网页服务：默认开。桌面页那个勾选框与网页版都跟着它
+    bool    webOnly() const { return m_webOnly; }
+    void    setWebOnly(bool on) { m_webOnly = on; }
+
     bool    webEnabled() const { return m_webEnabled; }
     quint16 webPort() const { return m_webPort; }
     // 对外地址：空 = 自动挑一个非回环 IPv4。多网卡（WiFi / 隧道 / 有线）时
@@ -82,6 +86,7 @@ public:
 private:
     QString m_path;
     QVector<PortalCardEdit> m_edits;
+    bool    m_webOnly = true;
     bool    m_webEnabled = true;
     quint16 m_webPort = 8088;
     QString m_host;

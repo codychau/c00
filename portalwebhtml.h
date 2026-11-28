@@ -345,7 +345,8 @@ function buildGrid(s){
 function render(s){
   state = s;
   document.getElementById('sub').textContent =
-    '扫描本机监听端口 · ' + s.host + ':' + s.port;
+    '扫描本机监听端口 · ' + s.host + ':' + s.port +
+    (s.webOnly ? ' · 只看网页服务' : '');
   document.getElementById('count').textContent =
     ((s.cards || []).length) + ' 个服务 · 3 项资源';
 

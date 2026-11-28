@@ -270,9 +270,12 @@ QByteArray PortalWebServer::stateJson()
     const PortalMetrics m = m_data->sampleMetrics();
     const QVector<PortalCard> cards = m_data->cards();
 
+    const bool webOnly = m_data->store().webOnly();
     QJsonArray cardArr;
     for (const PortalCard &c : cards) {
         if (c.hidden) continue;
+        // 「只看网页服务」在桌面页勾着时，网页版跟着少列卡片（手动卡片照留）
+        if (webOnly && !c.web && !c.manual) continue;
         QJsonObject o;
         o["port"] = int(c.port);
         o["proto"] = c.protoText();
@@ -347,6 +350,7 @@ QByteArray PortalWebServer::stateJson()
     root["port"] = int(m_port);
     root["takenAt"] = QDateTime::currentDateTime().toString("yyyy-MM-dd HH:mm:ss");
     root["cards"] = cardArr;
+    root["webOnly"] = webOnly;
     {
         // 前端要在一个网格里同时排性能卡与服务卡，所以把原始顺序一起给它
         QJsonArray orderArr;

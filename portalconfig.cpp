@@ -41,6 +41,7 @@ bool PortalCardStore::load()
     m_edits.clear();
     m_order.clear();
     m_host.clear();
+    m_webOnly = true;
     m_webEnabled = true;
     m_webPort = 8088;
     m_gateUser = QStringLiteral("cody");
@@ -55,6 +56,7 @@ bool PortalCardStore::load()
         if (const toml::table *web = tbl.get_as<toml::table>("web")) {
             if (auto *v = web->get("host"))
                 m_host = QString::fromStdString(v->value_or("")).trimmed();
+            if (auto *v = web->get("web_only")) m_webOnly = v->value_or(true);
             if (auto *v = web->get("enabled")) m_webEnabled = v->value_or(true);
             if (auto *v = web->get("port")) {
                 const int p = int(v->value_or(int64_t(8088)));
@@ -141,6 +143,7 @@ bool PortalCardStore::save() const
     root.emplace("gate", std::move(gate));
 
     toml::table web;
+    web.emplace("web_only", m_webOnly);
     web.emplace("enabled", m_webEnabled);
     web.emplace("port", int64_t(m_webPort));
     if (!m_host.isEmpty()) web.emplace("host", m_host.toStdString());

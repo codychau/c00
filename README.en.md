@@ -54,6 +54,9 @@ A Qt6 desktop tool for Linux, for driving the various jobs a home server has to 
     not pretend to start: the desktop page says why and retries every 5 s, and the "stop the nginx
     portal" button stops and removes the host pod `portal`. The port lives under `[web]` in
     `~/.config/ServerToolbox/portal.toml`.
+    "Web services only" is **on by default**, and the web version follows it (unchecking it makes both
+    surfaces list more cards) — it keeps known HTTP ports plus manual cards, so SSH / raw VNC ports do not
+    become cards.
   - **DSH token: unlock with a password (desktop page and web version)** — the DSH URL carries
     `…/?token=…` and the token changes on every start. The card first shows a masked token (first 4 +
     last 4); "解锁 token" asks for the **current user's login password** (default `cody`, change via

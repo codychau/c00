@@ -172,8 +172,16 @@ PortalPage::PortalPage(QWidget *parent)
     tools->addWidget(m_udp);
 
     m_webOnly = new QCheckBox("只看网页服务");
-    m_webOnly->setToolTip("只留下已知是 HTTP 的端口（以及手动卡片）。");
-    connect(m_webOnly, &QCheckBox::toggled, this, [this]() { rebuildCards(); });
+    m_webOnly->setToolTip("只留下已知是 HTTP 的端口（以及手动卡片）。\n"
+                          "网页版跟着这个设置走 —— 关掉它两边一起多出卡片。");
+    // 默认开（配置里 [web] web_only，默认 true）。先设状态再接信号，
+    // 否则构造期的 setChecked 会立刻写一次配置。
+    m_webOnly->setChecked(m_data.store().webOnly());
+    connect(m_webOnly, &QCheckBox::toggled, this, [this](bool on) {
+        m_data.store().setWebOnly(on);
+        m_data.store().save();
+        rebuildCards();
+    });
     tools->addWidget(m_webOnly);
 
     m_editBtn = new QPushButton("编辑卡片");
