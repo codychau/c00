@@ -5,7 +5,9 @@
 #include <QVector>
 #include <QStringList>
 
-#include "portscan.h"
+#include <functional>
+
+#include "portalservice.h"
 #include "portalconfig.h"
 
 class QLabel;
@@ -17,18 +19,19 @@ class QProgressBar;
 class QTableWidget;
 class QShowEvent;
 class QHideEvent;
+class PortalWebServer;
 
 // ─────────────────────────────────────────────────────────────
-//  服务门户
+//  服务门户（桌面页）
 //
-//  本机监听端口 → 卡片（这是主功能）；外加两个照门户搬过来的块：
-//  顶部三张资源卡（CPU / 内存 / 磁盘）与底部的端口速查表。
+//  本机监听端口 → 卡片（主功能）；顶部三张资源卡、底部端口速查表，
+//  外加网页版的状态与开关（网页版本身是 PortalWebServer，数据同源）。
 //
-//  设计上的两条硬约束：
-//   · 卡片是"扫描出来的"，不是写死的清单 —— 所以端口表只用来给已知端口
-//     起名字，不在表里的端口也必须出卡片（用进程名 + 端口号）；
-//   · 扫描与资源都是只读的：这一页不启动、不停止、不改任何服务。
-//     「打开」只是把 URL 交给浏览器，跑不跑得起来由机器上的浏览器决定。
+//  两条硬约束：
+//   · 卡片是"扫描出来的"，不是写死的清单 —— 端口表只用来给已知端口起名字；
+//   · 这一页只读：不启动、不停止、不改任何服务。唯一的例外是「停掉 nginx
+//     门户」那个动作 —— 它销毁宿主上的一个 pod，所以必须走确认框，并且
+//     把会跑的命令逐条列出来。
 // ─────────────────────────────────────────────────────────────
 class PortalPage : public QWidget
 {
@@ -36,7 +39,7 @@ class PortalPage : public QWidget
 public:
     explicit PortalPage(QWidget *parent = nullptr);
 
-    // 离线探针用：卡片数与标题（不暴露内部结构）
+    // 离线探针用
     int cardCount() const { return m_cardViews.size(); }
     QStringList cardTitles() const;
     QString statusText() const;
@@ -46,51 +49,40 @@ protected:
     void hideEvent(QHideEvent *event) override;
 
 private:
-    struct CardView
-    {
-        quint16 port = 0;
-        Ports::Proto proto = Ports::Proto::Tcp;
-        QString name;
-        QString note;
-        QString url;
-        QString process;
-        QString binds;
-        QString cmdline;
-        int  uid = -1;
-        bool web = false;
-        bool known = false;
-        bool listening = false;
-        bool manual = false;
-        bool hidden = false;
-    };
-
-    void refreshAll();          // 扫描 + 重建卡片 + 资源 + 状态
-    void scanPorts();
+    void refreshAll();          // 扫描 + 重建卡片 + 资源 + 网页版状态
     void rebuildCards();
     void refreshResources();
     void refreshPortTable();
     void refreshHint();
+    void refreshWebUi();
 
-    QWidget *makeCard(const CardView &v);
-    QWidget *makeMetricCard(const QString &title, const QString &unit,
+    QWidget *makeCard(const PortalCard &v);
+    QWidget *makeMetricCard(const QString &title, const QString &detailHint,
                             QLabel **value, QLabel **detail, QProgressBar **bar);
     void editCards();
 
     void copyToClipboard(const QString &text);
     void openUrl(const QString &url);
-    static QString localHost();
-    static QString browserExecutable();   // 找不到返回空
+    static QString browserExecutable();
+    // 停掉宿主上的 nginx 门户 pod（要确认；命令逐条写进确认框）
+    void retireNginxPortal();
+    // 在宿主的 mount 命名空间里跑 podman（工具箱在容器里，podman 在宿主上）
+    void runHostPodman(const QStringList &args,
+                       const std::function<void(bool, const QString &)> &done);
 
     void setStatus(const QString &text, bool bad = false);
 
-    PortalCardStore m_store;
-    QVector<Ports::Listener> m_listeners;
-    QVector<CardView> m_rows;        // 全部（含隐藏）—— 编辑对话框用它
-    QVector<CardView> m_cardViews;   // 真正显示出来的
+    PortalData m_data;
+    PortalWebServer *m_web = nullptr;
+    QVector<PortalCard> m_rows;        // 全部（含隐藏）—— 编辑对话框用它
+    QVector<PortalCard> m_cardViews;   // 真正显示出来的
 
     QWidget *m_cardHost = nullptr;
     QLabel *m_status = nullptr;
     QLabel *m_hint = nullptr;
+    QLabel *m_webStatus = nullptr;
+    QPushButton *m_webCopy = nullptr;
+    QPushButton *m_webTakeover = nullptr;
     QCheckBox *m_udp = nullptr;
     QCheckBox *m_webOnly = nullptr;
     QPushButton *m_editBtn = nullptr;
@@ -102,10 +94,7 @@ private:
 
     QTableWidget *m_table = nullptr;
     QTimer *m_timer = nullptr;
-
-    quint64 m_prevTotal = 0;
-    quint64 m_prevIdle = 0;
-    bool    m_havePrevCpu = false;
+    bool m_cpuPending = false;
     QString m_lastStatus;
 };
 

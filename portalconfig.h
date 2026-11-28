@@ -23,6 +23,11 @@
 //      hidden = false
 //      manual = false
 //      url = ""
+//
+//  同一份文件里还有网页版的两个设置（`[web]`）：
+//      [web]
+//      enabled = true
+//      port = 8088
 // ─────────────────────────────────────────────────────────────
 struct PortalCardEdit
 {
@@ -49,6 +54,11 @@ public:
     const QVector<PortalCardEdit> &edits() const { return m_edits; }
     void setEdits(const QVector<PortalCardEdit> &edits) { m_edits = edits; }
 
+    // 网页版（工具箱自己起的那个）。默认开、8088。
+    bool    webEnabled() const { return m_webEnabled; }
+    quint16 webPort() const { return m_webPort; }
+    void    setWeb(bool enabled, quint16 port) { m_webEnabled = enabled; m_webPort = port ? port : 8088; }
+
     const PortalCardEdit *find(quint16 port, Ports::Proto proto) const;
     void upsert(const PortalCardEdit &edit);      // 同端口覆盖，否则追加
     void remove(quint16 port, Ports::Proto proto);
@@ -56,6 +66,8 @@ public:
 private:
     QString m_path;
     QVector<PortalCardEdit> m_edits;
+    bool    m_webEnabled = true;
+    quint16 m_webPort = 8088;
 };
 
 #endif // PORTALCONFIG_H

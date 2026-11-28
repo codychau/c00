@@ -40,6 +40,10 @@ set(APP_SOURCES
     portscan.h
     portalconfig.cpp
     portalconfig.h
+    portalservice.cpp
+    portalservice.h
+    portalwebserver.cpp
+    portalwebserver.h
     portalpage.cpp
     portalpage.h
     nasboardwidget.cpp

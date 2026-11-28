@@ -40,6 +40,18 @@ bool PortalCardStore::load()
 
     try {
         const toml::table tbl = toml::parse_file(m_path.toStdString());
+
+        // [web]：网页版的开关与端口。放在 card 数组的判空之前 ——
+        // 只写了 [web]、还没写过任何卡片时，配置文件里没有 [[card]]，
+        // 早退会把端口设置一起吞掉。
+        if (const toml::table *web = tbl.get_as<toml::table>("web")) {
+            if (auto *v = web->get("enabled")) m_webEnabled = v->value_or(true);
+            if (auto *v = web->get("port")) {
+                const int p = int(v->value_or(int64_t(8088)));
+                if (p > 0 && p <= 65535) m_webPort = static_cast<quint16>(p);
+            }
+        }
+
         const toml::node *arrNode = tbl.get("card");
         if (!arrNode || !arrNode->is_array()) return true;
 
@@ -90,6 +102,11 @@ bool PortalCardStore::save() const
         if (!e.url.isEmpty()) t.emplace("url", e.url.toStdString());
         cards.push_back(std::move(t));
     }
+    toml::table web;
+    web.emplace("enabled", m_webEnabled);
+    web.emplace("port", int64_t(m_webPort));
+    root.emplace("web", std::move(web));
+
     root.emplace("card", std::move(cards));
 
     QDir().mkpath(QFileInfo(m_path).absolutePath());

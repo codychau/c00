@@ -1,35 +1,29 @@
 #include "portalpage.h"
 
 #include "nasmodel.h"
+#include "portalwebserver.h"
 #include "theme.h"
 
 #include <QApplication>
 #include <QCheckBox>
 #include <QClipboard>
-#include <QAbstractSocket>
 #include <QDialog>
 #include <QDir>
-#include <QFile>
 #include <QFileInfo>
 #include <QFontMetrics>
 #include <QFrame>
 #include <QHBoxLayout>
 #include <QHeaderView>
-#include <QHostAddress>
-#include <QLayout>
 #include <QLabel>
+#include <QLayout>
 #include <QMessageBox>
-#include <QNetworkInterface>
 #include <QProcess>
 #include <QProgressBar>
 #include <QPushButton>
 #include <QScrollArea>
-#include <QSet>
-#include <QStandardPaths>
-#include <QStorageInfo>
 #include <QShowEvent>
+#include <QStandardPaths>
 #include <QTableWidget>
-#include <QThread>
 #include <QTimer>
 #include <QVBoxLayout>
 
@@ -41,7 +35,7 @@ static constexpr int kCardWidth = 300;
 
 // ── 流式布局（Qt 官方 FlowLayout 的简化版）─────────────────────
 // 卡片数量随扫描结果变，固定列数在窄窗口下会把卡片挤成一条，
-// 所以按可用宽度排：放不下就换行。只实现这页用得上的部分。
+// 所以按可用宽度排：放不下就换行。
 class FlowLayout : public QLayout
 {
 public:
@@ -131,8 +125,6 @@ QWidget *sectionTitle(const QString &text)
 PortalPage::PortalPage(QWidget *parent)
     : QWidget(parent)
 {
-    m_store.load();
-
     auto *root = new QVBoxLayout(this);
     root->setContentsMargins(0, kTopbarInset, 0, 0);
     root->setSpacing(0);
@@ -140,8 +132,7 @@ PortalPage::PortalPage(QWidget *parent)
     auto *scroll = new QScrollArea(this);
     scroll->setWidgetResizable(true);
     scroll->setFrameShape(QFrame::NoFrame);
-    // 与 NAS 页同一个决定：只给竖条。内容最小宽度都落在 800 以内，
-    // 而窗口最小宽度 1208 —— 横条永远不会需要，留着只会白占高度。
+    // 与 NAS 页同一个决定：只给竖条（窗口最小宽度 1208，内容放得下）
     scroll->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
 
     auto *content = new QWidget();
@@ -151,7 +142,7 @@ PortalPage::PortalPage(QWidget *parent)
     scroll->setWidget(content);
     root->addWidget(scroll, 1);
 
-    // 卡片外观（颜色只从 Theme 取，不在页面里写死十六进制）
+    // 卡片外观（颜色只从 Theme 取）
     setStyleSheet(QString(
         "QFrame#portalCard, QFrame#metricCard {"
         "  background: %1; border: 1px solid %2; border-radius: 10px; }"
@@ -188,6 +179,29 @@ PortalPage::PortalPage(QWidget *parent)
     tools->addWidget(m_status);
     v->addLayout(tools);
 
+    // ── 网页版：状态 + 复制地址 + 停掉 nginx 门户 ──
+    auto *webRow = new QHBoxLayout();
+    webRow->setSpacing(8);
+    m_webStatus = new QLabel("网页版：启动中…");
+    m_webStatus->setProperty("role", "mute");
+    m_webStatus->setWordWrap(true);
+    webRow->addWidget(m_webStatus, 1);
+
+    m_webCopy = new QPushButton("复制网页版地址");
+    m_webCopy->setProperty("role", "tool");
+    connect(m_webCopy, &QPushButton::clicked, this, [this]() {
+        copyToClipboard(m_web ? m_web->url() : QString());
+    });
+    webRow->addWidget(m_webCopy);
+
+    m_webTakeover = new QPushButton("停掉 nginx 门户");
+    m_webTakeover->setProperty("role", "tool");
+    m_webTakeover->setToolTip("8088 被宿主上的 nginx 门户 pod（portal）占着时，"
+                              "把它停掉并删除，8088 交给工具箱的网页版");
+    connect(m_webTakeover, &QPushButton::clicked, this, &PortalPage::retireNginxPortal);
+    webRow->addWidget(m_webTakeover);
+    v->addLayout(webRow);
+
     m_hint = new QLabel();
     m_hint->setProperty("role", "mute");
     m_hint->setWordWrap(true);
@@ -213,7 +227,6 @@ PortalPage::PortalPage(QWidget *parent)
     v->addWidget(hint2);
 
     m_cardHost = new QWidget();
-    auto *flow = new FlowLayout(m_cardHost, 0, 10, 10);
     v->addWidget(m_cardHost);
 
     // ── 端口速查表 ──
@@ -232,10 +245,15 @@ PortalPage::PortalPage(QWidget *parent)
 
     v->addStretch(1);
 
-    // 定时刷新只在页面可见时跑（看不见的页面还在每 10 秒扫一遍 /proc 是浪费）
+    // 定时刷新只在页面可见时跑
     m_timer = new QTimer(this);
     m_timer->setInterval(10000);
     connect(m_timer, &QTimer::timeout, this, &PortalPage::refreshAll);
+
+    // 网页版：数据与这一页同源（同一个 PortalData），端口来自 portal.toml
+    m_web = new PortalWebServer(&m_data, this);
+    if (m_data.store().webEnabled())
+        m_web->start(m_data.store().webPort());   // 失败会自己重试，状态在 refreshWebUi 里说
 
     refreshAll();
 }
@@ -295,96 +313,33 @@ void PortalPage::refreshPortTable()
 
 void PortalPage::refreshAll()
 {
-    scanPorts();
+    m_data.refresh(m_udp && m_udp->isChecked());
     rebuildCards();
     refreshResources();
     refreshHint();
+    refreshWebUi();
 
     int noOwner = 0;
-    for (const Ports::Listener &l : m_listeners)
+    for (const Ports::Listener &l : m_data.listeners())
         if (l.pid <= 0) ++noOwner;
     setStatus(QString("扫描到 %1 个监听端口 · %2 张卡片%3")
-                  .arg(m_listeners.size())
+                  .arg(m_data.listeners().size())
                   .arg(m_cardViews.size())
                   .arg(noOwner > 0 ? QString("（%1 个看不到归属进程）").arg(noOwner)
                                    : QString()));
 }
 
-void PortalPage::scanPorts()
-{
-    m_listeners = Ports::scan(m_udp && m_udp->isChecked());
-}
-
 void PortalPage::rebuildCards()
 {
-    const QString host = localHost();
-
-    // 先算"所有的"（含隐藏），编辑对话框要用；再筛出显示的。
-    m_rows.clear();
-    for (const Ports::Listener &l : m_listeners) {
-        const PortalCardEdit *e = m_store.find(l.port, l.proto);
-
-        CardView c;
-        c.port = l.port;
-        c.proto = l.proto;
-        c.listening = true;
-        c.known = l.known;
-        c.web = l.web;
-        c.process = l.process;
-        c.binds = l.bindText();
-        c.cmdline = l.cmdline;
-        c.uid = l.uid;
-        c.name = (e && !e->name.isEmpty()) ? e->name
-                                          : (l.known ? l.knownName
-                                                     : (l.process.isEmpty() ? QString("端口 %1").arg(l.port)
-                                                                            : l.process));
-        if (e && !e->note.isEmpty())
-            c.note = e->note;
-        else if (l.known)
-            c.note = l.purpose;
-        else
-            c.note = l.cmdline.isEmpty() ? QString("端口表里没有这个端口，按 HTTP 试打开")
-                                         : l.cmdline;
-        c.url = (e && !e->url.isEmpty()) ? e->url : Ports::urlFor(l, host);
-        c.hidden = e && e->hidden;
-        c.manual = e && e->manual;
-        m_rows << c;
-    }
-
-    // 手动卡片：扫描不到（服务停了、或者干脆是外链）也要在
-    for (const PortalCardEdit &e : m_store.edits()) {
-        if (!e.manual) continue;
-        bool exists = false;
-        for (const CardView &c : m_rows)
-            if (c.port == e.port && c.proto == e.proto) { exists = true; break; }
-        if (exists) continue;
-
-        CardView c;
-        c.port = e.port;
-        c.proto = e.proto;
-        c.manual = true;
-        c.listening = false;
-        c.hidden = e.hidden;
-        c.name = e.name.isEmpty() ? QString("手动卡片 %1").arg(e.port) : e.name;
-        c.note = e.note;
-        c.url = e.url.isEmpty() ? QString("http://%1:%2").arg(host).arg(e.port) : e.url;
-        m_rows << c;
-    }
-
-    std::sort(m_rows.begin(), m_rows.end(), [](const CardView &a, const CardView &b) {
-        if (a.listening != b.listening) return a.listening;   // 在跑的排前面
-        if (a.proto != b.proto) return int(a.proto) < int(b.proto);
-        return a.port < b.port;
-    });
+    m_rows = m_data.cards();
 
     m_cardViews.clear();
-    for (const CardView &c : m_rows) {
+    for (const PortalCard &c : m_rows) {
         if (c.hidden) continue;
         if (m_webOnly && m_webOnly->isChecked() && !c.web && !c.manual) continue;
         m_cardViews << c;
     }
 
-    // 重建卡片控件
     if (m_cardHost) {
         if (auto *old = m_cardHost->layout()) {
             while (QLayoutItem *item = old->takeAt(0)) {
@@ -394,7 +349,7 @@ void PortalPage::rebuildCards()
             delete old;
         }
         auto *flow = new FlowLayout(m_cardHost, 0, 10, 10);
-        for (const CardView &c : m_cardViews)
+        for (const PortalCard &c : m_cardViews)
             flow->addWidget(makeCard(c));
         if (m_cardViews.isEmpty()) {
             auto *empty = new QLabel("没有匹配的端口：换一下过滤条件，或者点「刷新」。");
@@ -404,7 +359,7 @@ void PortalPage::rebuildCards()
     }
 }
 
-QWidget *PortalPage::makeCard(const CardView &v)
+QWidget *PortalPage::makeCard(const PortalCard &v)
 {
     auto *card = new QFrame();
     card->setObjectName("portalCard");
@@ -415,37 +370,32 @@ QWidget *PortalPage::makeCard(const CardView &v)
     lay->setContentsMargins(12, 10, 12, 10);
     lay->setSpacing(6);
 
-    // 标题行：名字 + 端口药丸
     auto *top = new QHBoxLayout();
     top->setSpacing(6);
     auto *name = new QLabel();
     QFont nf = name->font();
     nf.setBold(true);
     name->setFont(nf);
-    const QString title = v.name;
-    name->setText(elide(name, title, kCardWidth - 110));
-    name->setToolTip(title);
+    name->setText(elide(name, v.name, kCardWidth - 110));
+    name->setToolTip(v.name);
     top->addWidget(name, 1);
 
-    auto *pill = new QLabel(QString("%1 %2").arg(Ports::protoLabel(v.proto))
-                               .arg(int(v.port)));
+    auto *pill = new QLabel(QString("%1 %2").arg(v.protoText()).arg(int(v.port)));
     pill->setProperty("role", v.listening ? "pill" : "pill-warn");
     top->addWidget(pill, 0, Qt::AlignTop);
     lay->addLayout(top);
 
-    // 进程 / 绑定地址
     auto *proc = new QLabel();
     proc->setProperty("role", "mute");
-    QString procText = v.listening
-                           ? QString("%1 · %2").arg(v.process.isEmpty() ? "归属未知" : v.process,
-                                                    v.binds.isEmpty() ? "-" : v.binds)
-                           : QString("没有在监听（手动卡片）");
+    const QString procText =
+        v.listening ? QString("%1 · %2").arg(v.process.isEmpty() ? "归属未知" : v.process,
+                                             v.binds.isEmpty() ? "-" : v.binds)
+                    : QString("没有在监听（手动卡片）");
     proc->setText(elide(proc, procText, kCardWidth - 26));
     proc->setToolTip(procText + (v.cmdline.isEmpty() ? QString()
                                                      : QString("\n\n命令行：%1").arg(v.cmdline)));
     lay->addWidget(proc);
 
-    // 地址
     auto *url = new QLabel();
     url->setProperty("role", "mute");
     url->setText(elide(url, v.url, kCardWidth - 26));
@@ -453,7 +403,6 @@ QWidget *PortalPage::makeCard(const CardView &v)
     url->setTextInteractionFlags(Qt::TextSelectableByMouse);
     lay->addWidget(url);
 
-    // 按钮
     auto *btns = new QHBoxLayout();
     btns->setSpacing(6);
     auto *copy = new QPushButton("复制");
@@ -480,13 +429,40 @@ QWidget *PortalPage::makeCard(const CardView &v)
     btns->addStretch(1);
     lay->addLayout(btns);
 
-    QString tip = QString("%1\n%2").arg(title, v.note);
+    QString tip = QString("%1\n%2").arg(v.name, v.note);
     if (!v.binds.isEmpty()) tip += QString("\n\n绑定：%1").arg(v.binds);
     if (v.uid >= 0) tip += QString("\nuid：%1").arg(v.uid);
     if (!v.cmdline.isEmpty()) tip += QString("\n命令行：%1").arg(v.cmdline);
     tip += QString("\n\n%1").arg(v.url);
     card->setToolTip(tip);
     return card;
+}
+
+void PortalPage::refreshWebUi()
+{
+    if (!m_webStatus) return;
+    if (!m_web || !m_data.store().webEnabled()) {
+        m_webStatus->setText("网页版：关掉了（portal.toml 里 [web] enabled = false）");
+        m_webStatus->setStyleSheet("color:" + Theme::textMute().name());
+        if (m_webCopy) m_webCopy->setEnabled(false);
+        if (m_webTakeover) m_webTakeover->setVisible(false);
+        return;
+    }
+    if (m_web->isListening()) {
+        m_webStatus->setText(QString("网页版：%1 　（工具箱自带，不需要 nginx）")
+                                 .arg(m_web->url()));
+        m_webStatus->setStyleSheet("color:" + Theme::ok().name());
+        if (m_webCopy) m_webCopy->setEnabled(true);
+        if (m_webTakeover) m_webTakeover->setVisible(false);
+    } else {
+        m_webStatus->setText(QString("网页版没起来：%1 —— 端口 %2 大概被本机的 nginx 门户"
+                                     "占着；每 5 秒自动重试，对方一停就接管。")
+                                 .arg(m_web->lastError())
+                                 .arg(m_web->port()));
+        m_webStatus->setStyleSheet("color:" + Theme::warn().name());
+        if (m_webCopy) m_webCopy->setEnabled(true);   // 地址先给出来，方便复制备用
+        if (m_webTakeover) m_webTakeover->setVisible(true);
+    }
 }
 
 void PortalPage::refreshHint()
@@ -501,113 +477,46 @@ void PortalPage::refreshHint()
     else
         parts << "本机没有浏览器（也没有 xdg-open）：「打开」会明确报错，"
                  "用「复制」把地址粘到你自己电脑上";
-    parts << QString("配置文件：%1").arg(QDir::toNativeSeparators(m_store.path()));
+    parts << QString("配置：%1").arg(QDir::toNativeSeparators(m_data.store().path()));
     m_hint->setText(parts.join(QString("　·　")));
 }
 
 void PortalPage::refreshResources()
 {
-    // ── CPU：读两次 /proc/stat 才有百分比，第一次只能当基准 ──
-    {
-        QFile stat("/proc/stat");
-        if (stat.open(QIODevice::ReadOnly | QIODevice::Text)) {
-            const QStringList p = QString::fromUtf8(stat.readLine()).split(' ', Qt::SkipEmptyParts);
-            if (p.size() >= 5) {
-                quint64 total = 0;
-                for (int i = 1; i < p.size(); ++i) total += p.at(i).toULongLong();
-                const quint64 idle = p.at(4).toULongLong()
-                                     + (p.size() > 5 ? p.at(5).toULongLong() : 0);
-                if (m_havePrevCpu && total > m_prevTotal) {
-                    const double busy =
-                        100.0 * double((total - m_prevTotal) - (idle - m_prevIdle))
-                        / double(total - m_prevTotal);
-                    const int pct = qBound(0, int(qRound(busy)), 100);
-                    m_cpuVal->setText(QString("%1%").arg(pct));
-                    m_cpuBar->setValue(pct);
-                }
-                m_prevTotal = total;
-                m_prevIdle = idle;
-                if (!m_havePrevCpu) {
-                    // 第一次只有基准，百分比要等下一个采样点。这里补一个 300ms 后的
-                    // 短采样，别让用户盯着 "--" 等满 10 秒的定时器。
-                    m_havePrevCpu = true;
-                    QTimer::singleShot(300, this, &PortalPage::refreshResources);
-                }
-            }
-        }
-        QString load = "--";
-        QFile la("/proc/loadavg");
-        if (la.open(QIODevice::ReadOnly | QIODevice::Text)) {
-            const QStringList p = QString::fromUtf8(la.readLine()).split(' ', Qt::SkipEmptyParts);
-            if (p.size() >= 3) load = QString("%1 / %2 / %3").arg(p.at(0), p.at(1), p.at(2));
-        }
-        m_cpuDetail->setText(QString("%1 核　负载 %2").arg(QThread::idealThreadCount()).arg(load));
+    const PortalMetrics m = m_data.sampleMetrics();
+
+    if (m.cpuValid) {
+        m_cpuVal->setText(QString("%1%").arg(m.cpuPct));
+        m_cpuBar->setValue(m.cpuPct);
+    } else if (!m_cpuPending) {
+        // 第一次只有基准，百分比要等下一个采样点：补一个 300ms 后的短采样，
+        // 别让人盯着 "--" 等满 10 秒的定时器。
+        m_cpuPending = true;
+        QTimer::singleShot(300, this, &PortalPage::refreshResources);
+    }
+    m_cpuDetail->setText(QString("%1 核　负载 %2")
+                             .arg(m.cores > 0 ? QString::number(m.cores) : QString("?"))
+                             .arg(m.load.isEmpty() ? QString("--") : m.load));
+
+    if (m.memTotal > 0) {
+        m_memVal->setText(QString("%1%").arg(m.memPct));
+        m_memBar->setValue(m.memPct);
+        m_memDetail->setText(QString("已用 %1 / %2　可用 %3")
+                                 .arg(PortalData::humanBytes(m.memTotal - m.memAvailable),
+                                      PortalData::humanBytes(m.memTotal),
+                                      PortalData::humanBytes(m.memAvailable)));
     }
 
-    // ── 内存：MemAvailable 才是"现在还能拿多少"，MemFree 会骗人 ──
-    {
-        qint64 total = 0, available = 0;
-        QFile mi("/proc/meminfo");
-        // 必须一次 readAll 再切行：/proc 里的伪文件 size 报 0，QFile::atEnd()
-        // 一上来就是 true，while(!atEnd()) 循环一次都不进（实测）。
-        if (mi.open(QIODevice::ReadOnly | QIODevice::Text)) {
-            const QStringList lines = QString::fromUtf8(mi.readAll()).split('\n');
-            for (const QString &line : lines) {
-                if (line.startsWith("MemTotal:"))
-                    total = line.split(' ', Qt::SkipEmptyParts).value(1).toLongLong() * 1024;
-                else if (line.startsWith("MemAvailable:"))
-                    available = line.split(' ', Qt::SkipEmptyParts).value(1).toLongLong() * 1024;
-            }
-        }
-        if (total > 0) {
-            const qint64 used = total - available;
-            const int pct = qBound(0, int(qRound(100.0 * double(used) / double(total))), 100);
-            m_memVal->setText(QString("%1%").arg(pct));
-            m_memBar->setValue(pct);
-            m_memDetail->setText(QString("已用 %1 / %2　可用 %3")
-                                     .arg(Nas::humanSize(used), Nas::humanSize(total),
-                                          Nas::humanSize(available)));
-        }
-    }
-
-    // ── 磁盘：只看块设备挂载点（不碰网络挂载，stat 一下可能把界面卡住）──
-    {
-        struct Vol { QString mp; int pct; };
-        QVector<Vol> vols;
-        QSet<QString> seenDev;      // 同一个块设备只留一条（bind mount 会重复出现）
-        QFile ms("/proc/mounts");
-        if (ms.open(QIODevice::ReadOnly | QIODevice::Text)) {
-            // 同上：/proc 伪文件 size = 0，不能拿 atEnd() 当循环条件
-            const QStringList lines = QString::fromUtf8(ms.readAll()).split('\n');
-            for (const QString &line : lines) {
-                const QStringList f = line.split(' ', Qt::SkipEmptyParts);
-                if (f.size() < 3) continue;
-                if (!f.at(0).startsWith("/dev/")) continue;
-                if (f.at(2) == "squashfs") continue;
-                if (seenDev.contains(f.at(0))) continue;
-                seenDev.insert(f.at(0));
-                QStorageInfo si(f.at(1));
-                if (!si.isValid() || si.bytesTotal() <= 0) continue;
-                const int pct = qBound(0, int(qRound(
-                                            100.0 * double(si.bytesTotal() - si.bytesAvailable())
-                                            / double(si.bytesTotal()))), 100);
-                vols.append({ f.at(1), pct });
-            }
-        }
-        std::sort(vols.begin(), vols.end(), [](const Vol &a, const Vol &b) {
-            return a.pct > b.pct;
-        });
-        if (!vols.isEmpty()) {
-            m_diskVal->setText(QString("%1%").arg(vols.first().pct));
-            m_diskBar->setValue(vols.first().pct);
-            QStringList lines;
-            for (int i = 0; i < qMin(3, vols.size()); ++i)
-                lines << QString("%1  %2%").arg(vols.at(i).mp).arg(vols.at(i).pct);
-            m_diskDetail->setText(lines.join("\n"));
-        } else {
-            m_diskVal->setText("--");
-            m_diskDetail->setText("没有找到块设备挂载点");
-        }
+    if (!m.vols.isEmpty()) {
+        m_diskVal->setText(QString("%1%").arg(m.vols.first().pct));
+        m_diskBar->setValue(m.vols.first().pct);
+        QStringList lines;
+        for (int i = 0; i < qMin(3, m.vols.size()); ++i)
+            lines << QString("%1  %2%").arg(m.vols.at(i).mount).arg(m.vols.at(i).pct);
+        m_diskDetail->setText(lines.join("\n"));
+    } else {
+        m_diskVal->setText("--");
+        m_diskDetail->setText("没有找到块设备挂载点");
     }
 }
 
@@ -640,54 +549,45 @@ void PortalPage::editCards()
     table->setColumnWidth(2, 170);
     v->addWidget(table, 1);
 
-    // 默认值（用来判断"这一行到底改没改"）连同当前值一起填进表里
-    struct RowDefaults { QString name, note, url; };
-    QVector<RowDefaults> defaults;
-
-    auto fill = [&](const QVector<CardView> &rows) {
+    auto fill = [&](const QVector<PortalCard> &rows) {
         table->setRowCount(rows.size());
-        defaults.clear();
         for (int i = 0; i < rows.size(); ++i) {
-            const CardView &c = rows.at(i);
-            // 取"没有被覆盖时"的默认值
+            const PortalCard &c = rows.at(i);
+
+            // "没有被覆盖时"的默认值：用来判断这一行到底改没改
             const Ports::KnownPort kp = Ports::knownPort(c.port);
-            RowDefaults d;
-            d.name = c.listening
-                         ? (kp.port != 0 ? kp.name
-                                         : (c.process.isEmpty() ? QString("端口 %1").arg(c.port)
-                                                                : c.process))
-                         : QString("手动卡片 %1").arg(c.port);
-            d.note = c.listening
-                         ? (kp.port != 0 ? kp.purpose
-                                         : (c.cmdline.isEmpty() ? QString("端口表里没有这个端口")
-                                                                : c.cmdline))
-                         : QString();
-            d.url = QString("http://%1:%2").arg(localHost()).arg(int(c.port));
-            for (const Ports::Listener &l : m_listeners)
+            const QString defName =
+                c.listening ? (kp.port != 0 ? kp.name
+                                            : (c.process.isEmpty() ? QString("端口 %1").arg(int(c.port))
+                                                                   : c.process))
+                            : QString("手动卡片 %1").arg(int(c.port));
+            QString defNote;
+            if (c.listening)
+                defNote = kp.port != 0 ? kp.purpose
+                                       : (c.cmdline.isEmpty() ? QString("端口表里没有这个端口")
+                                                              : c.cmdline);
+            QString defUrl = QString("http://%1:%2").arg(PortalData::localHost()).arg(int(c.port));
+            for (const Ports::Listener &l : m_data.listeners())
                 if (l.port == c.port && l.proto == c.proto) {
-                    d.url = Ports::urlFor(l, localHost());
+                    defUrl = Ports::urlFor(l, PortalData::localHost());
                     break;
                 }
-            defaults << d;
 
             auto *pItem = new QTableWidgetItem(QString::number(int(c.port)));
-            auto *protoItem = new QTableWidgetItem(Ports::protoLabel(c.proto).toLower());
-            auto *nameItem = new QTableWidgetItem(c.name == d.name ? QString() : c.name);
-            nameItem->setData(Qt::UserRole, d.name);
-            nameItem->setToolTip("留空 = " + d.name);
-            auto *urlItem = new QTableWidgetItem(c.url == d.url ? QString() : c.url);
-            urlItem->setData(Qt::UserRole, d.url);
-            urlItem->setToolTip("留空 = " + d.url);
-            auto *noteItem = new QTableWidgetItem(c.note == d.note ? QString() : c.note);
-            noteItem->setData(Qt::UserRole, d.note);
-            noteItem->setToolTip("留空 = " + d.note);
+            auto *protoItem = new QTableWidgetItem(c.protoText().toLower());
+            auto *nameItem = new QTableWidgetItem(c.name == defName ? QString() : c.name);
+            nameItem->setToolTip("留空 = " + defName);
+            auto *urlItem = new QTableWidgetItem(c.url == defUrl ? QString() : c.url);
+            urlItem->setToolTip("留空 = " + defUrl);
+            auto *noteItem = new QTableWidgetItem(c.note == defNote ? QString() : c.note);
+            noteItem->setToolTip("留空 = " + defNote);
             auto *hiddenItem = new QTableWidgetItem();
             hiddenItem->setFlags(Qt::ItemIsUserCheckable | Qt::ItemIsEnabled);
             hiddenItem->setCheckState(c.hidden ? Qt::Checked : Qt::Unchecked);
             auto *manualItem = new QTableWidgetItem();
             manualItem->setFlags(Qt::ItemIsUserCheckable | Qt::ItemIsEnabled);
             manualItem->setCheckState(c.manual ? Qt::Checked : Qt::Unchecked);
-            // 扫描到的端口不能"删"，但可以隐藏；表格里用只读端口列表达这一点
+
             table->setItem(i, 0, pItem);
             table->setItem(i, 1, protoItem);
             table->setItem(i, 2, nameItem);
@@ -704,14 +604,10 @@ void PortalPage::editCards()
     connect(addBtn, &QPushButton::clicked, &dlg, [table]() {
         const int r = table->rowCount();
         table->insertRow(r);
-        auto mk = [&](const QString &text) {
-            return new QTableWidgetItem(text);
-        };
+        auto mk = [](const QString &text) { return new QTableWidgetItem(text); };
         table->setItem(r, 0, mk(""));
         table->setItem(r, 1, mk("tcp"));
-        auto *n = mk("");
-        n->setData(Qt::UserRole, QString());
-        table->setItem(r, 2, n);
+        table->setItem(r, 2, mk(""));
         table->setItem(r, 3, mk(""));
         table->setItem(r, 4, mk(""));
         auto *h = new QTableWidgetItem();
@@ -746,10 +642,11 @@ void PortalPage::editCards()
 
     auto *resetBtn = new QPushButton("全部恢复默认");
     connect(resetBtn, &QPushButton::clicked, &dlg, [this, &fill]() {
-        m_store.setEdits({});
-        m_store.save();
-        this->rebuildCards();
-        fill(m_rows);
+        m_data.store().setEdits({});
+        m_data.store().save();
+        m_data.refresh(false);
+        rebuildCards();
+        fill(m_data.cards());
     });
     btnRow->addWidget(resetBtn);
     btnRow->addStretch(1);
@@ -773,8 +670,9 @@ void PortalPage::editCards()
                                                                 : QString()));
                 return;
             }
-            const QString protoText = table->item(r, 1) ? table->item(r, 1)->text().trimmed().toLower()
-                                                        : QString("tcp");
+            const QString protoText = table->item(r, 1)
+                                          ? table->item(r, 1)->text().trimmed().toLower()
+                                          : QString("tcp");
             if (protoText != "tcp" && protoText != "udp") {
                 QMessageBox::warning(&dlg, "协议不对",
                                      QString("第 %1 行的协议只能是 tcp 或 udp。").arg(r + 1));
@@ -790,16 +688,15 @@ void PortalPage::editCards()
             e.hidden = table->item(r, 5) && table->item(r, 5)->checkState() == Qt::Checked;
             e.manual = table->item(r, 6) && table->item(r, 6)->checkState() == Qt::Checked;
 
-            // 什么都没改就不落配置：不然配置文件里会冻住一整张默认值，
-            // 以后改了内置端口表也带不动它。
+            // 什么都没改就不落配置：否则配置文件里会冻住一整张默认值
             const bool changed = e.manual || e.hidden || !e.name.isEmpty()
                                  || !e.note.isEmpty() || !e.url.isEmpty();
             if (changed) edits << e;
         }
-        m_store.setEdits(edits);
-        if (!m_store.save()) {
+        m_data.store().setEdits(edits);
+        if (!m_data.store().save()) {
             QMessageBox::warning(&dlg, "保存失败",
-                                 QString("写不进 %1。").arg(m_store.path()));
+                                 QString("写不进 %1。").arg(m_data.store().path()));
         }
         dlg.accept();
     });
@@ -807,15 +704,17 @@ void PortalPage::editCards()
     v->addLayout(btnRow);
 
     if (dlg.exec() == QDialog::Accepted) {
-        m_store.load();
+        m_data.reloadConfig();
+        m_data.refresh(false);
         refreshAll();
-        setStatus(QString("卡片配置已保存到 %1").arg(m_store.path()));
+        setStatus(QString("卡片配置已保存到 %1").arg(m_data.store().path()));
     }
 }
 
 // ── 动作 ─────────────────────────────────────────────────────
 void PortalPage::copyToClipboard(const QString &text)
 {
+    if (text.isEmpty()) { setStatus("没有可复制的地址", true); return; }
     QGuiApplication::clipboard()->setText(text);
     setStatus(QString("已复制：%1").arg(text));
 }
@@ -836,16 +735,14 @@ QString PortalPage::browserExecutable()
 
 void PortalPage::openUrl(const QString &url)
 {
-    // ① 有浏览器就直接起它，不经过 mime 数据库（xdg-open/exo-open 都可能配歪）
+    // ① 有浏览器就直接起它，不经过 mime 数据库
     const QString browser = browserExecutable();
-    if (!browser.isEmpty()) {
-        if (QProcess::startDetached(browser, { url })) {
-            setStatus(QString("已用 %1 打开：%2").arg(QFileInfo(browser).fileName(), url));
-            return;
-        }
+    if (!browser.isEmpty() && QProcess::startDetached(browser, { url })) {
+        setStatus(QString("已用 %1 打开：%2").arg(QFileInfo(browser).fileName(), url));
+        return;
     }
 
-    // ② 退到 xdg-open，并且真的收它的 stderr —— 失败必须说出来，不能静默
+    // ② 退到 xdg-open，收它的 stderr —— 失败必须说出来
     const QString launcher = QStandardPaths::findExecutable("xdg-open");
     if (!launcher.isEmpty()) {
         auto *p = new QProcess(this);
@@ -870,7 +767,7 @@ void PortalPage::openUrl(const QString &url)
         return;
     }
 
-    // ③ 什么都没有：把事实说全，别让"点了没反应"再发生一次
+    // ③ 什么都没有：把事实说全
     QMessageBox::warning(
         this, "这台机器没有浏览器",
         QString("这个容器里找不到任何浏览器，也没有 xdg-open：\n"
@@ -879,9 +776,92 @@ void PortalPage::openUrl(const QString &url)
                 "  · exo-open：%1\n\n"
                 "要用「打开」，先给镜像装一个（例：dnf install firefox），再重建容器。\n"
                 "不想装就用「复制」，把 %2 粘到你自己电脑的浏览器里。")
-            .arg(QStandardPaths::findExecutable("exo-open").isEmpty() ? QString("也没有")
-                                                                     : QString("有，但它没有可启动的浏览器"),
+            .arg(QStandardPaths::findExecutable("exo-open").isEmpty()
+                     ? QString("也没有") : QString("有，但它没有可启动的浏览器"),
                  url));
+}
+
+// ── 停掉宿主上的 nginx 门户（8088 让给工具箱）──────────────────
+void PortalPage::runHostPodman(const QStringList &args,
+                               const std::function<void(bool, const QString &)> &done)
+{
+    // 工具箱跑在容器里，podman 在宿主上。容器是 --privileged 且与宿主同 pid 命名
+    // 空间，所以可以 nsenter 进宿主的 mount 命名空间再执行 —— 这样 podman 看到
+    // 的是宿主的 /var/lib/containers 与 /run，而不是容器里那套空的。
+    auto *p = new QProcess(this);
+    p->setProcessChannelMode(QProcess::MergedChannels);
+    p->setProperty("done", false);
+
+    auto finish = [p, done](bool ok, const QString &out) {
+        if (p->property("done").toBool()) return;
+        p->setProperty("done", true);
+        if (done) done(ok, out);
+        p->deleteLater();
+    };
+
+    connect(p, QOverload<int, QProcess::ExitStatus>::of(&QProcess::finished), this,
+            [p, finish](int code, QProcess::ExitStatus st) {
+                finish(st == QProcess::NormalExit && code == 0,
+                       QString::fromUtf8(p->readAll()).trimmed());
+            });
+    connect(p, &QProcess::errorOccurred, this, [p, finish](QProcess::ProcessError) {
+        const QString out = QString::fromUtf8(p->readAll()).trimmed();
+        finish(false, out.isEmpty() ? QString("起不了 nsenter：%1").arg(p->errorString()) : out);
+    });
+
+    // 卡住超过 30 秒就掐掉：podman 正常不会这么久
+    QTimer::singleShot(30000, p, [p]() {
+        if (p->state() != QProcess::NotRunning) p->kill();
+    });
+
+    QStringList a{ "-t", "1", "-m", "--", "/usr/bin/podman" };
+    a += args;
+    p->start("nsenter", a);
+}
+
+void PortalPage::retireNginxPortal()
+{
+    if (m_web && m_web->isListening()) {
+        setStatus("网页版已经在跑，不用再停 nginx");
+        return;
+    }
+    const auto ans = QMessageBox::warning(
+        this, "停掉 nginx 门户？",
+        QString::fromUtf8(
+            "8088 现在被本机的 nginx 门户占着（podman pod `portal`）。\n\n"
+            "继续会在宿主上执行这两条：\n"
+            "  podman pod stop portal\n"
+            "  podman pod rm -f portal\n\n"
+            "之后 8088 归工具箱的网页版（它每 5 秒重试一次，不用重启工具箱）。\n"
+            "门户的文件 /home/cody/portal 不会被删，只是不再有服务在跑。"),
+        QMessageBox::Yes | QMessageBox::No, QMessageBox::No);
+    if (ans != QMessageBox::Yes) return;
+
+    setStatus("正在停掉 nginx 门户…");
+    runHostPodman({ "pod", "stop", "portal" },
+                  [this](bool ok, const QString &out) {
+        if (!ok) {
+            QMessageBox::warning(this, "停不掉 nginx 门户",
+                                 (out.isEmpty() ? QString("podman 没有输出") : out)
+                                     + QString("\n\n可以手动跑：sudo podman pod stop portal"));
+            setStatus("停 nginx 门户失败", true);
+            return;
+        }
+        runHostPodman({ "pod", "rm", "-f", "portal" },
+                      [this](bool ok2, const QString &out2) {
+            QMessageBox::information(
+                this, ok2 ? "nginx 门户已经写掉" : "停掉了，但删 pod 时报错",
+                ok2 ? QString("pod `portal` 已停止并删除。网页版会在几秒内接管 8088：%1")
+                          .arg(m_web ? m_web->url() : QString())
+                    : QString("pod 已停，删除时报错：\n%1").arg(out2));
+            setStatus(ok2 ? "已停掉 nginx 门户，等网页版接管 8088"
+                          : "nginx 门户已停，但 pod 没删掉", !ok2);
+            // 端口腾出来了：让服务器再试一次，并把状态刷新几次
+            if (m_web) m_web->start(m_web->port());
+            QTimer::singleShot(1200, this, &PortalPage::refreshWebUi);
+            QTimer::singleShot(6000, this, &PortalPage::refreshWebUi);
+        });
+    });
 }
 
 void PortalPage::setStatus(const QString &text, bool bad)
@@ -902,23 +882,13 @@ QString PortalPage::statusText() const
 QStringList PortalPage::cardTitles() const
 {
     QStringList out;
-    for (const CardView &c : m_cardViews) out << c.name;
+    for (const PortalCard &c : m_cardViews) out << c.name;
     return out;
-}
-
-QString PortalPage::localHost()
-{
-    const QList<QHostAddress> addrs = QNetworkInterface::allAddresses();
-    for (const QHostAddress &a : addrs)
-        if (a.protocol() == QAbstractSocket::IPv4Protocol && !a.isLoopback())
-            return a.toString();
-    return QStringLiteral("127.0.0.1");
 }
 
 void PortalPage::showEvent(QShowEvent *event)
 {
     QWidget::showEvent(event);
-    // 切回这一页就重新扫一次：端口是随时会变的
     refreshAll();
     if (m_timer) m_timer->start();
 }

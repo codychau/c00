@@ -43,6 +43,12 @@ A Qt6 desktop tool for Linux, for driving the various jobs a home server has to 
   - **Edit cards** — rename, add a note, hide ports you do not care about, or write a card by hand for something that is not listening (a stopped service, an external link). Stored in `~/.config/ServerToolbox/portal.toml` (inside the container that is the host's `c00-app/config`)
   - **Resource cards** — CPU (interval usage from two `/proc/stat` samples), memory (`MemAvailable`), the fullest disk volume (one entry per block device)
   - **Port lookup table** — the portal's port → purpose table plus the extra rows this machine needs (22 / 111 / 6801 / 33901-33903)
+  - **Web version (8088)** — the same data layer in a browser: the toolbox serves HTTP itself, default
+    `http://<host IP>:8088`, with no nginx and no static files; the page polls `/api/state` every 10 s.
+    Read-only routes: `/`, `/api/state`, `/healthz`. If 8088 is taken (say the old nginx portal is still
+    running) it does not pretend to start: the desktop page says why and retries every 5 s, and the
+    "stop the nginx portal" button stops and removes the host pod `portal` (a confirmation dialog lists
+    the exact commands). The port lives under `[web]` in `~/.config/ServerToolbox/portal.toml`.
 - **📋 Logs** — application logs plus system log viewing
 - **📂 File mounting** — mount management for disk devices
 - **📁 NAS** — pick partitions and drag lines between them: mdadm builds a RAID exported as iSCSI, mergerfs merges several partitions into one directory, or the mirror keeps two copies and exports via SMB
@@ -109,7 +115,6 @@ A Qt6 desktop tool for Linux, for driving the various jobs a home server has to 
       choose whether visitors read the primary or the secondary; while reading the secondary the
       share is **forced read-only** — writes by visitors would be silently overwritten by the next
       sync, which is worse than never allowing them
-
   - **Colour lines under the bays** — a partition that already belongs to an array or a
     merged volume gets a line under its bay; same colour = same volume, hovering names
     the volume, and a matching legend sits right below the panel. Each route is detected

@@ -1,0 +1,83 @@
+#ifndef PORTALSERVICE_H
+#define PORTALSERVICE_H
+
+#include <QString>
+#include <QVector>
+
+#include "portscan.h"
+#include "portalconfig.h"
+
+// ─────────────────────────────────────────────────────────────
+//  服务门户的数据层：扫描端口 → 卡片模型，外加一次资源采样。
+//
+//  桌面页与网页版**必须**看同一份判断（名字怎么起、哪些算 web、隐藏了谁），
+//  否则同一个端口在两处显示不同的名字，用户会以为是两个服务。所以两边都
+//  用这一层，页面只负责画。
+//
+//  单纯读 /proc，不发命令、不碰服务。
+// ─────────────────────────────────────────────────────────────
+struct PortalCard
+{
+    quint16 port = 0;
+    Ports::Proto proto = Ports::Proto::Tcp;
+    QString name;
+    QString note;
+    QString url;
+    QString process;
+    QString binds;
+    QString cmdline;
+    int  uid = -1;
+    bool web = false;        // 已知是 HTTP/Web（决定「打开」给不给）
+    bool known = false;      // 命中内置端口表
+    bool listening = false;  // 现在真在监听（false = 手动卡片）
+    bool manual = false;
+    bool hidden = false;
+
+    QString protoText() const { return Ports::protoLabel(proto); }
+};
+
+struct PortalMetrics
+{
+    bool cpuValid = false;
+    int  cpuPct = 0;
+    int  cores = 0;
+    QString load;
+
+    qint64 memTotal = 0;
+    qint64 memAvailable = 0;
+    int    memPct = 0;
+
+    struct Vol { QString mount; int pct = 0; qint64 total = 0, free = 0; };
+    QVector<Vol> vols;      // 按占用从高到低；同一块设备只留一条
+
+    QString error;          // 采样失败的一句话（正常为空）
+};
+
+class PortalData
+{
+public:
+    explicit PortalData(const QString &configPath = QString());
+
+    void reloadConfig();
+    void refresh(bool includeUdp);        // 扫描端口并重建卡片
+    PortalMetrics sampleMetrics();        // CPU 需要两次采样，第一次 cpuValid=false
+
+    const QVector<PortalCard> &cards() const { return m_cards; }
+    const QVector<Ports::Listener> &listeners() const { return m_listeners; }
+    const PortalCardStore &store() const { return m_store; }
+    PortalCardStore &store() { return m_store; }
+
+    static QString localHost();           // 本机 IPv4（找不到就 127.0.0.1）
+    static QString humanBytes(qint64 bytes);
+
+private:
+    PortalCardStore m_store;
+    QVector<Ports::Listener> m_listeners;
+    QVector<PortalCard> m_cards;
+
+    quint64 m_prevTotal = 0;
+    quint64 m_prevIdle = 0;
+    bool    m_havePrevCpu = false;
+};
+
+#endif // PORTALSERVICE_H
