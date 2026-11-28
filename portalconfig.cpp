@@ -35,7 +35,14 @@ PortalCardStore::PortalCardStore(const QString &configPath)
 
 bool PortalCardStore::load()
 {
+    // 全部先回到默认值再读：load() 可能被"重新读一遍"调用（改完配置、网页版
+    // 保存顺序后都会），字段只在文件里有时才赋值 —— 不重置的话，删掉的那一项
+    // 会一直留着上一次的值（实测：把 host 从配置里删了，"自动"却还显示旧 IP）。
     m_edits.clear();
+    m_order.clear();
+    m_host.clear();
+    m_webEnabled = true;
+    m_webPort = 8088;
     if (!QFileInfo::exists(m_path)) return true;
 
     try {
@@ -45,6 +52,8 @@ bool PortalCardStore::load()
         // 只写了 [web]、还没写过任何卡片时，配置文件里没有 [[card]]，
         // 早退会把端口设置一起吞掉。
         if (const toml::table *web = tbl.get_as<toml::table>("web")) {
+            if (auto *v = web->get("host"))
+                m_host = QString::fromStdString(v->value_or("")).trimmed();
             if (auto *v = web->get("enabled")) m_webEnabled = v->value_or(true);
             if (auto *v = web->get("port")) {
                 const int p = int(v->value_or(int64_t(8088)));
@@ -121,6 +130,7 @@ bool PortalCardStore::save() const
     toml::table web;
     web.emplace("enabled", m_webEnabled);
     web.emplace("port", int64_t(m_webPort));
+    if (!m_host.isEmpty()) web.emplace("host", m_host.toStdString());
     root.emplace("web", std::move(web));
 
     root.emplace("card", std::move(cards));

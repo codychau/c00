@@ -11,6 +11,7 @@
 #include "portalconfig.h"
 
 class QLabel;
+class QComboBox;
 class QPushButton;
 class QCheckBox;
 class QTimer;
@@ -54,6 +55,7 @@ private:
     void refreshResources();
     void refreshPortTable();
     void refreshHint();
+    void refreshHostBox();
     void refreshWebUi();
 
     QWidget *makeCard(const PortalCard &v);
@@ -81,6 +83,9 @@ private:
     QLabel *m_status = nullptr;
     QLabel *m_hint = nullptr;
     QLabel *m_webStatus = nullptr;
+    QComboBox *m_hostBox = nullptr;          // 对外地址（可编辑下拉框）
+    QStringList m_hostItems;                 // 上一次的候选列表
+    bool m_hostUpdating = false;             // 程序改下拉框时别触发保存
     QPushButton *m_webCopy = nullptr;
     QPushButton *m_webTakeover = nullptr;
     QCheckBox *m_udp = nullptr;

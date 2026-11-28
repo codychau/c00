@@ -69,7 +69,10 @@ public:
     const PortalCardStore &store() const { return m_store; }
     PortalCardStore &store() { return m_store; }
 
-    static QString localHost();           // 本机 IPv4（找不到就 127.0.0.1）
+    // 对外地址：配置指定了用它，否则自动挑一个非回环 IPv4
+    QString host() const;
+    static QString detectHost();          // 自动：第一个非回环 IPv4（找不到就 127.0.0.1）
+    static QStringList detectAddresses(); // 下拉框候选：本机所有 IPv4（回环排最后）
     static QString humanBytes(qint64 bytes);
 
 private:

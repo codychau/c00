@@ -23,13 +23,32 @@ void PortalData::reloadConfig()
     m_store.load();
 }
 
-QString PortalData::localHost()
+QString PortalData::detectHost()
 {
     const QList<QHostAddress> addrs = QNetworkInterface::allAddresses();
     for (const QHostAddress &a : addrs)
         if (a.protocol() == QAbstractSocket::IPv4Protocol && !a.isLoopback())
             return a.toString();
     return QStringLiteral("127.0.0.1");
+}
+
+QStringList PortalData::detectAddresses()
+{
+    QStringList out;
+    const QList<QHostAddress> addrs = QNetworkInterface::allAddresses();
+    for (const QHostAddress &a : addrs) {
+        if (a.protocol() != QAbstractSocket::IPv4Protocol) continue;
+        if (a.isLoopback()) continue;
+        if (!out.contains(a.toString())) out << a.toString();
+    }
+    out << QStringLiteral("127.0.0.1");   // 只在本机看的时候用
+    return out;
+}
+
+QString PortalData::host() const
+{
+    const QString configured = m_store.host();
+    return configured.isEmpty() ? detectHost() : configured;
 }
 
 QString PortalData::humanBytes(qint64 bytes)
@@ -39,7 +58,7 @@ QString PortalData::humanBytes(qint64 bytes)
 
 void PortalData::refresh(bool includeUdp)
 {
-    const QString host = localHost();
+    const QString host = this->host();
     m_listeners = Ports::scan(includeUdp);
 
     m_cards.clear();

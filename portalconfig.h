@@ -60,6 +60,10 @@ public:
     // 网页版（工具箱自己起的那个）。默认开、8088。
     bool    webEnabled() const { return m_webEnabled; }
     quint16 webPort() const { return m_webPort; }
+    // 对外地址：空 = 自动挑一个非回环 IPv4。多网卡（WiFi / 隧道 / 有线）时
+    // 自动挑的可能不是你能访问的那张，所以要能指定。
+    QString host() const { return m_host; }
+    void    setHost(const QString &h) { m_host = h.trimmed(); }
     void    setWeb(bool enabled, quint16 port) { m_webEnabled = enabled; m_webPort = port ? port : 8088; }
 
     // 卡片顺序（拖动排序的结果）。空 = 用默认顺序（在监听的在前面，按端口号）。
@@ -75,6 +79,7 @@ private:
     QVector<PortalCardEdit> m_edits;
     bool    m_webEnabled = true;
     quint16 m_webPort = 8088;
+    QString m_host;
     QStringList m_order;
 };
 

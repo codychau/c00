@@ -7,6 +7,7 @@
 #include <QApplication>
 #include <QCheckBox>
 #include <QClipboard>
+#include <QComboBox>
 #include <QDialog>
 #include <QDir>
 #include <QFileInfo>
@@ -32,6 +33,8 @@
 
 static constexpr int kTopbarInset = 52;
 static constexpr int kCardWidth = 300;
+// 对外地址下拉框里的「自动」项
+static constexpr const char *kAutoHost = "自动（每次启动重新挑）";
 
 // ── 流式布局（Qt 官方 FlowLayout 的简化版）─────────────────────
 // 卡片数量随扫描结果变，固定列数在窄窗口下会把卡片挤成一条，
@@ -182,6 +185,26 @@ PortalPage::PortalPage(QWidget *parent)
     // ── 网页版：状态 + 复制地址 + 停掉 nginx 门户 ──
     auto *webRow = new QHBoxLayout();
     webRow->setSpacing(8);
+    auto *hostLbl = new QLabel("对外地址");
+    hostLbl->setProperty("role", "mute");
+    webRow->addWidget(hostLbl);
+    m_hostBox = new QComboBox();
+    m_hostBox->setEditable(true);
+    m_hostBox->setInsertPolicy(QComboBox::NoInsert);
+    m_hostBox->setMinimumWidth(150);
+    m_hostBox->setToolTip("卡片和网页版地址里用的 IP。多网卡（WiFi / 隧道 / 有线）时，"
+                          "自动挑的那个可能不是你访问的那张 —— 在这里选对，或者直接输入。"
+                          "\n选「自动」= 每次启动重新挑一个非回环 IPv4。");
+    connect(m_hostBox, &QComboBox::currentTextChanged, this, [this](const QString &text) {
+        if (m_hostUpdating) return;
+        const QString h = text.trimmed();
+        if (h.isEmpty()) return;
+        m_data.store().setHost(h == QString::fromUtf8(kAutoHost) ? QString() : h);
+        m_data.store().save();
+        refreshAll();          // 卡片里的地址、网页版地址都跟着变
+    });
+    webRow->addWidget(m_hostBox);
+
     m_webStatus = new QLabel("网页版：启动中…");
     m_webStatus->setProperty("role", "mute");
     m_webStatus->setWordWrap(true);
@@ -319,6 +342,7 @@ void PortalPage::refreshAll()
     rebuildCards();
     refreshResources();
     refreshHint();
+    refreshHostBox();
     refreshWebUi();
 
     int noOwner = 0;
@@ -467,6 +491,26 @@ void PortalPage::refreshWebUi()
     }
 }
 
+// 对外地址下拉框：本机所有 IPv4 + 「自动」。可编辑，所以也能直接写域名/别名。
+// 只在候选列表变了（插拔网卡、连上隧道）且用户没在编辑时重建，避免打字打到一半被清掉。
+void PortalPage::refreshHostBox()
+{
+    if (!m_hostBox) return;
+    const QStringList addrs = PortalData::detectAddresses();
+    if (addrs != m_hostItems) {
+        m_hostItems = addrs;
+        m_hostUpdating = true;
+        m_hostBox->clear();
+        m_hostBox->addItem(QString::fromUtf8(kAutoHost));
+        m_hostBox->addItems(addrs);
+        m_hostUpdating = false;
+    }
+    m_hostUpdating = true;
+    const QString configured = m_data.store().host();
+    m_hostBox->setCurrentText(configured.isEmpty() ? QString::fromUtf8(kAutoHost) : configured);
+    m_hostUpdating = false;
+}
+
 void PortalPage::refreshHint()
 {
     if (!m_hint) return;
@@ -568,10 +612,10 @@ void PortalPage::editCards()
                 defNote = kp.port != 0 ? kp.purpose
                                        : (c.cmdline.isEmpty() ? QString("端口表里没有这个端口")
                                                               : c.cmdline);
-            QString defUrl = QString("http://%1:%2").arg(PortalData::localHost()).arg(int(c.port));
+            QString defUrl = QString("http://%1:%2").arg(m_data.host()).arg(int(c.port));
             for (const Ports::Listener &l : m_data.listeners())
                 if (l.port == c.port && l.proto == c.proto) {
-                    defUrl = Ports::urlFor(l, PortalData::localHost());
+                    defUrl = Ports::urlFor(l, m_data.host());
                     break;
                 }
 

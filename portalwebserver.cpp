@@ -51,7 +51,8 @@ void PortalWebServer::stop()
 
 QString PortalWebServer::url() const
 {
-    return QString("http://%1:%2").arg(PortalData::localHost()).arg(int(m_port));
+    return QString("http://%1:%2").arg(m_data ? m_data->host() : PortalData::detectHost())
+        .arg(int(m_port));
 }
 
 void PortalWebServer::ensureFresh()
@@ -259,7 +260,7 @@ QByteArray PortalWebServer::stateJson()
     }
 
     QJsonObject root;
-    root["host"] = PortalData::localHost();
+    root["host"] = m_data->host();
     root["port"] = int(m_port);
     root["takenAt"] = QDateTime::currentDateTime().toString("yyyy-MM-dd HH:mm:ss");
     root["cards"] = cardArr;

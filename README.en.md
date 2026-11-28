@@ -54,6 +54,11 @@ A Qt6 desktop tool for Linux, for driving the various jobs a home server has to 
     not pretend to start: the desktop page says why and retries every 5 s, and the "stop the nginx
     portal" button stops and removes the host pod `portal`. The port lives under `[web]` in
     `~/.config/ServerToolbox/portal.toml`.
+  - **Advertised address (multiple NICs)** — the "对外地址" control on the page is an **editable
+    combo box** listing every local IPv4 (plus "自动"); pick one or type it. The auto choice is not
+    necessarily the NIC you reach the box through — this machine has `wlp4s0 10.0.1.221` (WiFi) and
+    `tun0 10.126.126.2` (tunnel) and auto picks the former. Once set, card addresses, the web URL and
+    `/api/state`'s `host` all follow it; it is stored as `[web] host`.
 - **📋 Logs** — application logs plus system log viewing
 - **📂 File mounting** — mount management for disk devices
 - **📁 NAS** — pick partitions and drag lines between them: mdadm builds a RAID exported as iSCSI, mergerfs merges several partitions into one directory, or the mirror keeps two copies and exports via SMB
