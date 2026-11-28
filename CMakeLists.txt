@@ -36,6 +36,12 @@ set(APP_SOURCES
     mountpage.h
     naspage.cpp
     naspage.h
+    portscan.cpp
+    portscan.h
+    portalconfig.cpp
+    portalconfig.h
+    portalpage.cpp
+    portalpage.h
     nasboardwidget.cpp
     nasboardwidget.h
     nasmodel.cpp

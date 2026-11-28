@@ -1,0 +1,61 @@
+#ifndef PORTALCONFIG_H
+#define PORTALCONFIG_H
+
+#include <QString>
+#include <QVector>
+
+#include "portscan.h"
+
+// ─────────────────────────────────────────────────────────────
+//  服务门户卡片的手工覆盖项
+//
+//  扫描出来的卡片是"机器说了算"，但机器不知道你想叫它什么。所以这层只干
+//  三件事：改名/补一句话、隐藏不想看的、以及加一条扫描不到的手动卡片
+//  （服务停了、或者干脆是外链）。
+//
+//  存成 toml，与 scenes.toml 同一个目录（容器里是 /root/.config/ServerToolbox，
+//  宿主上是 ~/c00-app/config，重建容器不丢）：
+//      [[card]]
+//      port = 63569
+//      proto = "tcp"
+//      name = "DSH 控制台"
+//      note = "自己的会话"
+//      hidden = false
+//      manual = false
+//      url = ""
+// ─────────────────────────────────────────────────────────────
+struct PortalCardEdit
+{
+    quint16 port = 0;
+    Ports::Proto proto = Ports::Proto::Tcp;
+    QString name;          // 空 = 用默认（已知端口名 / 进程名）
+    QString note;          // 空 = 用默认（已知用途 / 命令行）
+    bool hidden = false;
+    bool manual = false;   // 端口没在监听也要出卡片
+    QString url;           // 手动卡片的外链；空 = http://<本机>:<端口>
+};
+
+class PortalCardStore
+{
+public:
+    explicit PortalCardStore(const QString &configPath = QString());
+
+    bool load();
+    bool save() const;
+
+    QString path() const { return m_path; }
+    static QString defaultPath();
+
+    const QVector<PortalCardEdit> &edits() const { return m_edits; }
+    void setEdits(const QVector<PortalCardEdit> &edits) { m_edits = edits; }
+
+    const PortalCardEdit *find(quint16 port, Ports::Proto proto) const;
+    void upsert(const PortalCardEdit &edit);      // 同端口覆盖，否则追加
+    void remove(quint16 port, Ports::Proto proto);
+
+private:
+    QString m_path;
+    QVector<PortalCardEdit> m_edits;
+};
+
+#endif // PORTALCONFIG_H

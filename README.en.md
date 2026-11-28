@@ -37,6 +37,12 @@ A Qt6 desktop tool for Linux, for driving the various jobs a home server has to 
 - **🎮 Media options** — volume and resolution control [experimental]
 - **🤖 AI options** — AI chat
 - **⚙️ Services** — manage system services
+- **🌐 Service portal** — scans the ports this machine is listening on and turns them into cards (no `ss`/`netstat`/`lsof` needed — this image has none of them)
+  - **Port → card** — each card shows the name, port, process and bind addresses, and an address you can open. Names and purposes come from the portal's port table (8088 portal, 63569 DSH, 6080 noVNC, 6090-6092 guests …); unknown ports fall back to the process name, then to "port N"
+  - **Copy / Open** — copy the address, or hand it to the local browser. When the image has no browser (and no `xdg-open`), **Open** says so and how to fix it instead of doing nothing
+  - **Edit cards** — rename, add a note, hide ports you do not care about, or write a card by hand for something that is not listening (a stopped service, an external link). Stored in `~/.config/ServerToolbox/portal.toml` (inside the container that is the host's `c00-app/config`)
+  - **Resource cards** — CPU (interval usage from two `/proc/stat` samples), memory (`MemAvailable`), the fullest disk volume (one entry per block device)
+  - **Port lookup table** — the portal's port → purpose table plus the extra rows this machine needs (22 / 111 / 6801 / 33901-33903)
 - **📋 Logs** — application logs plus system log viewing
 - **📂 File mounting** — mount management for disk devices
 - **📁 NAS** — pick partitions and drag lines between them: mdadm builds a RAID exported as iSCSI, mergerfs merges several partitions into one directory, or the mirror keeps two copies and exports via SMB

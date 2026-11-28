@@ -21,6 +21,7 @@
 #include "logpage.h"
 #include "mountpage.h"
 #include "naspage.h"
+#include "portalpage.h"
 
 // 侧栏宽度对应 demo 01 的 grid-template-columns: 208px 1fr
 static constexpr int kSidebarWidth = 208;
@@ -152,6 +153,7 @@ MainWindow::MainWindow(QWidget *parent)
     addNav("",     "📂", "文件挂载", new MountPage(this),      "SMB / NFS 挂载管理");
     addNav("",     "📁", "NAS", new NasPage(this),            "分区组 RAID 并导出 iSCSI 或 SMB");
     addNav("",     "⚙️", "服务控制", new ServicePage(this),    "systemd 服务");
+    addNav("",     "🌐", "服务门户", new PortalPage(this),      "本机端口与服务卡片");
     addNav("",     "📋", "日志管理", new LogPage(this),        "应用与系统日志");
     addNav("系统", "🎮", "娱乐选项", new EntertainmentPage(this), "音频与媒体输出");
     addNav("",     "🎨", "个性化桌面", new DesktopPage(this),    "壁纸与界面偏好");

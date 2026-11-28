@@ -1,0 +1,128 @@
+#include "portalconfig.h"
+
+#include <QDir>
+#include <QFileInfo>
+#include <QStandardPaths>
+
+#include <toml++/toml.h>
+
+#include <fstream>
+
+namespace {
+
+QString protoToText(Ports::Proto p)
+{
+    return p == Ports::Proto::Udp ? QStringLiteral("udp") : QStringLiteral("tcp");
+}
+
+Ports::Proto protoFromText(const QString &s)
+{
+    return s.compare("udp", Qt::CaseInsensitive) == 0 ? Ports::Proto::Udp : Ports::Proto::Tcp;
+}
+
+} // namespace
+
+QString PortalCardStore::defaultPath()
+{
+    const QString dir = QStandardPaths::writableLocation(QStandardPaths::AppConfigLocation);
+    return dir + "/portal.toml";
+}
+
+PortalCardStore::PortalCardStore(const QString &configPath)
+    : m_path(configPath.isEmpty() ? defaultPath() : configPath)
+{
+}
+
+bool PortalCardStore::load()
+{
+    m_edits.clear();
+    if (!QFileInfo::exists(m_path)) return true;
+
+    try {
+        const toml::table tbl = toml::parse_file(m_path.toStdString());
+        const toml::node *arrNode = tbl.get("card");
+        if (!arrNode || !arrNode->is_array()) return true;
+
+        for (const auto &elem : *arrNode->as_array()) {
+            const toml::table *t = elem.as_table();
+            if (!t) continue;
+
+            PortalCardEdit e;
+            if (auto *v = t->get("port"))
+                e.port = static_cast<quint16>(v->value_or(int64_t(0)));
+            if (e.port == 0) continue;          // 端口是主键，没它这条就废
+            if (auto *v = t->get("proto"))
+                e.proto = protoFromText(QString::fromStdString(v->value_or("tcp")));
+            if (auto *v = t->get("name"))
+                e.name = QString::fromStdString(v->value_or(""));
+            if (auto *v = t->get("note"))
+                e.note = QString::fromStdString(v->value_or(""));
+            if (auto *v = t->get("hidden"))
+                e.hidden = v->value_or(false);
+            if (auto *v = t->get("manual"))
+                e.manual = v->value_or(false);
+            if (auto *v = t->get("url"))
+                e.url = QString::fromStdString(v->value_or(""));
+            m_edits.append(e);
+        }
+    } catch (const toml::parse_error &) {
+        // 文件坏了就当没有覆盖项：卡片退回自动扫描，不能让一个手滑的字符
+        // 把整页变成"读不出配置"。
+        m_edits.clear();
+        return false;
+    }
+    return true;
+}
+
+bool PortalCardStore::save() const
+{
+    toml::table root;
+    toml::array cards;
+
+    for (const PortalCardEdit &e : m_edits) {
+        toml::table t;
+        t.emplace("port", int64_t(e.port));
+        t.emplace("proto", protoToText(e.proto).toStdString());
+        if (!e.name.isEmpty()) t.emplace("name", e.name.toStdString());
+        if (!e.note.isEmpty()) t.emplace("note", e.note.toStdString());
+        t.emplace("hidden", e.hidden);
+        t.emplace("manual", e.manual);
+        if (!e.url.isEmpty()) t.emplace("url", e.url.toStdString());
+        cards.push_back(std::move(t));
+    }
+    root.emplace("card", std::move(cards));
+
+    QDir().mkpath(QFileInfo(m_path).absolutePath());
+    std::ofstream ofs(m_path.toStdString());
+    if (!ofs) return false;
+    ofs << root << "\n";
+    return true;
+}
+
+const PortalCardEdit *PortalCardStore::find(quint16 port, Ports::Proto proto) const
+{
+    for (const PortalCardEdit &e : m_edits)
+        if (e.port == port && e.proto == proto) return &e;
+    return nullptr;
+}
+
+void PortalCardStore::upsert(const PortalCardEdit &edit)
+{
+    for (PortalCardEdit &e : m_edits) {
+        if (e.port == edit.port && e.proto == edit.proto) {
+            e = edit;
+            return;
+        }
+    }
+    m_edits.append(edit);
+}
+
+void PortalCardStore::remove(quint16 port, Ports::Proto proto)
+{
+    for (int i = 0; i < m_edits.size(); ++i) {
+        if (m_edits.at(i).port == port && m_edits.at(i).proto == proto) {
+            m_edits.removeAt(i);
+            return;
+        }
+    }
+}
