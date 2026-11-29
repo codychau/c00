@@ -34,6 +34,9 @@ struct PortalCard
     bool listening = false;  // 现在真在监听（false = 手动卡片）
     bool manual = false;
     bool hidden = false;
+    // 地址指向别的机器 / 域名（外部网址）：本机当然不会监听它，
+    // 界面上别当成"掉线的服务"报红，正常给「打开」就行。
+    bool external = false;
 
     QString protoText() const { return Ports::protoLabel(proto); }
     // 排序用的稳定键（与 portal.toml 里的 order 一致）：端口卡 "tcp/8088"，
@@ -81,6 +84,10 @@ public:
     QString host() const;
     static QString detectHost();          // 自动：第一个非回环 IPv4（找不到就 127.0.0.1）
     static QStringList detectAddresses(); // 下拉框候选：本机所有 IPv4（回环排最后）
+
+    // 端口速查表的行：内置表 + 按本机环境现算的行（带内 IPMI 有没有、
+    // 什么机型）。桌面页和网页版都从这里取，两处不会各写一份。
+    QVector<Ports::PortNote> notes();
 
     // 动作卡片的默认名字/说明（没在配置里覆盖时用）
     static QString defaultSpecialName(const QString &kind);

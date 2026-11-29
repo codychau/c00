@@ -82,6 +82,8 @@ inline const char *kHtml = R"HTML(<!doctype html>
   .row{display:flex;align-items:center;gap:10px;margin-top:auto}
   .status{display:flex;align-items:center;gap:7px;font-size:12px;color:var(--muted);white-space:nowrap}
   .dot{width:8px;height:8px;border-radius:50%;background:var(--offline)}
+  /* 外部地址：不是本机服务，别用"掉线"的红点 */
+  .dot.ext{background:var(--muted)}
   .dot.on{background:var(--online);animation:pulse 2.6s ease-out infinite}
   @keyframes pulse{0%{box-shadow:0 0 0 0 rgba(46,229,107,.45)}
                    70%{box-shadow:0 0 0 8px rgba(46,229,107,0)}100%{box-shadow:0 0 0 0 rgba(46,229,107,0)}}
@@ -322,7 +324,7 @@ function serviceCard(c){
   let open;
   if (locked){
     open = '<button class="btn" data-unlock="' + c.port + '">解锁 token</button>';
-  } else if (c.web){
+  } else if (c.web || c.manual){
     open = '<a class="btn" href="' + esc(url) + '" target="_blank" rel="noopener">打开</a>';
   } else {
     open = '<span class="btn disabled" title="端口表里这个不是网页服务">打开</span>';
@@ -335,7 +337,10 @@ function serviceCard(c){
     else desc = 'token 不可用：' + (g.error || '读不到');
   }
   const meta = c.listening ? ((c.process || '归属未知') + ' · ' + (c.binds || '-'))
-                           : '没有在监听（手动卡片）';
+             : c.external ? '外部地址（本机不检查监听）'
+                          : '没有在监听（手动卡片）';
+  const stateTxt = c.listening ? '监听中' : (c.external ? '外部链接' : '未监听');
+  const dotCls = c.listening ? 'on' : (c.external ? 'ext' : '');
   return '<article class="card" data-key="' + esc(key) + '" style="--accent:' + accent + '">' +
     '<div class="top">' +
       '<div class="icon"><svg viewBox="0 0 24 24">' + (c.web ? ICON_WEB : ICON_PLUG) + '</svg></div>' +
@@ -345,8 +350,7 @@ function serviceCard(c){
     '<div class="desc" title="' + esc(desc) + '">' + esc(desc) + '</div>' +
     '<div class="meta2" title="' + esc(meta) + '">' + esc(meta) + '</div>' +
     '<div class="row">' +
-      '<span class="status"><i class="dot ' + (c.listening ? 'on' : '') + '"></i>' +
-        (c.listening ? '监听中' : '未监听') + '</span>' +
+      '<span class="status"><i class="dot ' + dotCls + '"></i>' + stateTxt + '</span>' +
       '<span class="acts"><button class="ghost" data-copy="' + esc(url) + '">复制</button>' + open + '</span>' +
     '</div>' +
   '</article>';

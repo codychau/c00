@@ -269,9 +269,6 @@ QVector<KnownPort> knownPorts()
           QString::fromUtf8("工具箱自己起的网页版：服务卡片 / 资源卡 / 端口速查表。"), true, "/", "http" },
         { 8093, QString::fromUtf8("bmc-ctl（门户同源代理）"),
           QString::fromUtf8("门户的 /bmc/* 落到这里，再转 ipmitool/racadm；不是给人看的网页。"), false, {}, "http" },
-        { 8443, QString::fromUtf8("ZTE 服务器 BMC"),
-          QString::fromUtf8("中兴 R5300 带外管理（外部入口 pan.nacgame.com:8443，自签证书）。"), true,
-          "/", "https" },
         { 22, QString::fromUtf8("SSH"),
           QString::fromUtf8("opensshd。本工具的所有远程动作最后都走它。"), false, {}, "http" },
         { 111, QString::fromUtf8("rpcbind"),
@@ -321,10 +318,10 @@ QVector<PortNote> portNotes()
         { "33901-33903", QString::fromUtf8("RDP 转发"), QString::fromUtf8("虚机的 3389 各自转发出来") },
         { "8088", QString::fromUtf8("本门户（工具箱自带）"),
           QString::fromUtf8("工具箱的网页版；这里原来是 nginx pod 的静态页") },
-        { "8093", QString::fromUtf8("带内 IPMI（bmc-ctl）"),
-          QString::fromUtf8("iDRAC8（KCS，经 sudoers 白名单）") },
-        { "8443", QString::fromUtf8("ZTE 服务器 BMC（外部）"),
-          QString::fromUtf8("pan.nacgame.com:8443 · 带外管理 · 自签证书（CN=10.43.167.233）") },
+        // 「带内 IPMI」那行不写死：有没有、什么机型都跟机器有关，由
+        // PortalData::notes() 现算（原来这里写死了 iDRAC8，别人装上就看到
+        // 作者的服务器型号）。外置 BMC 这种外链属于某台机器的配置，进
+        // portal.toml 当卡片，不进公共端口表。
         { "22", QString::fromUtf8("SSH"), QString::fromUtf8("远程登录") },
         { "111", QString::fromUtf8("rpcbind"), QString::fromUtf8("RPC 端口映射器（NFS 等）") },
     };

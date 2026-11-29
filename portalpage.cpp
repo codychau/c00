@@ -348,7 +348,8 @@ QWidget *PortalPage::makeMetricCard(const QString &title, const QString &detailH
 
 void PortalPage::refreshPortTable()
 {
-    const QVector<Ports::PortNote> notes = Ports::portNotes();
+    // 行来自 PortalData::notes()：内置表 + 按本机环境现算的「带内 IPMI」
+    const QVector<Ports::PortNote> notes = m_data.notes();
     m_table->setRowCount(notes.size());
     for (int i = 0; i < notes.size(); ++i) {
         auto *p = new QTableWidgetItem(notes.at(i).portLabel);
@@ -417,7 +418,7 @@ void PortalPage::portTableMenu(const QPoint &pos)
     };
 
     QMenu menu(this);
-    const QVector<Ports::PortNote> notes = Ports::portNotes();
+    const QVector<Ports::PortNote> notes = m_data.notes();
     const QModelIndex idx = m_table->indexAt(pos);
     const bool onRow = idx.isValid() && idx.row() >= 0 && idx.row() < notes.size();
 
@@ -583,7 +584,8 @@ QWidget *PortalPage::makeCard(const PortalCard &v)
     top->addWidget(name, 1);
 
     auto *pill = new QLabel(QString("%1 %2").arg(v.protoText()).arg(int(v.port)));
-    pill->setProperty("role", v.listening ? "pill" : "pill-warn");
+    // 外部地址本来就不该在本机监听，别报成"掉线"
+    pill->setProperty("role", (v.listening || v.external) ? "pill" : "pill-warn");
     top->addWidget(pill, 0, Qt::AlignTop);
     lay->addLayout(top);
 
@@ -592,7 +594,8 @@ QWidget *PortalPage::makeCard(const PortalCard &v)
     const QString procText =
         v.listening ? QString("%1 · %2").arg(v.process.isEmpty() ? "归属未知" : v.process,
                                              v.binds.isEmpty() ? "-" : v.binds)
-                    : QString("没有在监听（手动卡片）");
+        : v.external ? QString("外部地址（本机不检查监听）")
+                     : QString("没有在监听（手动卡片）");
     proc->setText(elide(proc, procText, kCardWidth - 26));
     proc->setToolTip(procText + (v.cmdline.isEmpty() ? QString()
                                                      : QString("\n\n命令行：%1").arg(v.cmdline)));

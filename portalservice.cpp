@@ -1,6 +1,7 @@
 #include "portalservice.h"
 
 #include "nasmodel.h"
+#include "portalactions.h"
 
 #include <QFile>
 #include <QHostAddress>
@@ -8,6 +9,7 @@
 #include <QSet>
 #include <QThread>
 #include <QStorageInfo>
+#include <QUrl>
 
 #include <algorithm>
 #include <climits>
@@ -77,6 +79,36 @@ QString PortalData::host() const
 QString PortalData::humanBytes(qint64 bytes)
 {
     return Nas::humanSize(bytes);
+}
+
+// 卡片地址里的主机名；"10.0.0.5:22" 这种没写协议的也要能解析出来
+static QString cardUrlHost(const QString &url)
+{
+    QUrl u(url);
+    if (u.host().isEmpty() && !url.contains("://"))
+        u = QUrl(QStringLiteral("http://") + url);
+    return u.host().toLower();
+}
+
+QVector<Ports::PortNote> PortalData::notes()
+{
+    QVector<Ports::PortNote> out = Ports::portNotes();
+
+    // 「带内 IPMI」这一行跟机器有关：真有 IPMI 才列出来，名字按机型写
+    // （Dell 才叫 iDRAC）。公开分发的程序不能把作者的服务器型号写死在表里。
+    const PortalAct::IpmiEnv env = PortalAct::ipmiEnv();
+    if (env.ok) {
+        Ports::PortNote ipmi;
+        ipmi.portLabel = QStringLiteral("8093");
+        ipmi.name = QString("带内 IPMI（%1）").arg(env.name);
+        ipmi.detail = QString("门户的动作卡片走这里：127.0.0.1:8093 bmc-ctl → "
+                              "本机 ipmitool / racadm（sudo -n 白名单）");
+        int at = out.size();
+        for (int i = 0; i < out.size(); ++i)
+            if (out.at(i).portLabel == QLatin1String("8088")) { at = i + 1; break; }
+        out.insert(at, ipmi);
+    }
+    return out;
 }
 
 void PortalData::refresh(bool includeUdp)
@@ -153,6 +185,20 @@ void PortalData::refresh(bool includeUdp)
         if (a.proto != b.proto) return int(a.proto) < int(b.proto);
         return a.port < b.port;
     };
+
+    // 外部地址（别的机器 / 域名，或者干脆是外链）：本机不监听是正常的 ——
+    // 那台机器上才应该在监听，界面上不该把它报成"掉线的服务"。
+    {
+        const QStringList locals = detectAddresses();
+        for (PortalCard &c : m_cards) {
+            if (c.isSpecial() || c.listening) continue;
+            const QString h = cardUrlHost(c.url);
+            if (h.isEmpty()) continue;
+            if (locals.contains(h, Qt::CaseInsensitive)) continue;
+            if (h == "localhost" || h == "::1" || h.startsWith("127.")) continue;
+            c.external = true;
+        }
+    }
 
     // 用户在网页版上拖动过就按那份顺序（存在 portal.toml 的 order 里）。
     // 没出现在 order 里的卡片（新开的端口、新加的手动卡）排在后面，仍按默认序 ——

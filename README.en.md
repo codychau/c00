@@ -47,6 +47,10 @@ A Qt6 desktop tool for Linux, for driving the various jobs a home server has to 
     covering several ports (6080 / 6081, 6090 / 6091 / 6092, 33901-33903) lists them so you can pick one or
     "create all". The row's name and note are carried into the card, which stays even while the service is
     stopped (a manual card). A port that already has a card is not duplicated — the menu offers "edit card".
+    The "in-band IPMI" row is computed from the machine: it is hidden when no IPMI is detected, and only
+    Dell machines say "iDRAC (model)" (others say "in-band IPMI (IPMI/BMC)"). Out-of-band BMC links are not
+    local ports — they belong to one machine's config, so they live as a card in `portal.toml`, not in this
+    shared table.
   - **Web version (8088)** — the same data layer in a browser, styled and behaving like the old nginx
     portal: dark gradient background, an accent stripe on top of each card, breathing status dots, and a
     grip in the top-right corner for **drag-to-reorder** (saved on drop, plus a "restore default order"

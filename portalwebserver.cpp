@@ -400,6 +400,7 @@ QByteArray PortalWebServer::stateJson()
         o["web"] = c.web;
         o["known"] = c.known;
         o["listening"] = c.listening;
+        o["external"] = c.external;
         o["manual"] = c.manual;
         o["kind"] = c.kind;
         cardArr.append(o);
@@ -433,7 +434,7 @@ QByteArray PortalWebServer::stateJson()
     if (!m.error.isEmpty()) metrics["error"] = m.error;
 
     QJsonArray noteArr;
-    for (const Ports::PortNote &n : Ports::portNotes()) {
+    for (const Ports::PortNote &n : m_data->notes()) {
         QJsonObject o;
         o["port"] = n.portLabel;
         o["name"] = n.name;
