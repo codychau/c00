@@ -66,6 +66,8 @@ A Qt6 desktop tool for Linux, for driving the various jobs a home server has to 
     not pretend to start: the desktop page says why and retries every 5 s, and the "stop the nginx
     portal" button stops and removes the host pod `portal`. The port lives under `[web]` in
     `~/.config/ServerToolbox/portal.toml`.
+    The page title is configurable too: `[web] title = "Home services"` replaces both the browser tab
+    and the big heading (defaults to 服务门户); a page refresh is enough, no restart.
     "Web services only" is **on by default**, and the web version follows it (unchecking it makes both
     surfaces list more cards) — it keeps known HTTP ports plus manual cards, so SSH / raw VNC ports do not
     become cards.

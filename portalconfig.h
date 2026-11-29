@@ -27,10 +27,11 @@
 //  网页版拖动卡片后的顺序也记在这里（顶层 `order`，键是 "tcp/8088" 这种）：
 //      order = ["tcp/63569", "tcp/8088"]
 //
-//  同一份文件里还有网页版的两个设置（`[web]`）：
+//  同一份文件里还有网页版的设置（`[web]`）：
 //      [web]
 //      enabled = true
 //      port = 8088
+//      title = "家里的服务门户"   # 可选：浏览器标签 + 页面大标题
 // ─────────────────────────────────────────────────────────────
 struct PortalCardEdit
 {
@@ -65,6 +66,10 @@ public:
     bool    webOnly() const { return m_webOnly; }
     void    setWebOnly(bool on) { m_webOnly = on; }
 
+    // 网页版的标题（浏览器标签 + 页面大标题）。空 = 默认「服务门户」。
+    QString webTitle() const { return m_webTitle; }
+    void    setWebTitle(const QString &t) { m_webTitle = t.trimmed().left(60); }
+
     bool    webEnabled() const { return m_webEnabled; }
     quint16 webPort() const { return m_webPort; }
     // 对外地址：空 = 自动挑一个非回环 IPv4。多网卡（WiFi / 隧道 / 有线）时
@@ -95,6 +100,7 @@ private:
     bool    m_webEnabled = true;
     quint16 m_webPort = 8088;
     QString m_host;
+    QString m_webTitle;
     QString m_gateUser = QStringLiteral("cody");
     QStringList m_order;
 };

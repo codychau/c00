@@ -372,9 +372,21 @@ void PortalWebServer::respond(QTcpSocket *sock, int code, const QByteArray &type
     sock->disconnectFromHost();       // 数据会先 flush 再断开
 }
 
-QByteArray PortalWebServer::indexHtml() const
+QByteArray PortalWebServer::indexHtml()
 {
-    return QByteArray(PortalWeb::kHtml);
+    ensureFresh();   // 标题也在配置文件里，可能刚被改过
+
+    const QString custom = m_data->store().webTitle();
+    const QString title = custom.isEmpty() ? QStringLiteral("服务门户") : custom.toHtmlEscaped();
+    // 浏览器标签带上英文副标题，页面大标题只用自己的名字
+    const QString pageTitle = custom.isEmpty()
+        ? QStringLiteral("服务门户 · Service Portal")
+        : QString("%1 · 服务门户").arg(title);
+
+    QByteArray html(PortalWeb::kHtml);
+    html.replace("{{TITLE}}", title.toUtf8());
+    html.replace("{{PAGE_TITLE}}", pageTitle.toUtf8());
+    return html;
 }
 
 QByteArray PortalWebServer::stateJson()

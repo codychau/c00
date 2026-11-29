@@ -48,7 +48,7 @@ private:
     void respond(QTcpSocket *sock, int code, const QByteArray &type, const QByteArray &body);
     void ensureFresh();
 
-    QByteArray indexHtml() const;
+    QByteArray indexHtml();          // 非 const：要按配置刷新一次（标题也可能刚改过）
     QByteArray stateJson();
 
     PortalData *m_data = nullptr;

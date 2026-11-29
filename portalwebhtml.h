@@ -22,7 +22,7 @@ inline const char *kHtml = R"HTML(<!doctype html>
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>服务门户 · Service Portal</title>
+<title>{{PAGE_TITLE}}</title>
 <style>
   :root{
     --bg:#0b1020; --panel:rgba(255,255,255,.045); --panel-brd:rgba(255,255,255,.10);
@@ -164,7 +164,7 @@ inline const char *kHtml = R"HTML(<!doctype html>
         <svg viewBox="0 0 24 24"><path d="M4 6h16M4 12h16M4 18h10"/><circle cx="19" cy="18" r="2.4"/></svg>
       </div>
       <div>
-        <h1>服务门户</h1>
+        <h1>{{TITLE}}</h1>
         <div class="sub" id="sub">扫描本机监听端口</div>
       </div>
     </div>
