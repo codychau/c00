@@ -1,6 +1,7 @@
 #include "naspage.h"
 #include "theme.h"
 #include "adminhelper.h"
+#include "containerdetect.h"
 
 #include <QProcess>
 #include <QVBoxLayout>
@@ -120,29 +121,10 @@ static QByteArray captureLsblk()
 }
 
 // 容器里的 /proc/mounts 只有容器自己的挂载（根是 overlay），看不到宿主的
-// / 与 /boot；应用跑在 c00 桌面里时，宿主那一份在 /host/proc/1/mounts。
-// 只给"根/启动分区不摆上盘位"这条判据用 —— 别的地方仍读容器自己的
-// /proc/mounts，那是容器视角的真实路径（mergerfs 的 source 要用它）。
-static QString hostMountsText()
-{
-    const QStringList cands = { QStringLiteral("/host/proc/1/mounts"),
-                                QStringLiteral("/proc/mounts") };
-    for (const QString &p : cands) {
-        QFile f(p);
-        if (f.open(QIODevice::ReadOnly | QIODevice::Text))
-            return QString::fromUtf8(f.readAll());
-    }
-    return QString();
-}
-
-// lsblk 在容器里报的挂载点是 "/host/boot" 这种带前缀的形式，
-// 比较时要换回宿主视角（/boot）。
-static QString hostViewPath(const QString &p)
-{
-    if (p == QLatin1String("/host")) return QStringLiteral("/");
-    if (p.startsWith(QLatin1String("/host/"))) return p.mid(5);
-    return p;
-}
+// / 与 /boot；"哪些分区承载根/启动"这一条判据要用宿主那一份，走
+// Container::hostMountsText() / Container::hostViewPath() —— 和启动时那句容器警告
+// 同一套认宿主的逻辑，两处不会各认各的。
+// 除此以外全页仍读容器自己的视角：mergerfs 的 source 要用容器里的真实路径。
 
 // 承载 /、/boot、/boot/efi 的设备（含 LVM / LUKS 底下真正的分区）。
 // 这些分区永远不该出现在"可加入阵列"的盘位里：根分区进 mergerfs 会把
@@ -156,7 +138,7 @@ static QSet<QString> systemPartitionDevices(const QString &mounts)
         const QStringList f = line.split(' ');
         if (f.size() < 2) continue;
         const QString dev = f[0];
-        const QString mnt = hostViewPath(f[1]);
+        const QString mnt = Container::hostViewPath(f[1]);
         if (!dev.startsWith(QLatin1String("/dev/"))) continue;   // tmpfs / overlay
         const bool critical = mnt == QLatin1String("/")
                            || mnt == QLatin1String("/boot")
@@ -831,13 +813,13 @@ void NasPage::refresh()
     // 承载 / 与 /boot 的设备：整格不摆出来。容器里 lsblk 的挂载点带着
     // "/host" 前缀、容器的 /proc/mounts 又看不到宿主的 /，所以判据要用
     // 宿主那份挂载表（见 systemPartitionDevices）。
-    const QSet<QString> sysParts = systemPartitionDevices(hostMountsText());
+    const QSet<QString> sysParts = systemPartitionDevices(Container::hostMountsText());
 
     for (const Nas::Block &b : all) {
         if (sysParts.contains(b.path)) continue;   // 根分区 / 启动分区
         // 裸机上 mountpoint 直接就是 "/boot"，这条兜住 systemPartitionDevices
         // 认不出的边角（比如 bind 挂载到 /boot 的整盘）。
-        const QString mp = hostViewPath(b.mountpoint);
+        const QString mp = Container::hostViewPath(b.mountpoint);
         if (mp == QLatin1String("/") || mp == QLatin1String("/boot")
             || mp.startsWith(QLatin1String("/boot/")))
             continue;

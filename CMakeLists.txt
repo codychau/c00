@@ -14,6 +14,8 @@ find_package(Qt6 REQUIRED COMPONENTS Core Widgets Network)
 set(APP_SOURCES
     theme.cpp
     theme.h
+    containerdetect.cpp
+    containerdetect.h
     glasspanel.cpp
     glasspanel.h
     mainwindow.cpp

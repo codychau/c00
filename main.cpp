@@ -1,7 +1,9 @@
 #include <QApplication>
+#include <QAbstractButton>
 #include <QCoreApplication>
 #include <QFileInfo>
 #include <QLockFile>
+#include <QMessageBox>
 #include <QTimer>
 #include <QDir>
 #include <QString>
@@ -9,6 +11,7 @@
 #include <csignal>
 #include <cstdio>
 
+#include "containerdetect.h"
 #include "mainwindow.h"
 #include "theme.h"
 #include "healthmonitor.h"
@@ -167,6 +170,14 @@ int main(int argc, char *argv[])
         QCoreApplication app(argc, argv);
         QCoreApplication::setApplicationName("ServerToolbox");
 
+        // 没有界面可弹，容器这事就写进日志：卡片数据来自容器自己的端口扫描，
+        // 不是宿主机的，跑 `--daemon` 的人得看得见这句话
+        const Container::Info ci = Container::detect();
+        if (ci.inContainer)
+            std::fprintf(stderr, "portal daemon: 检测到容器环境（%s），"
+                                 "卡片里的端口与进程是容器自己的，不是宿主机的\n",
+                         qPrintable(ci.runtime));
+
         std::signal(SIGTERM, onSignal);
         std::signal(SIGINT, onSignal);
 
@@ -194,6 +205,42 @@ int main(int argc, char *argv[])
 
     MainWindow w(portalConfig);
     w.show();
+
+    // 容器里跑必然有功能失效，而且失效得没有痕迹：读到的磁盘、进程、端口是
+    // 容器的不是宿主机的（实测容器里 /proc/mounts 的根是 overlay，宿主的
+    // / 与 /boot 不在表里，NAS 页一度把承载根分区的那块盘当成可选分区摆了出来）。
+    // 所以启动时说一次。排在 w.show() 之后 + singleShot(0)：窗口先站好，
+    // 弹窗作为它的从属窗，不会浮在一个还没画出来的窗口上面。
+    {
+        const Container::Info ci = Container::detect();
+        if (ci.inContainer) {
+            // offscreen（无头自检、自动化跑一把）时没人看得见这个弹窗，弹了只会
+            // 把主循环卡在一个看不见的模态框里 —— 那种场合写进 stderr。
+            if (QApplication::platformName() == QLatin1String("offscreen")) {
+                std::fprintf(stderr, "检测到容器环境（%s）：容器环境下部分功能将无法正常使用\n"
+                                     "%s\n", qPrintable(ci.runtime),
+                             qPrintable(ci.detailText()));
+            } else {
+                QTimer::singleShot(0, &w, [&w, ci]() {
+                    QMessageBox box(QMessageBox::Warning,
+                                    QString::fromUtf8("检测到容器环境（%1）").arg(ci.runtime),
+                                    QString::fromUtf8("容器环境下部分功能将无法正常使用"),
+                                    QMessageBox::Ok, &w);
+                    box.setInformativeText(ci.detailText());
+                    box.setDetailedText(ci.evidenceText());
+                    box.button(QMessageBox::Ok)->setText(QString::fromUtf8("知道了"));
+                    // 「显示详情」那颗是 ActionRole 按钮、不在 StandardButton 里，
+                    // 而且没加载翻译时 Qt 给的是英文 "Show Details…" —— 一屏中文里
+                    // 蹦出个英文按钮，按剩下的非「知道了」按钮找出来改写成中文。
+                    for (QAbstractButton *b : box.buttons()) {
+                        if (b == box.button(QMessageBox::Ok)) continue;
+                        b->setText(QString::fromUtf8("显示判定依据"));
+                    }
+                    box.exec();
+                });
+            }
+        }
+    }
 
     return app.exec();
 }

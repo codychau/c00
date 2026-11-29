@@ -203,6 +203,40 @@ A Qt6 desktop tool for Linux, for driving the various jobs a home server has to 
     legitimately share partitions, so selectability stays with `Nas::judge`. But once the
     line is there, nobody has to guess that a partition is still empty.
 
+## Running inside a container (Podman / Docker)
+
+At startup the program checks whether it is running in a container, and if it is, shows a
+warning dialog: *some features cannot work properly in a container*. It has to be a **dialog**
+rather than a line of text on some page — failing inside a container looks like everything
+working: the disks, processes and ports it reads are the container's, not the host's, and
+nothing complains. The real example is in this repo's history: inside a container
+`/proc/mounts` has an overlay as its root, the host's `/` and `/boot` are not in the table at
+all, and the NAS page offered the partition carrying the root filesystem as an array member.
+
+- **Why it claims "container"** (the dialog's *show the evidence* button lists them, it does
+  not just assert): `/run/.containerenv` (left by Podman), `/.dockerenv` (left by Docker), the
+  `container=` environment variable, and whether **our own `/`** is an overlay layer from
+  container storage. The last one deliberately looks only at the root line: the host's own
+  `/proc/self/mountinfo` contains overlay lines of the containers it runs (4 on this machine),
+  so searching the whole table for "containers/storage" would warn people running the program
+  directly on the host that they are "in a container".
+- **The dialog names what specifically is untrustworthy on this machine**, from live checks
+  rather than a canned list: host root not mounted at `/host` → the disk and mount pages list
+  the container's devices; no shared PID namespace with the host → VM management, the service
+  portal and the status page show the container's processes and ports; `/dev/kvm` cannot be
+  opened → VMs cannot start; no systemd in the container → the service page has nothing to
+  manage. Sharing the PID namespace cannot be established by reading the host's
+  `/proc/1/ns/pid` (a magic symlink; reading another process's needs ptrace access, and even
+  `--privileged` gets `Permission denied` here), so it falls back to checking whether our own
+  ns inode is the initial PID namespace's `4026531836`. That can only err conservative
+  (reporting "not shared" when the host is itself a container), never the other way.
+- **`--daemon` (headless) writes it to stderr**, as does `QT_QPA_PLATFORM=offscreen` (the
+  headless self-check) — a modal dialog there would just park the main loop in a box nobody
+  can see
+- **It pops every time and offers no "don't show again"**: this program's normal deployment *is*
+  a rootful Podman desktop container, so a remembered dismissal would silence the only place
+  that says out loud what stays true on every start
+
 ## Dependencies
 
 - Qt6 (Core, Widgets)
