@@ -1,5 +1,6 @@
 #include "portalwebserver.h"
 
+#include "portalactions.h"
 #include "portalgate.h"
 #include "portalservice.h"
 #include "portalwebhtml.h"
@@ -225,6 +226,78 @@ void PortalWebServer::handleRequest(QTcpSocket *sock, const QByteArray &head)
         return;
     }
 
+    // 动作卡片：IPMI 电源 / 定位灯 / 主机关机 / 重启
+    if (method == "POST" && path == "/api/action") {
+        QJsonParseError perr{};
+        const QJsonDocument doc = QJsonDocument::fromJson(body, &perr);
+        if (perr.error != QJsonParseError::NoError || !doc.isObject()) {
+            respond(sock, 400, "application/json; charset=utf-8", R"({"ok":false,"error":"要 JSON"})");
+            return;
+        }
+        const QJsonObject in = doc.object();
+        const QString kind = in.value("kind").toString();
+        const QString verb = in.value("verb").toString();
+        const QString pw = in.value("password").toString();
+
+        // 只认这几种，别的一律拒
+        const bool isIpmi = kind == "ipmi";
+        const bool isHost = kind == "poweroff" || kind == "reboot";
+        if (!isIpmi && !isHost) {
+            respond(sock, 400, "application/json; charset=utf-8",
+                    R"({"ok":false,"error":"不认识的卡片类型"})");
+            return;
+        }
+
+        // IPMI 读状态免密（和旧门户一样）；其它都会改变机器状态 → 要密码
+        if (isIpmi && verb == "status") {
+            QString summary, err;
+            if (!PortalAct::ipmiStatus(&summary, &err, 6000)) {
+                QJsonObject o;
+                o["ok"] = false;
+                o["error"] = err;
+                respond(sock, 500, "application/json; charset=utf-8",
+                        QJsonDocument(o).toJson(QJsonDocument::Compact));
+                return;
+            }
+            QJsonObject o;
+            o["ok"] = true;
+            o["summary"] = summary;
+            respond(sock, 200, "application/json; charset=utf-8",
+                    QJsonDocument(o).toJson(QJsonDocument::Compact));
+            return;
+        }
+
+        const qint64 now = QDateTime::currentMSecsSinceEpoch();
+        if (m_pwFails >= 5 && now - m_pwFirstFailMs < 60000) {
+            respond(sock, 429, "application/json; charset=utf-8",
+                    R"({"ok":false,"error":"密码错误次数太多，等一分钟再试"})");
+            return;
+        }
+        const QString user = m_data->store().gateUser();
+        QString err;
+        if (!Gate::verifyPassword(user, pw, &err)) {
+            if (m_pwFails == 0) m_pwFirstFailMs = now;
+            ++m_pwFails;
+            QJsonObject o;
+            o["ok"] = false;
+            o["error"] = err;
+            respond(sock, 401, "application/json; charset=utf-8",
+                    QJsonDocument(o).toJson(QJsonDocument::Compact));
+            return;
+        }
+        m_pwFails = 0;
+
+        bool ok = false;
+        if (isIpmi) ok = PortalAct::ipmiAction(verb, &err, 15000);
+        else        ok = PortalAct::hostAction(kind, &err, 6000);
+        QJsonObject o;
+        o["ok"] = ok;
+        if (!ok) o["error"] = err;
+        respond(sock, ok ? 200 : 500, "application/json; charset=utf-8",
+                QJsonDocument(o).toJson(QJsonDocument::Compact));
+        return;
+    }
+
     if (method != "GET") {
         respond(sock, 405, "text/plain; charset=utf-8", "只支持 GET（/api/order 除外）");
         return;
@@ -288,6 +361,7 @@ QByteArray PortalWebServer::stateJson()
         o["known"] = c.known;
         o["listening"] = c.listening;
         o["manual"] = c.manual;
+        o["kind"] = c.kind;
         cardArr.append(o);
     }
 

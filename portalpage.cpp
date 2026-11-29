@@ -2,6 +2,7 @@
 
 #include "nasmodel.h"
 #include "portalgate.h"
+#include "portalactions.h"
 #include "portalwebserver.h"
 #include "theme.h"
 
@@ -13,6 +14,7 @@
 #include <QDir>
 #include <QFileInfo>
 #include <QFontMetrics>
+#include <QFormLayout>
 #include <QFrame>
 #include <QHBoxLayout>
 #include <QHeaderView>
@@ -26,6 +28,7 @@
 #include <QPushButton>
 #include <QScrollArea>
 #include <QShowEvent>
+#include <QSpinBox>
 #include <QStandardPaths>
 #include <QTableWidget>
 #include <QUrl>
@@ -184,10 +187,10 @@ PortalPage::PortalPage(QWidget *parent)
     });
     tools->addWidget(m_webOnly);
 
-    m_editBtn = new QPushButton("编辑卡片");
-    m_editBtn->setToolTip("改名、加说明、隐藏不关心的端口，或者手写一张扫描不到的卡片");
-    connect(m_editBtn, &QPushButton::clicked, this, &PortalPage::editCards);
-    tools->addWidget(m_editBtn);
+    m_addBtn = new QPushButton("新增卡片");
+    m_addBtn->setToolTip("加一张手动卡片（端口 / 外链），或者 IPMI、关机、重启这些动作卡片");
+    connect(m_addBtn, &QPushButton::clicked, this, &PortalPage::addCard);
+    tools->addWidget(m_addBtn);
 
     tools->addStretch(1);
     m_status = new QLabel("扫描中…");
@@ -507,13 +510,52 @@ QWidget *PortalPage::makeCard(const PortalCard &v)
         btns->addWidget(open);
     }
 
-    auto *edit = new QPushButton("改卡片");
+    auto *edit = new QPushButton("编辑");
     edit->setProperty("role", "tool");
-    edit->setToolTip("改名、加说明、隐藏，或者加手动卡片");
-    connect(edit, &QPushButton::clicked, this, &PortalPage::editCards);
+    edit->setToolTip("改名、加说明、地址、隐藏；动作卡片还能删掉");
+    connect(edit, &QPushButton::clicked, this, [this, v]() { editCard(v); });
     btns->addWidget(edit);
     btns->addStretch(1);
     lay->addLayout(btns);
+
+    // ── 动作卡片：IPMI 电源 / 关机 / 重启 ──
+    if (v.kind == "ipmi") {
+        auto *st = new QLabel(m_ipmiSummary.isEmpty() ? QString("状态：还没查过")
+                                                      : m_ipmiSummary);
+        st->setProperty("role", "mute");
+        st->setText(elide(st, st->text(), kCardWidth - 26));
+        st->setToolTip(m_ipmiSummary);
+        lay->addWidget(st);
+
+        auto *acts = new QHBoxLayout();
+        acts->setSpacing(6);
+        auto addAct = [this, acts](const QString &label, const QString &verb) {
+            auto *b = new QPushButton(label);
+            b->setProperty("role", "tool");
+            connect(b, &QPushButton::clicked, this,
+                    [this, verb, label]() { runIpmiAction(verb, label); });
+            acts->addWidget(b);
+        };
+        addAct("开机", "on");
+        addAct("关机", "off");
+        addAct("重启", "cycle");
+        addAct("定位灯", "identify-on");
+        acts->addStretch(1);
+        lay->addLayout(acts);
+
+        auto *q = new QPushButton("查状态");
+        q->setProperty("role", "tool");
+        connect(q, &QPushButton::clicked, this, &PortalPage::queryIpmiStatus);
+        lay->addWidget(q, 0, Qt::AlignLeft);
+    } else if (v.kind == "poweroff" || v.kind == "reboot") {
+        const QString label = v.kind == "poweroff" ? QString("关机") : QString("重启");
+        auto *b = new QPushButton(label);
+        b->setProperty("role", "danger");
+        b->setToolTip(QString("执行 systemctl %1；会先确认").arg(v.kind));
+        connect(b, &QPushButton::clicked, this,
+                [this, kind = v.kind]() { runHostAction(kind); });
+        lay->addWidget(b, 0, Qt::AlignLeft);
+    }
 
     QString tip = QString("%1\n%2").arg(v.name, v.note);
     if (!v.binds.isEmpty()) tip += QString("\n\n绑定：%1").arg(v.binds);
@@ -626,195 +668,253 @@ void PortalPage::refreshResources()
     }
 }
 
-// ── 编辑卡片 ─────────────────────────────────────────────────
-void PortalPage::editCards()
+// ── 单张卡片：编辑 / 删除 ─────────────────────────────────────
+void PortalPage::editCard(const PortalCard &v)
+{
+    // 默认值：用来判断"这一项到底改没改"，没改就不落配置（不然默认值会被冻在
+    // 配置文件里，以后改内置端口表就带不动了）。
+    QString defName, defNote, defUrl;
+    if (v.isSpecial()) {
+        defName = PortalData::defaultSpecialName(v.kind);
+        defNote = PortalData::defaultSpecialNote(v.kind);
+    } else {
+        const Ports::KnownPort kp = Ports::knownPort(v.port);
+        const Ports::Listener *l = nullptr;
+        for (const Ports::Listener &x : m_data.listeners())
+            if (x.port == v.port && x.proto == v.proto) { l = &x; break; }
+        defName = kp.port != 0 ? kp.name
+                 : (l && !l->process.isEmpty() ? l->process
+                                               : QString("端口 %1").arg(int(v.port)));
+        defNote = kp.port != 0 ? kp.purpose
+                 : (l && !l->cmdline.isEmpty() ? l->cmdline
+                                               : QString("端口表里没有这个端口"));
+        defUrl = l ? Ports::urlFor(*l, m_data.host())
+                   : QString("http://%1:%2").arg(m_data.host()).arg(int(v.port));
+    }
+
+    QDialog dlg(this);
+    dlg.setWindowTitle(QString("编辑「%1」").arg(v.name));
+    auto *lay = new QVBoxLayout(&dlg);
+    auto *form = new QFormLayout();
+    auto *name = new QLineEdit(v.name);
+    name->setPlaceholderText(defName);
+    auto *note = new QLineEdit(v.note);
+    note->setPlaceholderText(defNote);
+    form->addRow("名称", name);
+    form->addRow("说明", note);
+    QLineEdit *url = nullptr;
+    if (!v.isSpecial()) {
+        url = new QLineEdit(v.url);
+        url->setPlaceholderText(defUrl);
+        form->addRow("地址", url);
+    }
+    auto *hidden = new QCheckBox("隐藏这张卡片（扫描还在，只是不显示）");
+    hidden->setChecked(v.hidden);
+    form->addRow(QString(), hidden);
+    lay->addLayout(form);
+
+    auto *btns = new QHBoxLayout();
+    QPushButton *del = nullptr;
+    if (v.isSpecial() || v.manual) {
+        del = new QPushButton("删除卡片");
+        del->setProperty("role", "danger");
+        btns->addWidget(del);
+    }
+    btns->addStretch(1);
+    auto *cancel = new QPushButton("取消");
+    auto *ok = new QPushButton("保存");
+    ok->setProperty("role", "primary");
+    btns->addWidget(cancel);
+    btns->addWidget(ok);
+    lay->addLayout(btns);
+
+    bool doDelete = false;
+    if (del) {
+        connect(del, &QPushButton::clicked, &dlg, [&]() {
+            if (QMessageBox::question(&dlg, "删除卡片",
+                    "这张卡片会从配置里删掉（端口扫描本身不受影响）。继续？",
+                    QMessageBox::Yes | QMessageBox::No, QMessageBox::No) != QMessageBox::Yes)
+                return;
+            doDelete = true;
+            dlg.accept();
+        });
+    }
+    connect(cancel, &QPushButton::clicked, &dlg, &QDialog::reject);
+    connect(ok, &QPushButton::clicked, &dlg, &QDialog::accept);
+    if (dlg.exec() != QDialog::Accepted) return;
+
+    if (doDelete) {
+        if (v.isSpecial()) m_data.store().removeKind(v.kind);
+        else m_data.store().remove(v.port, v.proto);
+        m_data.store().save();
+        m_data.reloadConfig();
+        m_data.refresh(m_udp && m_udp->isChecked());
+        refreshAll();
+        setStatus(QString("已删除卡片：%1").arg(v.name));
+        return;
+    }
+
+    PortalCardEdit e;
+    e.kind = v.kind;
+    e.port = v.port;
+    e.proto = v.proto;
+    e.manual = v.manual || v.isSpecial();
+    const QString nm = name->text().trimmed();
+    const QString nt = note->text().trimmed();
+    e.name = (nm == defName) ? QString() : nm;
+    e.note = (nt == defNote) ? QString() : nt;
+    e.hidden = hidden->isChecked();
+    if (url) {
+        const QString u = url->text().trimmed();
+        e.url = (u == defUrl) ? QString() : u;
+    }
+    if (!e.manual && e.name.isEmpty() && e.note.isEmpty() && e.url.isEmpty() && !e.hidden)
+        m_data.store().remove(v.port, v.proto);     // 全默认 → 不留覆盖项
+    else
+        m_data.store().upsert(e);
+    m_data.store().save();
+    m_data.reloadConfig();
+    m_data.refresh(m_udp && m_udp->isChecked());
+    refreshAll();
+    setStatus(QString("已保存卡片：%1").arg(nm.isEmpty() ? v.name : nm));
+}
+
+// ── 新增卡片：端口卡片 / IPMI / 关机 / 重启 ──────────────────
+void PortalPage::addCard()
 {
     QDialog dlg(this);
-    dlg.setWindowTitle("编辑服务卡片");
-    dlg.resize(880, 520);
-    auto *v = new QVBoxLayout(&dlg);
+    dlg.setWindowTitle("新增卡片");
+    dlg.setMinimumWidth(420);
+    auto *lay = new QVBoxLayout(&dlg);
+    auto *form = new QFormLayout();
 
-    auto *hint = new QLabel("名称/说明留空 = 用默认（已知端口名或进程名）。"
-                            "「隐藏」只是不显示这张卡，端口还在扫；"
-                            "「手动」= 端口没在监听也留着这张卡（服务停了或本来就只是外链）。");
+    auto *type = new QComboBox();
+    type->addItem("端口卡片（手写端口 / 外链）", "port");
+    type->addItem("IPMI 电源管理（本机 iDRAC）", "ipmi");
+    type->addItem("主机关机（systemctl poweroff）", "poweroff");
+    type->addItem("主机重启（systemctl reboot）", "reboot");
+    form->addRow("类型", type);
+
+    auto *port = new QSpinBox();
+    port->setRange(1, 65535);
+    port->setValue(8080);
+    auto *proto = new QComboBox();
+    proto->addItem("TCP", "tcp");
+    proto->addItem("UDP", "udp");
+    auto *url = new QLineEdit();
+    url->setPlaceholderText("留空 = http://<对外地址>:<端口>");
+    auto *name = new QLineEdit();
+    name->setPlaceholderText("留空 = IPMI 电源管理 / 主机关机 / 主机重启");
+    auto *note = new QLineEdit();
+    note->setPlaceholderText("留空 = 用默认说明");
+    form->addRow("端口", port);
+    form->addRow("协议", proto);
+    form->addRow("地址", url);
+    form->addRow("名称", name);
+    form->addRow("说明", note);
+    lay->addLayout(form);
+
+    auto *hint = new QLabel("动作卡片（IPMI / 关机 / 重启）不需要端口："
+                            "点卡片上的按钮才会执行，执行前会再确认一次。");
     hint->setWordWrap(true);
     hint->setProperty("role", "mute");
-    v->addWidget(hint);
+    lay->addWidget(hint);
 
-    auto *table = new QTableWidget(0, 7);
-    table->setHorizontalHeaderLabels({"端口", "协议", "名称", "地址", "说明", "隐藏", "手动"});
-    table->horizontalHeader()->setSectionResizeMode(0, QHeaderView::ResizeToContents);
-    table->horizontalHeader()->setSectionResizeMode(1, QHeaderView::ResizeToContents);
-    table->horizontalHeader()->setSectionResizeMode(2, QHeaderView::Interactive);
-    table->horizontalHeader()->setSectionResizeMode(3, QHeaderView::Stretch);
-    table->horizontalHeader()->setSectionResizeMode(4, QHeaderView::Stretch);
-    table->horizontalHeader()->setSectionResizeMode(5, QHeaderView::ResizeToContents);
-    table->horizontalHeader()->setSectionResizeMode(6, QHeaderView::ResizeToContents);
-    table->verticalHeader()->hide();
-    table->setSelectionBehavior(QAbstractItemView::SelectRows);
-    table->setColumnWidth(2, 170);
-    v->addWidget(table, 1);
-
-    auto fill = [&](const QVector<PortalCard> &rows) {
-        table->setRowCount(rows.size());
-        for (int i = 0; i < rows.size(); ++i) {
-            const PortalCard &c = rows.at(i);
-
-            // "没有被覆盖时"的默认值：用来判断这一行到底改没改
-            const Ports::KnownPort kp = Ports::knownPort(c.port);
-            const QString defName =
-                c.listening ? (kp.port != 0 ? kp.name
-                                            : (c.process.isEmpty() ? QString("端口 %1").arg(int(c.port))
-                                                                   : c.process))
-                            : QString("手动卡片 %1").arg(int(c.port));
-            QString defNote;
-            if (c.listening)
-                defNote = kp.port != 0 ? kp.purpose
-                                       : (c.cmdline.isEmpty() ? QString("端口表里没有这个端口")
-                                                              : c.cmdline);
-            QString defUrl = QString("http://%1:%2").arg(m_data.host()).arg(int(c.port));
-            for (const Ports::Listener &l : m_data.listeners())
-                if (l.port == c.port && l.proto == c.proto) {
-                    defUrl = Ports::urlFor(l, m_data.host());
-                    break;
-                }
-
-            auto *pItem = new QTableWidgetItem(QString::number(int(c.port)));
-            auto *protoItem = new QTableWidgetItem(c.protoText().toLower());
-            auto *nameItem = new QTableWidgetItem(c.name == defName ? QString() : c.name);
-            nameItem->setToolTip("留空 = " + defName);
-            auto *urlItem = new QTableWidgetItem(c.url == defUrl ? QString() : c.url);
-            urlItem->setToolTip("留空 = " + defUrl);
-            auto *noteItem = new QTableWidgetItem(c.note == defNote ? QString() : c.note);
-            noteItem->setToolTip("留空 = " + defNote);
-            auto *hiddenItem = new QTableWidgetItem();
-            hiddenItem->setFlags(Qt::ItemIsUserCheckable | Qt::ItemIsEnabled);
-            hiddenItem->setCheckState(c.hidden ? Qt::Checked : Qt::Unchecked);
-            auto *manualItem = new QTableWidgetItem();
-            manualItem->setFlags(Qt::ItemIsUserCheckable | Qt::ItemIsEnabled);
-            manualItem->setCheckState(c.manual ? Qt::Checked : Qt::Unchecked);
-
-            table->setItem(i, 0, pItem);
-            table->setItem(i, 1, protoItem);
-            table->setItem(i, 2, nameItem);
-            table->setItem(i, 3, urlItem);
-            table->setItem(i, 4, noteItem);
-            table->setItem(i, 5, hiddenItem);
-            table->setItem(i, 6, manualItem);
-        }
+    auto applyType = [&]() {
+        const bool isPort = type->currentData().toString() == "port";
+        port->setEnabled(isPort);
+        proto->setEnabled(isPort);
+        url->setEnabled(isPort);
     };
-    fill(m_rows);
+    connect(type, &QComboBox::currentIndexChanged, &dlg, [&](int) { applyType(); });
+    applyType();
 
-    auto *btnRow = new QHBoxLayout();
-    auto *addBtn = new QPushButton("新增手动卡片");
-    connect(addBtn, &QPushButton::clicked, &dlg, [table]() {
-        const int r = table->rowCount();
-        table->insertRow(r);
-        auto mk = [](const QString &text) { return new QTableWidgetItem(text); };
-        table->setItem(r, 0, mk(""));
-        table->setItem(r, 1, mk("tcp"));
-        table->setItem(r, 2, mk(""));
-        table->setItem(r, 3, mk(""));
-        table->setItem(r, 4, mk(""));
-        auto *h = new QTableWidgetItem();
-        h->setFlags(Qt::ItemIsUserCheckable | Qt::ItemIsEnabled);
-        h->setCheckState(Qt::Unchecked);
-        table->setItem(r, 5, h);
-        auto *mi = new QTableWidgetItem();
-        mi->setFlags(Qt::ItemIsUserCheckable | Qt::ItemIsEnabled);
-        mi->setCheckState(Qt::Checked);
-        table->setItem(r, 6, mi);
-        table->editItem(table->item(r, 0));
-    });
-    btnRow->addWidget(addBtn);
-
-    auto *delBtn = new QPushButton("删除/隐藏选中");
-    delBtn->setToolTip("手动的行直接删掉；扫描到的行改成「隐藏」（下次扫描还会回来）");
-    connect(delBtn, &QPushButton::clicked, &dlg, [table]() {
-        const QModelIndexList sel = table->selectionModel()->selectedRows();
-        QList<int> rows;
-        for (const QModelIndex &m : sel) rows << m.row();
-        std::sort(rows.begin(), rows.end(), std::greater<int>());
-        for (int r : rows) {
-            auto *manualItem = table->item(r, 6);
-            if (manualItem && manualItem->checkState() == Qt::Checked) {
-                table->removeRow(r);
-            } else if (auto *hiddenItem = table->item(r, 5)) {
-                hiddenItem->setCheckState(Qt::Checked);
-            }
-        }
-    });
-    btnRow->addWidget(delBtn);
-
-    auto *resetBtn = new QPushButton("全部恢复默认");
-    connect(resetBtn, &QPushButton::clicked, &dlg, [this, &fill]() {
-        m_data.store().setEdits({});
-        m_data.store().save();
-        m_data.refresh(false);
-        rebuildCards();
-        fill(m_data.cards());
-    });
-    btnRow->addWidget(resetBtn);
-    btnRow->addStretch(1);
-
-    auto *cancelBtn = new QPushButton("取消");
-    connect(cancelBtn, &QPushButton::clicked, &dlg, &QDialog::reject);
-    btnRow->addWidget(cancelBtn);
-
-    auto *okBtn = new QPushButton("保存");
+    auto *btns = new QHBoxLayout();
+    btns->addStretch(1);
+    auto *cancel = new QPushButton("取消");
+    auto *okBtn = new QPushButton("添加");
     okBtn->setProperty("role", "primary");
-    connect(okBtn, &QPushButton::clicked, &dlg, [this, table, &dlg]() {
-        QVector<PortalCardEdit> edits;
-        for (int r = 0; r < table->rowCount(); ++r) {
-            bool ok = false;
-            const uint port = table->item(r, 0) ? table->item(r, 0)->text().toUInt(&ok) : 0;
-            if (!ok || port == 0 || port > 65535) {
-                QMessageBox::warning(&dlg, "端口不对",
-                                     QString("第 %1 行的端口「%2」不是 1-65535 的数字。")
-                                         .arg(r + 1)
-                                         .arg(table->item(r, 0) ? table->item(r, 0)->text()
-                                                                : QString()));
-                return;
-            }
-            const QString protoText = table->item(r, 1)
-                                          ? table->item(r, 1)->text().trimmed().toLower()
-                                          : QString("tcp");
-            if (protoText != "tcp" && protoText != "udp") {
-                QMessageBox::warning(&dlg, "协议不对",
-                                     QString("第 %1 行的协议只能是 tcp 或 udp。").arg(r + 1));
-                return;
-            }
+    btns->addWidget(cancel);
+    btns->addWidget(okBtn);
+    lay->addLayout(btns);
+    connect(cancel, &QPushButton::clicked, &dlg, &QDialog::reject);
+    connect(okBtn, &QPushButton::clicked, &dlg, &QDialog::accept);
+    if (dlg.exec() != QDialog::Accepted) return;
 
-            PortalCardEdit e;
-            e.port = static_cast<quint16>(port);
-            e.proto = protoText == "udp" ? Ports::Proto::Udp : Ports::Proto::Tcp;
-            e.name = table->item(r, 2) ? table->item(r, 2)->text().trimmed() : QString();
-            e.url = table->item(r, 3) ? table->item(r, 3)->text().trimmed() : QString();
-            e.note = table->item(r, 4) ? table->item(r, 4)->text().trimmed() : QString();
-            e.hidden = table->item(r, 5) && table->item(r, 5)->checkState() == Qt::Checked;
-            e.manual = table->item(r, 6) && table->item(r, 6)->checkState() == Qt::Checked;
-
-            // 什么都没改就不落配置：否则配置文件里会冻住一整张默认值
-            const bool changed = e.manual || e.hidden || !e.name.isEmpty()
-                                 || !e.note.isEmpty() || !e.url.isEmpty();
-            if (changed) edits << e;
-        }
-        m_data.store().setEdits(edits);
-        if (!m_data.store().save()) {
-            QMessageBox::warning(&dlg, "保存失败",
-                                 QString("写不进 %1。").arg(m_data.store().path()));
-        }
-        dlg.accept();
-    });
-    btnRow->addWidget(okBtn);
-    v->addLayout(btnRow);
-
-    if (dlg.exec() == QDialog::Accepted) {
-        m_data.reloadConfig();
-        m_data.refresh(false);
-        refreshAll();
-        setStatus(QString("卡片配置已保存到 %1").arg(m_data.store().path()));
+    const QString kind = type->currentData().toString();
+    PortalCardEdit e;
+    e.kind = kind;
+    e.manual = true;
+    e.name = name->text().trimmed();
+    e.note = note->text().trimmed();
+    if (kind == "port") {
+        e.port = static_cast<quint16>(port->value());
+        e.proto = proto->currentData().toString() == "udp" ? Ports::Proto::Udp
+                                                           : Ports::Proto::Tcp;
+        e.url = url->text().trimmed();
     }
+    m_data.store().upsert(e);
+    if (!m_data.store().save()) {
+        QMessageBox::warning(this, "保存失败",
+                             QString("写不进 %1。").arg(m_data.store().path()));
+        return;
+    }
+    m_data.reloadConfig();
+    m_data.refresh(m_udp && m_udp->isChecked());
+    refreshAll();
+    setStatus(kind == "port"
+                  ? QString("已添加端口卡片：%1").arg(int(e.port))
+                  : QString("已添加动作卡片：%1").arg(PortalData::defaultSpecialName(kind)));
+}
+
+// ── 动作卡片的执行 ───────────────────────────────────────────
+void PortalPage::queryIpmiStatus()
+{
+    QString summary, err;
+    QApplication::setOverrideCursor(Qt::WaitCursor);
+    const bool ok = PortalAct::ipmiStatus(&summary, &err);
+    QApplication::restoreOverrideCursor();
+    m_ipmiSummary = ok ? summary : QString("状态读不到：%1").arg(err);
+    rebuildCards();
+    setStatus(m_ipmiSummary, !ok);
+}
+
+void PortalPage::runIpmiAction(const QString &verb, const QString &label)
+{
+    QString detail;
+    if (verb == "on") detail = "给这台机器上电";
+    else if (verb == "off") detail = "立刻断电（iDRAC 直接切电源，不是优雅关机）";
+    else if (verb == "cycle") detail = "冷重启：先断电，再上电";
+    else detail = "点亮机箱定位灯（10 秒后自动灭）";
+
+    if (QMessageBox::question(this, QString("执行「%1」？").arg(label),
+            QString("会通过 iDRAC（bmc-ctl）%1。\n\n确认继续吗？").arg(detail),
+            QMessageBox::Yes | QMessageBox::No, QMessageBox::No) != QMessageBox::Yes)
+        return;
+
+    QString err;
+    if (!PortalAct::ipmiAction(verb, &err)) {
+        QMessageBox::warning(this, QString("%1 失败").arg(label), err);
+        return;
+    }
+    setStatus(QString("已发出：%1").arg(label));
+    QTimer::singleShot(1500, this, &PortalPage::queryIpmiStatus);
+}
+
+void PortalPage::runHostAction(const QString &kind)
+{
+    const QString label = kind == "poweroff" ? "关机" : "重启";
+    QString text = QString("会把整台机器%1（systemctl %1）。\n"
+                           "这个会话、网页版、所有虚机都会一起断。\n\n确认吗？").arg(label);
+    if (QMessageBox::warning(this, QString("确认%1？").arg(label), text,
+            QMessageBox::Yes | QMessageBox::No, QMessageBox::No) != QMessageBox::Yes)
+        return;
+    QString err;
+    if (!PortalAct::hostAction(kind, &err)) {
+        QMessageBox::warning(this, QString("%1 失败").arg(label), err);
+        return;
+    }
+    setStatus(QString("已发出%1请求").arg(label));
 }
 
 // ── 动作 ─────────────────────────────────────────────────────

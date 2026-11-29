@@ -12,6 +12,23 @@
 #include <algorithm>
 #include <climits>
 
+QString PortalData::defaultSpecialName(const QString &kind)
+{
+    if (kind == "ipmi") return QString("IPMI 电源管理");
+    if (kind == "poweroff") return QString("主机关机");
+    if (kind == "reboot") return QString("主机重启");
+    return kind;
+}
+
+QString PortalData::defaultSpecialNote(const QString &kind)
+{
+    if (kind == "ipmi")
+        return QString("本机 iDRAC8（bmc-ctl）：开机 / 关机 / 重启 / 定位灯");
+    if (kind == "poweroff") return QString("把整台机器关掉（systemctl poweroff），点之前会确认");
+    if (kind == "reboot") return QString("重启整台机器（systemctl reboot），点之前会确认");
+    return QString();
+}
+
 PortalData::PortalData(const QString &configPath)
     : m_store(configPath)
 {
@@ -90,6 +107,18 @@ void PortalData::refresh(bool includeUdp)
         c.url = (e && !e->url.isEmpty()) ? e->url : Ports::urlFor(l, host);
         c.hidden = e && e->hidden;
         c.manual = e && e->manual;
+        m_cards << c;
+    }
+
+    // 动作卡片（IPMI / 关机 / 重启）：没有端口，名字与说明来自配置
+    for (const PortalCardEdit &e : m_store.edits()) {
+        if (e.kind == "port") continue;
+        PortalCard c;
+        c.kind = e.kind;
+        c.manual = true;
+        c.hidden = e.hidden;
+        c.name = e.name.isEmpty() ? defaultSpecialName(e.kind) : e.name;
+        c.note = e.note.isEmpty() ? defaultSpecialNote(e.kind) : e.note;
         m_cards << c;
     }
 

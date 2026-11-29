@@ -44,6 +44,8 @@ set(APP_SOURCES
     portalservice.h
     portalgate.cpp
     portalgate.h
+    portalactions.cpp
+    portalactions.h
     portalwebserver.cpp
     portalwebserver.h
     portalpage.cpp

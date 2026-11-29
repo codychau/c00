@@ -89,9 +89,13 @@ bool PortalCardStore::load()
             if (!t) continue;
 
             PortalCardEdit e;
+            if (auto *v = t->get("kind"))
+                e.kind = QString::fromStdString(v->value_or("port"));
+            if (e.kind != "port" && e.kind != "ipmi" && e.kind != "poweroff" && e.kind != "reboot")
+                e.kind = QStringLiteral("port");
             if (auto *v = t->get("port"))
                 e.port = static_cast<quint16>(v->value_or(int64_t(0)));
-            if (e.port == 0) continue;          // 端口是主键，没它这条就废
+            if (e.kind == "port" && e.port == 0) continue;   // 端口卡片没端口就废
             if (auto *v = t->get("proto"))
                 e.proto = protoFromText(QString::fromStdString(v->value_or("tcp")));
             if (auto *v = t->get("name"))
@@ -123,6 +127,7 @@ bool PortalCardStore::save() const
 
     for (const PortalCardEdit &e : m_edits) {
         toml::table t;
+        if (e.kind != "port") t.emplace("kind", e.kind.toStdString());
         t.emplace("port", int64_t(e.port));
         t.emplace("proto", protoToText(e.proto).toStdString());
         if (!e.name.isEmpty()) t.emplace("name", e.name.toStdString());
@@ -161,19 +166,38 @@ bool PortalCardStore::save() const
 const PortalCardEdit *PortalCardStore::find(quint16 port, Ports::Proto proto) const
 {
     for (const PortalCardEdit &e : m_edits)
-        if (e.port == port && e.proto == proto) return &e;
+        if (e.kind == "port" && e.port == port && e.proto == proto) return &e;
+    return nullptr;
+}
+
+const PortalCardEdit *PortalCardStore::findKind(const QString &kind) const
+{
+    for (const PortalCardEdit &e : m_edits)
+        if (e.kind == kind) return &e;
     return nullptr;
 }
 
 void PortalCardStore::upsert(const PortalCardEdit &edit)
 {
     for (PortalCardEdit &e : m_edits) {
-        if (e.port == edit.port && e.proto == edit.proto) {
+        const bool sameKind = e.kind == edit.kind;
+        const bool samePort = e.kind == "port" && e.port == edit.port && e.proto == edit.proto;
+        if (sameKind && (e.kind != "port" || samePort)) {
             e = edit;
             return;
         }
     }
     m_edits.append(edit);
+}
+
+void PortalCardStore::removeKind(const QString &kind)
+{
+    for (int i = 0; i < m_edits.size(); ++i) {
+        if (m_edits.at(i).kind == kind) {
+            m_edits.removeAt(i);
+            return;
+        }
+    }
 }
 
 void PortalCardStore::remove(quint16 port, Ports::Proto proto)

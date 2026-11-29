@@ -205,13 +205,15 @@ const ACCENTS = ['#6a8dff','#a98bff','#7fd1ff','#ffd166','#f2836b','#8ce8c1','#f
 const STAT_ACCENT = { 'stat/cpu':'#6a8dff', 'stat/mem':'#a98bff', 'stat/disk':'#ffd166' };
 const ICON_WEB = '<path d="M12 3a9 9 0 1 0 0 18a9 9 0 0 0 0-18Z"/><path d="M3.6 9h16.8M3.6 15h16.8"/><path d="M12 3c2.4 2.4 3.6 5.4 3.6 9s-1.2 6.6-3.6 9c-2.4-2.4-3.6-5.4-3.6-9S9.6 5.4 12 3Z"/>';
 const ICON_PLUG = '<path d="M9 3v5M15 3v5"/><path d="M6 8h12v3a6 6 0 0 1-6 6a6 6 0 0 1-6-6V8Z"/><path d="M12 17v4"/>';
+const ICON_POWER = '<path d="M12 3v8"/><path d="M6.5 6.5a8 8 0 1 0 11 0"/>';
 const ICON_GAUGE = '<path d="M4 18a8 8 0 1 1 16 0"/><path d="M12 18l4.2-5"/><circle cx="12" cy="18" r="1.6"/>';
 const GRIP = '<span class="grip" title="按住拖动可挪位置，顺序存在工具箱里" aria-label="拖动排序"><svg viewBox="0 0 12 16"><circle cx="4" cy="3.2" r="1.25"/><circle cx="8" cy="3.2" r="1.25"/><circle cx="4" cy="8" r="1.25"/><circle cx="8" cy="8" r="1.25"/><circle cx="4" cy="12.8" r="1.25"/><circle cx="8" cy="12.8" r="1.25"/></svg></span>';
 
 let state = null;
 let dragging = false;
 let unlocked = {};        // 端口 → token（只在本页内存里，刷新页面就没了）
-let gatePort = 0;
+let ipmiSummary = '';     // IPMI 卡片上的状态（查一次更新一次）
+let pwSubmit = null;      // 密码模态框当前要执行的动作
 
 function withToken(base, tok, q){
   const sep = base.indexOf('?') >= 0 ? '&' : '?';
@@ -243,6 +245,41 @@ function copyText(text){
     catch (e) { toast('复制失败，请手动选中地址'); }
     ta.remove();
   }
+}
+
+function actionBtn(label, act, primary){
+  const cls = primary ? 'btn' : 'ghost';
+  return '<button class="' + cls + '" data-act="' + act + '">' + label + '</button>';
+}
+
+function specialCard(c){
+  const kind = c.kind;
+  const accent = kind === 'poweroff' ? '#f2836b' : (kind === 'reboot' ? '#ffd166' : '#8ce8c1');
+  let inner = '';
+  if (kind === 'ipmi'){
+    inner = '<div class="meta2">' + esc(ipmiSummary || '状态：还没查过') + '</div>' +
+      '<div class="acts">' +
+        actionBtn('开机', 'ipmi:on') + actionBtn('关机', 'ipmi:off') +
+        actionBtn('重启', 'ipmi:cycle') + actionBtn('定位灯', 'ipmi:identify-on') +
+        actionBtn('查状态', 'ipmi:status') +
+      '</div>';
+  } else {
+    const label = kind === 'poweroff' ? '关机' : '重启';
+    inner = '<div class="acts">' + actionBtn(label, kind + ':' + kind, true) + '</div>';
+  }
+  return '<article class="card" data-key="' + esc(kind) + '" style="--accent:' + accent + '">' +
+    '<div class="top">' +
+      '<div class="icon"><svg viewBox="0 0 24 24">' + ICON_POWER + '</svg></div>' +
+      '<div class="name">' + esc(c.name) + '</div>' +
+      '<span class="port">动作</span>' + GRIP +
+    '</div>' +
+    '<div class="desc" title="' + esc(c.note) + '">' + esc(c.note) + '</div>' +
+    inner +
+  '</article>';
+}
+
+function cardFor(c){
+  return (c.kind && c.kind !== 'port') ? specialCard(c) : serviceCard(c);
 }
 
 function serviceCard(c){
@@ -322,7 +359,9 @@ function buildGrid(s){
                             '没有找到块设备挂载点', STAT_ACCENT['stat/disk']),
   };
   const byKey = {};
-  (s.cards || []).forEach(function(c){ byKey[c.proto.toLowerCase() + '/' + c.port] = c; });
+  (s.cards || []).forEach(function(c){
+    byKey[(c.kind && c.kind !== 'port') ? c.kind : (c.proto.toLowerCase() + '/' + c.port)] = c;
+  });
 
   // 顺序：先按服务端记的 order 排（性能卡与服务卡混在一起），
   // 没出现在 order 里的（新开的端口、新加的手动卡）按默认序补在后面。
@@ -330,14 +369,14 @@ function buildGrid(s){
   const out = [];
   (s.order || []).forEach(function(k){
     if (statHtml[k]) { out.push(statHtml[k]); seen[k] = 1; }
-    else if (byKey[k]) { out.push(serviceCard(byKey[k])); seen[k] = 1; }
+    else if (byKey[k]) { out.push(cardFor(byKey[k])); seen[k] = 1; }
   });
   ['stat/cpu', 'stat/mem', 'stat/disk'].forEach(function(k){
     if (!seen[k]) { out.push(statHtml[k]); seen[k] = 1; }
   });
   (s.cards || []).forEach(function(c){
-    const k = c.proto.toLowerCase() + '/' + c.port;
-    if (!seen[k]) { out.push(serviceCard(c)); seen[k] = 1; }
+    const k = (c.kind && c.kind !== 'port') ? c.kind : (c.proto.toLowerCase() + '/' + c.port);
+    if (!seen[k]) { out.push(cardFor(c)); seen[k] = 1; }
   });
   return out;
 }
@@ -393,45 +432,83 @@ document.addEventListener('click', function(e){
   const b = e.target.closest('[data-copy]');
   if (b) { copyText(b.getAttribute('data-copy')); return; }
   const u = e.target.closest('[data-unlock]');
-  if (u) { openPw(parseInt(u.getAttribute('data-unlock'), 10)); return; }
+  if (u) {
+    const port = parseInt(u.getAttribute('data-unlock'), 10);
+    openPw('解锁 ' + port + ' 的 token', async function(pw){
+      const r = await fetch('api/dsh/token', {
+        method: 'POST', headers: {'Content-Type':'application/json'},
+        body: JSON.stringify({ password: pw })
+      });
+      const d = await r.json().catch(function(){ return {}; });
+      if (r.status === 401) throw new Error(d.error || '密码不对');
+      if (!r.ok) throw new Error(d.error || ('HTTP ' + r.status));
+      unlocked[port] = d.token;
+      render(state);
+      toast('已解锁：卡片里的「打开」会带上 token');
+    });
+    return;
+  }
+  const a = e.target.closest('[data-act]');
+  if (a) { doAction(a.getAttribute('data-act')); return; }
   if (e.target.id === 'pwCancel' ||
       e.target === document.getElementById('pwModal')) closePw();
 });
 
-/* ── 输密码解锁 token（卡片上「解锁」→ 模态框 → POST /api/dsh/token）── */
-function openPw(port){
-  gatePort = port;
+/* ── 密码模态框：解锁 token 和破坏性动作共用 ── */
+function openPw(title, onSubmit){
+  pwSubmit = onSubmit;
   const g = (state && state.gate) ? state.gate : {};
-  document.getElementById('pwTitle').textContent = '解锁 ' + port + ' 的 token';
+  document.getElementById('pwTitle').textContent = title || '输入登录密码';
   document.getElementById('pwUser').textContent = g.user || 'cody';
   document.getElementById('pwErr').textContent = '';
   document.getElementById('pwInput').value = '';
   document.getElementById('pwModal').classList.add('show');
   setTimeout(function(){ document.getElementById('pwInput').focus(); }, 60);
 }
-function closePw(){ document.getElementById('pwModal').classList.remove('show'); }
+function closePw(){ document.getElementById('pwModal').classList.remove('show'); pwSubmit = null; }
 
 document.getElementById('pwForm').addEventListener('submit', async function(e){
   e.preventDefault();
   const pw = document.getElementById('pwInput').value;
   const errEl = document.getElementById('pwErr');
   if (!pw) { errEl.textContent = '请输入密码'; return; }
+  if (!pwSubmit) { errEl.textContent = '没有待执行的动作'; return; }
   try{
-    const r = await fetch('api/dsh/token', {
-      method: 'POST', headers: {'Content-Type':'application/json'},
-      body: JSON.stringify({ password: pw })
-    });
-    const d = await r.json().catch(function(){ return {}; });
-    if (r.status === 401) { errEl.textContent = d.error || '密码不对'; return; }
-    if (!r.ok) { errEl.textContent = d.error || ('HTTP ' + r.status); return; }
-    unlocked[gatePort] = d.token;
+    await pwSubmit(pw);
     closePw();
-    render(state);
-    toast('已解锁：卡片里的「打开」会带上 token');
   }catch(err){
-    errEl.textContent = '请求失败：' + err.message;
+    errEl.textContent = err.message || String(err);
   }
 });
+
+/* ── 动作卡片：IPMI / 关机 / 重启 ── */
+const ACTION_LABEL = {
+  'ipmi:on':'开机', 'ipmi:off':'关机', 'ipmi:cycle':'重启',
+  'ipmi:identify-on':'定位灯', 'ipmi:status':'查状态',
+  'poweroff:poweroff':'关机', 'reboot:reboot':'重启'
+};
+async function runAction(kind, verb, pw){
+  const r = await fetch('api/action', {
+    method: 'POST', headers: {'Content-Type':'application/json'},
+    body: JSON.stringify({ kind: kind, verb: verb, password: pw })
+  });
+  const d = await r.json().catch(function(){ return {}; });
+  if (r.status === 401) throw new Error(d.error || '密码不对');
+  if (!r.ok) throw new Error(d.error || ('HTTP ' + r.status));
+  if (verb === 'status'){ ipmiSummary = '状态：' + (d.summary || '未知'); render(state); toast(d.summary || '已读取'); }
+  else { toast('已执行：' + (ACTION_LABEL[kind + ':' + verb] || verb)); }
+}
+async function doAction(act){
+  const parts = act.split(':');
+  const kind = parts[0], verb = parts[1];
+  const label = ACTION_LABEL[act] || act;
+  if (kind === 'ipmi' && verb === 'status'){
+    try{ await runAction(kind, verb, ''); }catch(err){ toast('查不到状态：' + err.message); }
+    return;
+  }
+  if (!confirm('确认执行「' + label + '」？')) return;
+  openPw('执行「' + label + '」', async function(pw){ await runAction(kind, verb, pw); });
+}
 document.getElementById('resetOrder').addEventListener('click', async function(){
   try{
     const r = await fetch('api/order', {method:'POST', headers:{'Content-Type':'application/json'},

@@ -14,6 +14,7 @@
 
 class QLabel;
 class QComboBox;
+class QSpinBox;
 class QPushButton;
 class QCheckBox;
 class QTimer;
@@ -63,9 +64,16 @@ private:
     QWidget *makeCard(const PortalCard &v);
     QWidget *makeMetricCard(const QString &title, const QString &detailHint,
                             QLabel **value, QLabel **detail, QProgressBar **bar);
-    void editCards();
+    // 单张卡片：改名/说明/地址/隐藏；动作卡片还能删
+    void editCard(const PortalCard &v);
+    // 新增卡片：端口卡片，或 IPMI / 关机 / 重启这些动作卡片
+    void addCard();
     // 输当前用户密码 → 换 token（只存在内存里，关掉程序就没了）
     void unlockToken(quint16 port);
+    // 动作卡片的执行
+    void queryIpmiStatus();
+    void runIpmiAction(const QString &verb, const QString &label);
+    void runHostAction(const QString &kind);
 
     void copyToClipboard(const QString &text);
     void openUrl(const QString &url);
@@ -96,7 +104,8 @@ private:
     QPushButton *m_webTakeover = nullptr;
     QCheckBox *m_udp = nullptr;
     QCheckBox *m_webOnly = nullptr;
-    QPushButton *m_editBtn = nullptr;
+    QPushButton *m_addBtn = nullptr;
+    QString m_ipmiSummary;           // IPMI 卡片上的状态行（查一次更新一次）
 
     QLabel *m_cpuVal = nullptr, *m_cpuDetail = nullptr;
     QLabel *m_memVal = nullptr, *m_memDetail = nullptr;

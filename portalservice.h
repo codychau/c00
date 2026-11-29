@@ -18,6 +18,8 @@
 // ─────────────────────────────────────────────────────────────
 struct PortalCard
 {
+    // "port" = 普通端口卡片；"ipmi" / "poweroff" / "reboot" = 动作卡片
+    QString kind = QStringLiteral("port");
     quint16 port = 0;
     Ports::Proto proto = Ports::Proto::Tcp;
     QString name;
@@ -34,8 +36,14 @@ struct PortalCard
     bool hidden = false;
 
     QString protoText() const { return Ports::protoLabel(proto); }
-    // 排序用的稳定键（与 portal.toml 里的 order 一致）："tcp/8088"
-    QString key() const { return QString("%1/%2").arg(protoText().toLower()).arg(int(port)); }
+    // 排序用的稳定键（与 portal.toml 里的 order 一致）：端口卡 "tcp/8088"，
+    // 动作卡就是 kind 本身（同一类只允许一张）
+    QString key() const
+    {
+        if (kind != "port") return kind;
+        return QString("%1/%2").arg(protoText().toLower()).arg(int(port));
+    }
+    bool isSpecial() const { return kind != "port"; }
 };
 
 struct PortalMetrics
@@ -73,6 +81,10 @@ public:
     QString host() const;
     static QString detectHost();          // 自动：第一个非回环 IPv4（找不到就 127.0.0.1）
     static QStringList detectAddresses(); // 下拉框候选：本机所有 IPv4（回环排最后）
+
+    // 动作卡片的默认名字/说明（没在配置里覆盖时用）
+    static QString defaultSpecialName(const QString &kind);
+    static QString defaultSpecialNote(const QString &kind);
     static QString humanBytes(qint64 bytes);
 
 private:

@@ -34,6 +34,9 @@
 // ─────────────────────────────────────────────────────────────
 struct PortalCardEdit
 {
+    // "port" = 普通端口卡片；"ipmi" / "poweroff" / "reboot" = 特殊动作卡片
+    // （没有端口，port 为 0，键就是 kind 本身）
+    QString kind = QStringLiteral("port");
     quint16 port = 0;
     Ports::Proto proto = Ports::Proto::Tcp;
     QString name;          // 空 = 用默认（已知端口名 / 进程名）
@@ -80,8 +83,10 @@ public:
     void setOrder(const QStringList &order) { m_order = order; }
 
     const PortalCardEdit *find(quint16 port, Ports::Proto proto) const;
-    void upsert(const PortalCardEdit &edit);      // 同端口覆盖，否则追加
+    const PortalCardEdit *findKind(const QString &kind) const;
+    void upsert(const PortalCardEdit &edit);      // 同一个 key 覆盖，否则追加
     void remove(quint16 port, Ports::Proto proto);
+    void removeKind(const QString &kind);
 
 private:
     QString m_path;
