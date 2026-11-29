@@ -9,6 +9,7 @@
 #include <QHeaderView>
 #include <QMessageBox>
 #include <QProcess>
+#include <QCoreApplication>
 #include <QProcessEnvironment>
 #include <QInputDialog>
 #include <QLineEdit>

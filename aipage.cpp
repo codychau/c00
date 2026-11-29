@@ -260,16 +260,16 @@ scroll->setHorizontalScrollBarPolicy(Qt::ScrollBarAsNeeded);
 
     connect(m_proxyPortInput, &QLineEdit::textChanged, this, &AIPage::saveAIConfig);
     connect(m_modelBasePathInput, &QLineEdit::textChanged, this, &AIPage::saveAIConfig);
-    connect(m_startupProgramCheckbox, &QCheckBox::checkStateChanged, this, &AIPage::saveAIConfig);
+    connect(m_startupProgramCheckbox, &QCheckBox::stateChanged, this, &AIPage::saveAIConfig);
     connect(m_startupProgramInput, &QLineEdit::textChanged, this, &AIPage::saveAIConfig);
     connect(m_actionDropdown, &QComboBox::currentTextChanged, this, &AIPage::saveAIConfig);
     connect(m_modelNameInput, &QLineEdit::textChanged, this, &AIPage::saveAIConfig);
-    connect(m_modelChangeCheckbox, &QCheckBox::checkStateChanged, this, &AIPage::saveAIConfig);
+    connect(m_modelChangeCheckbox, &QCheckBox::stateChanged, this, &AIPage::saveAIConfig);
     connect(m_modelChangeDropdown, &QComboBox::currentTextChanged, this, &AIPage::saveAIConfig);
-    connect(m_openclawFormatCheckbox, &QCheckBox::checkStateChanged, this, &AIPage::saveAIConfig);
-    connect(m_modelShortnameCheckbox, &QCheckBox::checkStateChanged, this, &AIPage::saveAIConfig);
-    connect(m_exposeGatewayModelCheckbox, &QCheckBox::checkStateChanged, this, &AIPage::saveAIConfig);
-    connect(m_gpuTempGuardCheckbox, &QCheckBox::checkStateChanged, this, &AIPage::saveAIConfig);
+    connect(m_openclawFormatCheckbox, &QCheckBox::stateChanged, this, &AIPage::saveAIConfig);
+    connect(m_modelShortnameCheckbox, &QCheckBox::stateChanged, this, &AIPage::saveAIConfig);
+    connect(m_exposeGatewayModelCheckbox, &QCheckBox::stateChanged, this, &AIPage::saveAIConfig);
+    connect(m_gpuTempGuardCheckbox, &QCheckBox::stateChanged, this, &AIPage::saveAIConfig);
     connect(m_gpuTempGuardDropdown, &QComboBox::currentTextChanged, this, &AIPage::saveAIConfig);
     connect(m_outputModeDropdown, &QComboBox::currentTextChanged, this, &AIPage::saveAIConfig);
 
