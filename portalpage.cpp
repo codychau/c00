@@ -263,11 +263,19 @@ PortalPage::PortalPage(QWidget *parent)
     // ── 服务卡片 ──
     v->addWidget(sectionTitle("服务入口"));
     auto *hint2 = new QLabel("扫描的是本机正在监听的端口；名字与用途来自门户那份端口表，"
-                             "表里没有的用进程名。卡片可以改名、隐藏、删掉（手动卡片 / 动作卡片），"
-                             "也可以加手动项（「编辑卡片」）。");
+                             "表里没有的用进程名。卡片可以改名、隐藏、删除（真在监听的端口"
+                             "删除 = 不显示，不会停服务），也可以加手动项（「新增卡片」）。");
     hint2->setProperty("role", "mute");
     hint2->setWordWrap(true);
     v->addWidget(hint2);
+
+    m_restoreBtn = new QPushButton();
+    m_restoreBtn->setProperty("role", "tool");
+    m_restoreBtn->setToolTip("隐藏的卡片不在网格里显示（包括「编辑」里勾了隐藏的）。"
+                             "点一下把这些卡片全部恢复出来。");
+    connect(m_restoreBtn, &QPushButton::clicked, this, &PortalPage::restoreHiddenCards);
+    m_restoreBtn->hide();
+    v->addWidget(m_restoreBtn, 0, Qt::AlignLeft);
 
     m_cardHost = new QWidget();
     v->addWidget(m_cardHost);
@@ -561,6 +569,11 @@ void PortalPage::rebuildCards()
             flow->addWidget(empty);
         }
     }
+    if (m_restoreBtn) {
+        const int n = hiddenCardCount();
+        m_restoreBtn->setText(QString("已隐藏 %1 张（点此恢复）").arg(n));
+        m_restoreBtn->setVisible(n > 0);
+    }
 }
 
 QWidget *PortalPage::makeCard(const PortalCard &v)
@@ -668,12 +681,16 @@ QWidget *PortalPage::makeCard(const PortalCard &v)
     connect(edit, &QPushButton::clicked, this, [this, v]() { editCard(v); });
     btns->addWidget(edit);
 
-    // 删除：只给配置里的卡片（手动卡片 / 动作卡片）。扫出来的端口卡片
-    // 没有配置项可删，那是别人的服务 —— 想不看见就用「编辑」里的隐藏。
-    if (v.isSpecial() || v.manual) {
+    // 删除：每张卡片都有。配置里的卡片是从 portal.toml 里删掉；扫出来的
+    // （真在监听）只能隐藏 —— 那个服务不是工具箱起的，停不了。
+    {
         auto *del = new QPushButton("删除");
         del->setProperty("role", "danger");
-        del->setToolTip("从 portal.toml 里删掉这张卡片（端口扫描本身不受影响）");
+        del->setToolTip(v.listening
+                            ? QString("本机正在监听的端口：删除只是隐藏这张卡片，"
+                                      "不会停服务（「已隐藏 N 张」可以恢复）")
+                            : QString("从 portal.toml 里删掉这张卡片"
+                                      "（端口扫描本身不受影响）"));
         connect(del, &QPushButton::clicked, this, [this, v]() { deleteCard(v); });
         btns->addWidget(del);
     }
@@ -1019,20 +1036,50 @@ void PortalPage::editCard(const PortalCard &v)
     setStatus(QString("已保存卡片：%1").arg(nm.isEmpty() ? v.name : nm));
 }
 
-// 卡片上的「删除」：只删配置里的这一张（手动卡片 / 动作卡片）。
-// 扫出来的端口卡片没有配置项 —— 那是别人正在跑的服务，删也删不掉，
-// 想让它不显示就走「编辑」里的隐藏。
+int PortalPage::hiddenCardCount() const
+{
+    int n = 0;
+    for (const PortalCardEdit &e : m_data.store().edits())
+        if (e.hidden) ++n;
+    return n;
+}
+
+// 卡片上的「删除」：
+//  · 配置里的卡片（手动卡片 / 动作卡片）→ 从 portal.toml 删掉那一条
+//  · 扫出来的端口卡片（真在监听）→ 只能隐藏：那是别人正在跑的服务，
+//    工具箱只读，删不掉它。隐藏后可以用「已隐藏 N 张」恢复。
 void PortalPage::deleteCard(const PortalCard &v)
 {
-    if (!v.isSpecial() && !v.manual) return;
-    if (QMessageBox::question(this, "删除卡片",
-            QString("从配置里删掉卡片「%1」？\n\n"
-                    "删的只是这张卡片，端口扫描本身不受影响。").arg(v.name),
-            QMessageBox::Yes | QMessageBox::No, QMessageBox::No) != QMessageBox::Yes)
+    const PortalCardEdit *entry = v.isSpecial()
+        ? m_data.store().findKind(v.kind)
+        : m_data.store().find(v.port, v.proto);
+    const bool hideOnly = !v.isSpecial() && v.listening;
+
+    const QString question = hideOnly
+        ? QString("「%1」是本机正在监听的端口卡片。\n\n"
+                  "删掉只会把它从这一页和网页版隐藏，不会停掉那个服务 —— "
+                  "工具箱只读。之后可以点「已隐藏 %2 张（点此恢复）」把它弄回来。继续？")
+              .arg(v.name).arg(hiddenCardCount() + 1)
+        : QString("从配置里删掉卡片「%1」？\n\n"
+                  "删的只是这张卡片，端口扫描本身不受影响。").arg(v.name);
+    if (QMessageBox::question(this, hideOnly ? "隐藏卡片" : "删除卡片", question,
+                              QMessageBox::Yes | QMessageBox::No, QMessageBox::No)
+        != QMessageBox::Yes)
         return;
 
-    if (v.isSpecial()) m_data.store().removeKind(v.kind);
-    else               m_data.store().remove(v.port, v.proto);
+    if (hideOnly) {
+        PortalCardEdit e = entry ? *entry : PortalCardEdit{};
+        e.kind = v.kind;
+        e.port = v.port;
+        e.proto = v.proto;
+        e.manual = v.manual || e.manual;
+        e.hidden = true;            // 名字 / 说明 / 地址都留着，恢复时原样回来
+        m_data.store().upsert(e);
+    } else if (v.isSpecial()) {
+        m_data.store().removeKind(v.kind);
+    } else {
+        m_data.store().remove(v.port, v.proto);
+    }
     if (!m_data.store().save()) {
         QMessageBox::warning(this, "保存失败",
                              QString("写不进 %1。").arg(m_data.store().path()));
@@ -1041,7 +1088,41 @@ void PortalPage::deleteCard(const PortalCard &v)
     m_data.reloadConfig();
     m_data.refresh(m_udp && m_udp->isChecked());
     refreshAll();
-    setStatus(QString("已删除卡片：%1").arg(v.name));
+    setStatus(hideOnly ? QString("已隐藏卡片：%1（点「已隐藏」可以恢复）").arg(v.name)
+                       : QString("已删除卡片：%1").arg(v.name));
+}
+
+void PortalPage::restoreHiddenCards()
+{
+    const int n = hiddenCardCount();
+    if (n == 0) return;
+    if (QMessageBox::question(this, "恢复隐藏的卡片",
+                              QString("把 %1 张隐藏的卡片全部恢复显示？").arg(n),
+                              QMessageBox::Yes | QMessageBox::No, QMessageBox::Yes)
+        != QMessageBox::Yes)
+        return;
+
+    QVector<PortalCardEdit> keep;
+    for (const PortalCardEdit &e : m_data.store().edits()) {
+        if (!e.hidden) { keep << e; continue; }
+        PortalCardEdit un = e;
+        un.hidden = false;
+        // 只为隐藏而建的空覆盖项：恢复后没信息了，别留在配置里
+        if (un.kind == "port" && !un.manual && un.name.isEmpty()
+            && un.note.isEmpty() && un.url.isEmpty())
+            continue;
+        keep << un;
+    }
+    m_data.store().setEdits(keep);
+    if (!m_data.store().save()) {
+        QMessageBox::warning(this, "保存失败",
+                             QString("写不进 %1。").arg(m_data.store().path()));
+        return;
+    }
+    m_data.reloadConfig();
+    m_data.refresh(m_udp && m_udp->isChecked());
+    refreshAll();
+    setStatus(QString("已恢复 %1 张隐藏的卡片").arg(n));
 }
 
 // ── 新增卡片：端口卡片 / IPMI / 关机 / 重启 ──────────────────

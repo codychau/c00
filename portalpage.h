@@ -68,8 +68,11 @@ private:
     void editCard(const PortalCard &v);
     // 新增卡片：端口卡片，或 IPMI / 关机 / 重启这些动作卡片
     void addCard();
-    // 卡片上的「删除」：删掉配置里的这张卡（手动卡片 / 动作卡片）
+    // 卡片上的「删除」：配置里的卡片从 portal.toml 删掉；扫出来的（真在监听）
+    // 只能隐藏 —— 删不掉别人的服务。隐藏的卡片可以用「已隐藏 N 张」恢复。
     void deleteCard(const PortalCard &v);
+    void restoreHiddenCards();
+    int hiddenCardCount() const;
     // 端口速查表右键：按这一行直接建卡片（一行多个端口时列出/全部创建）
     void portTableMenu(const QPoint &pos);
     bool createCardFromNote(quint16 port, const QString &name,
@@ -114,6 +117,7 @@ private:
     QCheckBox *m_udp = nullptr;
     QCheckBox *m_webOnly = nullptr;
     QPushButton *m_addBtn = nullptr;
+    QPushButton *m_restoreBtn = nullptr;   // 「已隐藏 N 张」：把隐藏的卡片恢复出来
     QString m_ipmiSummary;           // 电源卡片上的状态行
     QString m_fansSummary;           // 风扇卡片上的状态行
     QString m_powerSummary;          // 功耗卡片上的状态行
