@@ -73,6 +73,9 @@ private:
     // 动作卡片的执行
     void queryIpmiStatus();
     void runIpmiAction(const QString &verb, const QString &label);
+    void runFansMode(int mode, const QString &label);
+    void runMinFan(int pct);
+    void runProfile(int mode, const QString &label);
     void runHostAction(const QString &kind);
 
     void copyToClipboard(const QString &text);
@@ -105,7 +108,9 @@ private:
     QCheckBox *m_udp = nullptr;
     QCheckBox *m_webOnly = nullptr;
     QPushButton *m_addBtn = nullptr;
-    QString m_ipmiSummary;           // IPMI 卡片上的状态行（查一次更新一次）
+    QString m_ipmiSummary;           // 电源卡片上的状态行
+    QString m_fansSummary;           // 风扇卡片上的状态行
+    QString m_powerSummary;          // 功耗卡片上的状态行
 
     QLabel *m_cpuVal = nullptr, *m_cpuDetail = nullptr;
     QLabel *m_memVal = nullptr, *m_memDetail = nullptr;

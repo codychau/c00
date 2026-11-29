@@ -91,7 +91,8 @@ bool PortalCardStore::load()
             PortalCardEdit e;
             if (auto *v = t->get("kind"))
                 e.kind = QString::fromStdString(v->value_or("port"));
-            if (e.kind != "port" && e.kind != "ipmi" && e.kind != "poweroff" && e.kind != "reboot")
+            if (e.kind != "port" && e.kind != "ipmi" && e.kind != "fans"
+                && e.kind != "power" && e.kind != "poweroff" && e.kind != "reboot")
                 e.kind = QStringLiteral("port");
             if (auto *v = t->get("port"))
                 e.port = static_cast<quint16>(v->value_or(int64_t(0)));

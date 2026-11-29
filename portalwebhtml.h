@@ -212,7 +212,7 @@ const GRIP = '<span class="grip" title="按住拖动可挪位置，顺序存在�
 let state = null;
 let dragging = false;
 let unlocked = {};        // 端口 → token（只在本页内存里，刷新页面就没了）
-let ipmiSummary = '';     // IPMI 卡片上的状态（查一次更新一次）
+let cfgSummary = { ipmi:'', fans:'', power:'' };   // 动作卡片上的状态（查一次更新一次）
 let pwSubmit = null;      // 密码模态框当前要执行的动作
 
 function withToken(base, tok, q){
@@ -256,13 +256,41 @@ function specialCard(c){
   const kind = c.kind;
   const accent = kind === 'poweroff' ? '#f2836b' : (kind === 'reboot' ? '#ffd166' : '#8ce8c1');
   let inner = '';
-  if (kind === 'ipmi'){
-    inner = '<div class="meta2">' + esc(ipmiSummary || '状态：还没查过') + '</div>' +
-      '<div class="acts">' +
-        actionBtn('开机', 'ipmi:on') + actionBtn('关机', 'ipmi:off') +
-        actionBtn('重启', 'ipmi:cycle') + actionBtn('定位灯', 'ipmi:identify-on') +
-        actionBtn('查状态', 'ipmi:status') +
-      '</div>';
+  if (kind === 'ipmi' || kind === 'fans' || kind === 'power'){
+    const env = (state && state.ipmi) ? state.ipmi : null;
+    if (env && env.ok === false){
+      // 这台机器没有 IPMI：卡片照样显示（配置还在），但按钮全部换成一句原因
+      return '<article class="card" data-key="' + esc(kind) + '" style="--accent:#5b6b7b">' +
+        '<div class="top">' +
+          '<div class="icon"><svg viewBox="0 0 24 24">' + ICON_POWER + '</svg></div>' +
+          '<div class="name">' + esc(c.name) + '</div>' +
+          '<span class="port">不可用</span>' + GRIP +
+        '</div>' +
+        '<div class="desc" title="' + esc(env.reason || '') + '">' +
+          esc(env.reason || '这台机器没有检测到 IPMI') + '</div>' +
+      '</article>';
+    }
+    const stat = cfgSummary[kind] || '状态：还没查过';
+    let acts = '';
+    if (kind === 'ipmi'){
+      acts = actionBtn('开机', 'ipmi:on') + actionBtn('关机', 'ipmi:off') +
+             actionBtn('重启', 'ipmi:cycle') + actionBtn('定位灯', 'ipmi:identify-on');
+    } else if (kind === 'fans'){
+      acts = actionBtn('自动', 'fans:mode:0') + actionBtn('低', 'fans:mode:1') +
+             actionBtn('中', 'fans:mode:2') + actionBtn('高', 'fans:mode:3');
+    } else {
+      acts = actionBtn('默认', 'power:mode:0') + actionBtn('最大性能', 'power:mode:1') +
+             actionBtn('最小功耗', 'power:mode:2');
+    }
+    inner = '<div class="meta2">' + esc(stat) + '</div>' +
+      '<div class="acts">' + acts + actionBtn('查状态', kind + ':status') + '</div>';
+    if (kind === 'fans'){
+      inner += '<div class="acts" style="margin-top:6px">' +
+        '<input type="number" min="25" max="100" value="30" id="minfanInput" ' +
+        'style="width:78px;padding:5px 8px;border-radius:8px;border:1px solid var(--line);' +
+        'background:rgba(0,0,0,.3);color:var(--text)">' +
+        '<button class="ghost" data-act="fans:minfan">设最低转速</button></div>';
+    }
   } else {
     const label = kind === 'poweroff' ? '关机' : '重启';
     inner = '<div class="acts">' + actionBtn(label, kind + ':' + kind, true) + '</div>';
@@ -449,7 +477,17 @@ document.addEventListener('click', function(e){
     return;
   }
   const a = e.target.closest('[data-act]');
-  if (a) { doAction(a.getAttribute('data-act')); return; }
+  if (a) {
+    let act = a.getAttribute('data-act');
+    if (act === 'fans:minfan'){
+      const inp = document.getElementById('minfanInput');
+      const v = inp ? parseInt(inp.value, 10) : NaN;
+      if (!(v >= 25 && v <= 100)) { toast('最低转速要 25..100'); return; }
+      act += ':' + v;
+    }
+    doAction(act);
+    return;
+  }
   if (e.target.id === 'pwCancel' ||
       e.target === document.getElementById('pwModal')) closePw();
 });
@@ -485,29 +523,43 @@ document.getElementById('pwForm').addEventListener('submit', async function(e){
 const ACTION_LABEL = {
   'ipmi:on':'开机', 'ipmi:off':'关机', 'ipmi:cycle':'重启',
   'ipmi:identify-on':'定位灯', 'ipmi:status':'查状态',
+  'fans:mode:0':'风扇档 → 自动', 'fans:mode:1':'风扇档 → 低',
+  'fans:mode:2':'风扇档 → 中', 'fans:mode:3':'风扇档 → 高',
+  'fans:minfan':'设最低转速', 'fans:status':'查状态',
+  'power:mode:0':'ThermalProfile → 默认', 'power:mode:1':'ThermalProfile → 最大性能',
+  'power:mode:2':'ThermalProfile → 最小功耗', 'power:status':'查状态',
   'poweroff:poweroff':'关机', 'reboot:reboot':'重启'
 };
-async function runAction(kind, verb, pw){
+async function runAction(kind, verb, value, pw){
+  const body = { kind: kind, verb: verb, password: pw };
+  if (value >= 0) body.value = value;
   const r = await fetch('api/action', {
     method: 'POST', headers: {'Content-Type':'application/json'},
-    body: JSON.stringify({ kind: kind, verb: verb, password: pw })
+    body: JSON.stringify(body)
   });
   const d = await r.json().catch(function(){ return {}; });
   if (r.status === 401) throw new Error(d.error || '密码不对');
   if (!r.ok) throw new Error(d.error || ('HTTP ' + r.status));
-  if (verb === 'status'){ ipmiSummary = '状态：' + (d.summary || '未知'); render(state); toast(d.summary || '已读取'); }
-  else { toast('已执行：' + (ACTION_LABEL[kind + ':' + verb] || verb)); }
+  if (verb === 'status'){
+    cfgSummary[kind] = '状态：' + (d.summary || '未知');
+    render(state);
+    toast(d.summary || '已读取');
+  } else {
+    toast('已执行：' + (ACTION_LABEL[kind + ':' + verb + (value >= 0 ? ':' + value : '')] || verb));
+    if (kind === 'fans' || kind === 'power') setTimeout(function(){ runAction(kind, 'status', -1, '').catch(function(){}); }, 1500);
+  }
 }
 async function doAction(act){
   const parts = act.split(':');
   const kind = parts[0], verb = parts[1];
-  const label = ACTION_LABEL[act] || act;
-  if (kind === 'ipmi' && verb === 'status'){
-    try{ await runAction(kind, verb, ''); }catch(err){ toast('查不到状态：' + err.message); }
+  const value = parts.length > 2 ? parseInt(parts[2], 10) : -1;
+  const label = ACTION_LABEL[kind + ':' + verb + (value >= 0 ? ':' + value : '')] || act;
+  if (verb === 'status'){
+    try{ await runAction(kind, verb, -1, ''); }catch(err){ toast('查不到状态：' + err.message); }
     return;
   }
   if (!confirm('确认执行「' + label + '」？')) return;
-  openPw('执行「' + label + '」', async function(pw){ await runAction(kind, verb, pw); });
+  openPw('执行「' + label + '」', async function(pw){ await runAction(kind, verb, value, pw); });
 }
 document.getElementById('resetOrder').addEventListener('click', async function(){
   try{

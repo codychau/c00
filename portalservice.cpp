@@ -15,6 +15,8 @@
 QString PortalData::defaultSpecialName(const QString &kind)
 {
     if (kind == "ipmi") return QString("IPMI 电源管理");
+    if (kind == "fans") return QString("IPMI 风扇管理");
+    if (kind == "power") return QString("IPMI 功耗管理");
     if (kind == "poweroff") return QString("主机关机");
     if (kind == "reboot") return QString("主机重启");
     return kind;
@@ -23,7 +25,11 @@ QString PortalData::defaultSpecialName(const QString &kind)
 QString PortalData::defaultSpecialNote(const QString &kind)
 {
     if (kind == "ipmi")
-        return QString("本机 iDRAC8（bmc-ctl）：开机 / 关机 / 重启 / 定位灯");
+        return QString("本机 IPMI（bmc-ctl）：开机 / 关机 / 重启 / 定位灯");
+    if (kind == "fans")
+        return QString("风扇档（自动 / 低 / 中 / 高）与自定义最低转速，走本机 IPMI");
+    if (kind == "power")
+        return QString("ThermalProfile：默认 / 最大性能 / 最小功耗（功耗与散热取舍）");
     if (kind == "poweroff") return QString("把整台机器关掉（systemctl poweroff），点之前会确认");
     if (kind == "reboot") return QString("重启整台机器（systemctl reboot），点之前会确认");
     return QString();

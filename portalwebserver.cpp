@@ -238,31 +238,36 @@ void PortalWebServer::handleRequest(QTcpSocket *sock, const QByteArray &head)
         const QString kind = in.value("kind").toString();
         const QString verb = in.value("verb").toString();
         const QString pw = in.value("password").toString();
+        const int value = in.value("value").toInt(-1);
 
         // 只认这几种，别的一律拒
         const bool isIpmi = kind == "ipmi";
+        const bool isFans = kind == "fans";
+        const bool isPower = kind == "power";
         const bool isHost = kind == "poweroff" || kind == "reboot";
-        if (!isIpmi && !isHost) {
+        if (!isIpmi && !isFans && !isPower && !isHost) {
             respond(sock, 400, "application/json; charset=utf-8",
                     R"({"ok":false,"error":"不认识的卡片类型"})");
             return;
         }
 
-        // IPMI 读状态免密（和旧门户一样）；其它都会改变机器状态 → 要密码
-        if (isIpmi && verb == "status") {
-            QString summary, err;
-            if (!PortalAct::ipmiStatus(&summary, &err, 6000)) {
-                QJsonObject o;
-                o["ok"] = false;
-                o["error"] = err;
-                respond(sock, 500, "application/json; charset=utf-8",
-                        QJsonDocument(o).toJson(QJsonDocument::Compact));
-                return;
+        // 读状态免密（和旧门户一样）；其它都会改变机器状态 → 要密码
+        if (verb == "status") {
+            QString summary, fans, power, err;
+            bool ok = false;
+            if (isIpmi) {
+                ok = PortalAct::ipmiStatus(&summary, &err, 6000);
+            } else if (isFans || isPower) {
+                ok = PortalAct::ipmiCfg(&fans, &power, &err, 20000);
+                if (ok) summary = isFans ? fans : power;
+            } else {
+                err = QStringLiteral("这张卡片没有状态可查");
             }
             QJsonObject o;
-            o["ok"] = true;
-            o["summary"] = summary;
-            respond(sock, 200, "application/json; charset=utf-8",
+            o["ok"] = ok;
+            if (!err.isEmpty()) o["error"] = err;
+            if (!summary.isEmpty()) o["summary"] = summary;
+            respond(sock, ok ? 200 : 500, "application/json; charset=utf-8",
                     QJsonDocument(o).toJson(QJsonDocument::Compact));
             return;
         }
@@ -288,8 +293,38 @@ void PortalWebServer::handleRequest(QTcpSocket *sock, const QByteArray &head)
         m_pwFails = 0;
 
         bool ok = false;
-        if (isIpmi) ok = PortalAct::ipmiAction(verb, &err, 15000);
-        else        ok = PortalAct::hostAction(kind, &err, 6000);
+        if (isIpmi) {
+            ok = PortalAct::ipmiAction(verb, &err, 15000);
+        } else if (isFans) {
+            if (verb == "mode") {
+                if (value < 0 || value > 3) {
+                    respond(sock, 400, "application/json; charset=utf-8",
+                            R"({"ok":false,"error":"风扇档只能是 0..3"})");
+                    return;
+                }
+                ok = PortalAct::ipmiSetFans(value, &err, 15000);
+            } else if (verb == "minfan") {
+                if (value < 25 || value > 100) {
+                    respond(sock, 400, "application/json; charset=utf-8",
+                            R"({"ok":false,"error":"最低转速只能是 25..100"})");
+                    return;
+                }
+                ok = PortalAct::ipmiSetMinFan(value, &err, 15000);
+            } else {
+                respond(sock, 400, "application/json; charset=utf-8",
+                        R"({"ok":false,"error":"风扇卡片只认 status / mode / minfan"})");
+                return;
+            }
+        } else if (isPower) {
+            if (verb != "mode" || value < 0 || value > 3) {
+                respond(sock, 400, "application/json; charset=utf-8",
+                        R"({"ok":false,"error":"ThermalProfile 只认 mode 0..3"})");
+                return;
+            }
+            ok = PortalAct::ipmiSetProfile(value, &err, 15000);
+        } else {
+            ok = PortalAct::hostAction(kind, &err, 6000);
+        }
         QJsonObject o;
         o["ok"] = ok;
         if (!ok) o["error"] = err;
@@ -418,6 +453,17 @@ QByteArray PortalWebServer::stateJson()
         }
         gate["user"] = m_data->store().gateUser();
         root["gate"] = gate;
+    }
+
+    // 这台机器有没有 IPMI：没有的话前端把 IPMI 动作卡片画成"不可用"，
+    // 而不是给一排点了会失败的按钮。
+    {
+        const PortalAct::IpmiEnv &env = PortalAct::ipmiEnv();
+        QJsonObject ipmi;
+        ipmi["ok"] = env.ok;
+        ipmi["name"] = env.name;
+        if (!env.reason.isEmpty()) ipmi["reason"] = env.reason;
+        root["ipmi"] = ipmi;
     }
 
     root["host"] = m_data->host();

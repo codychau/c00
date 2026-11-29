@@ -29,6 +29,7 @@
 #include <QScrollArea>
 #include <QShowEvent>
 #include <QSpinBox>
+#include <QStandardItemModel>
 #include <QStandardPaths>
 #include <QTableWidget>
 #include <QUrl>
@@ -483,11 +484,14 @@ QWidget *PortalPage::makeCard(const PortalCard &v)
 
     auto *btns = new QHBoxLayout();
     btns->setSpacing(6);
-    auto *copy = new QPushButton("复制");
-    copy->setProperty("role", "tool");
-    copy->setToolTip("复制这个地址，粘到你自己电脑的浏览器里");
-    connect(copy, &QPushButton::clicked, this, [this, u = v.url]() { copyToClipboard(u); });
-    btns->addWidget(copy);
+    // 动作卡片没有地址：不给「复制 / 打开」，只留「编辑」
+    if (!v.isSpecial()) {
+        auto *copy = new QPushButton("复制");
+        copy->setProperty("role", "tool");
+        copy->setToolTip("复制这个地址，粘到你自己电脑的浏览器里");
+        connect(copy, &QPushButton::clicked, this, [this, u = v.url]() { copyToClipboard(u); });
+        btns->addWidget(copy);
+    }
 
     if (gated && !unlocked) {
         // 锁着：不给「打开」（地址里还没有 token，打开只会看到 DSH 的拒绝页）
@@ -501,7 +505,7 @@ QWidget *PortalPage::makeCard(const PortalCard &v)
     } else {
         auto *open = new QPushButton("打开");
         open->setProperty("role", "tool");
-        const bool canOpen = v.web || v.manual;
+        const bool canOpen = !v.isSpecial() && (v.web || v.manual);
         open->setEnabled(canOpen);
         open->setToolTip(canOpen ? QString("交给本机浏览器打开；本机没有浏览器时会明确报错")
                                  : QString("端口表里这个端口不是网页服务，打开也没意义"));
@@ -519,6 +523,16 @@ QWidget *PortalPage::makeCard(const PortalCard &v)
     lay->addLayout(btns);
 
     // ── 动作卡片：IPMI 电源 / 关机 / 重启 ──
+    if ((v.kind == "ipmi" || v.kind == "fans" || v.kind == "power")
+        && !PortalAct::ipmiEnv().ok) {
+        auto *why = new QLabel(QString("不可用：%1").arg(PortalAct::ipmiEnv().reason));
+        why->setProperty("role", "mute");
+        why->setWordWrap(true);
+        why->setText(elide(why, why->text(), kCardWidth - 26));
+        why->setToolTip(PortalAct::ipmiEnv().reason);
+        lay->addWidget(why);
+        return card;
+    }
     if (v.kind == "ipmi") {
         auto *st = new QLabel(m_ipmiSummary.isEmpty() ? QString("状态：还没查过")
                                                       : m_ipmiSummary);
@@ -540,6 +554,74 @@ QWidget *PortalPage::makeCard(const PortalCard &v)
         addAct("关机", "off");
         addAct("重启", "cycle");
         addAct("定位灯", "identify-on");
+        acts->addStretch(1);
+        lay->addLayout(acts);
+
+        auto *q = new QPushButton("查状态");
+        q->setProperty("role", "tool");
+        connect(q, &QPushButton::clicked, this, &PortalPage::queryIpmiStatus);
+        lay->addWidget(q, 0, Qt::AlignLeft);
+    } else if (v.kind == "fans") {
+        auto *st = new QLabel(m_fansSummary.isEmpty() ? QString("状态：还没查过") : m_fansSummary);
+        st->setProperty("role", "mute");
+        st->setText(elide(st, st->text(), kCardWidth - 26));
+        st->setToolTip(m_fansSummary);
+        lay->addWidget(st);
+
+        auto *acts = new QHBoxLayout();
+        acts->setSpacing(6);
+        auto addMode = [this, acts](const QString &text, int mode) {
+            auto *b = new QPushButton(text);
+            b->setProperty("role", "tool");
+            connect(b, &QPushButton::clicked, this,
+                    [this, mode, text]() { runFansMode(mode, text); });
+            acts->addWidget(b);
+        };
+        addMode("自动", 0);
+        addMode("低", 1);
+        addMode("中", 2);
+        addMode("高", 3);
+        acts->addStretch(1);
+        lay->addLayout(acts);
+
+        auto *minRow = new QHBoxLayout();
+        minRow->setSpacing(6);
+        auto *pct = new QSpinBox();
+        pct->setRange(25, 100);
+        pct->setValue(30);
+        pct->setSuffix(" %");
+        pct->setToolTip("自定义最低风扇转速（iDRAC CustomMinimumFanSpeed）");
+        minRow->addWidget(pct);
+        auto *setMin = new QPushButton("设最低转速");
+        setMin->setProperty("role", "tool");
+        connect(setMin, &QPushButton::clicked, this, [this, pct]() { runMinFan(pct->value()); });
+        minRow->addWidget(setMin);
+        minRow->addStretch(1);
+        lay->addLayout(minRow);
+
+        auto *q = new QPushButton("查状态");
+        q->setProperty("role", "tool");
+        connect(q, &QPushButton::clicked, this, &PortalPage::queryIpmiStatus);
+        lay->addWidget(q, 0, Qt::AlignLeft);
+    } else if (v.kind == "power") {
+        auto *st = new QLabel(m_powerSummary.isEmpty() ? QString("状态：还没查过") : m_powerSummary);
+        st->setProperty("role", "mute");
+        st->setText(elide(st, st->text(), kCardWidth - 26));
+        st->setToolTip(m_powerSummary);
+        lay->addWidget(st);
+
+        auto *acts = new QHBoxLayout();
+        acts->setSpacing(6);
+        auto addMode = [this, acts](const QString &text, int mode) {
+            auto *b = new QPushButton(text);
+            b->setProperty("role", "tool");
+            connect(b, &QPushButton::clicked, this,
+                    [this, mode, text]() { runProfile(mode, text); });
+            acts->addWidget(b);
+        };
+        addMode("默认", 0);
+        addMode("最大性能", 1);
+        addMode("最小功耗", 2);
         acts->addStretch(1);
         lay->addLayout(acts);
 
@@ -789,10 +871,29 @@ void PortalPage::addCard()
     auto *form = new QFormLayout();
 
     auto *type = new QComboBox();
-    type->addItem("端口卡片（手写端口 / 外链）", "port");
-    type->addItem("IPMI 电源管理（本机 iDRAC）", "ipmi");
-    type->addItem("主机关机（systemctl poweroff）", "poweroff");
-    type->addItem("主机重启（systemctl reboot）", "reboot");
+    auto *typeModel = new QStandardItemModel(type);
+    auto addType = [&](const QString &text, const QString &kind, bool enabled,
+                       const QString &tip) {
+        auto *item = new QStandardItem(text);
+        item->setData(kind, Qt::UserRole);
+        item->setEnabled(enabled);
+        item->setToolTip(tip);
+        typeModel->appendRow(item);
+    };
+    // IPMI 卡片只在这台机器真有 IPMI（助手 + 权限）时才让选：公开分发的版本
+    // 不能假设对方是服务器，没有 IPMI 就干脆禁用，别让人选完再报错。
+    const PortalAct::IpmiEnv &ipmi = PortalAct::ipmiEnv();
+    const QString ipmiTip = ipmi.ok
+                                ? QString("本机检测到 %1").arg(ipmi.name)
+                                : QString("%1；这类卡片已禁用").arg(ipmi.reason);
+    addType("端口卡片（手写端口 / 外链）", "port", true, QString());
+    addType(QString("IPMI 电源管理（%1）").arg(ipmi.ok ? ipmi.name : QString("未检测到")),
+            "ipmi", ipmi.ok, ipmiTip);
+    addType("IPMI 风扇管理（档位 / 最低转速）", "fans", ipmi.ok, ipmiTip);
+    addType("IPMI 功耗管理（ThermalProfile）", "power", ipmi.ok, ipmiTip);
+    addType("主机关机（systemctl poweroff）", "poweroff", true, QString());
+    addType("主机重启（systemctl reboot）", "reboot", true, QString());
+    type->setModel(typeModel);
     form->addRow("类型", type);
 
     auto *port = new QSpinBox();
@@ -870,25 +971,79 @@ void PortalPage::addCard()
 // ── 动作卡片的执行 ───────────────────────────────────────────
 void PortalPage::queryIpmiStatus()
 {
-    QString summary, err;
+    QString summary, err, fans, power, cfgErr;
     QApplication::setOverrideCursor(Qt::WaitCursor);
     const bool ok = PortalAct::ipmiStatus(&summary, &err);
+    const bool cfgOk = PortalAct::ipmiCfg(&fans, &power, &cfgErr);
     QApplication::restoreOverrideCursor();
+
     m_ipmiSummary = ok ? summary : QString("状态读不到：%1").arg(err);
+    m_fansSummary = cfgOk ? fans : QString("状态读不到：%1").arg(cfgErr);
+    m_powerSummary = cfgOk ? power : QString("状态读不到：%1").arg(cfgErr);
     rebuildCards();
-    setStatus(m_ipmiSummary, !ok);
+    setStatus(ok || cfgOk ? QString("%1　·　%2　·　%3").arg(m_ipmiSummary, m_fansSummary, m_powerSummary)
+                          : m_ipmiSummary, !ok && !cfgOk);
+}
+
+void PortalPage::runFansMode(int mode, const QString &label)
+{
+    if (QMessageBox::question(this, QString("把风扇档切成「%1」？").arg(label),
+            QString("会通过 iDRAC 把 FanSpeedOffset 设成「%1」（散热与噪音会跟着变）。\n\n确认吗？")
+                .arg(label),
+            QMessageBox::Yes | QMessageBox::No, QMessageBox::No) != QMessageBox::Yes)
+        return;
+    QString err;
+    if (!PortalAct::ipmiSetFans(mode, &err)) {
+        QMessageBox::warning(this, "设风扇档失败", err);
+        return;
+    }
+    setStatus(QString("已发出：风扇档 → %1").arg(label));
+    QTimer::singleShot(2000, this, &PortalPage::queryIpmiStatus);
+}
+
+void PortalPage::runMinFan(int pct)
+{
+    if (QMessageBox::question(this, "设置最低风扇转速",
+            QString("把 CustomMinimumFanSpeed 设成 %1%？\n\n确认吗？").arg(pct),
+            QMessageBox::Yes | QMessageBox::No, QMessageBox::No) != QMessageBox::Yes)
+        return;
+    QString err;
+    if (!PortalAct::ipmiSetMinFan(pct, &err)) {
+        QMessageBox::warning(this, "设最低转速失败", err);
+        return;
+    }
+    setStatus(QString("已发出：最低转速 → %1%").arg(pct));
+    QTimer::singleShot(2000, this, &PortalPage::queryIpmiStatus);
+}
+
+void PortalPage::runProfile(int mode, const QString &label)
+{
+    if (QMessageBox::question(this, QString("把 ThermalProfile 切成「%1」？").arg(label),
+            QString("会通过 %1 把功耗/散热策略设成「%2」。\n\n确认吗？")
+                .arg(PortalAct::ipmiEnv().name, label),
+            QMessageBox::Yes | QMessageBox::No, QMessageBox::No) != QMessageBox::Yes)
+        return;
+    QString err;
+    if (!PortalAct::ipmiSetProfile(mode, &err)) {
+        QMessageBox::warning(this, "设 ThermalProfile 失败", err);
+        return;
+    }
+    setStatus(QString("已发出：ThermalProfile → %1").arg(label));
+    QTimer::singleShot(2000, this, &PortalPage::queryIpmiStatus);
 }
 
 void PortalPage::runIpmiAction(const QString &verb, const QString &label)
 {
     QString detail;
     if (verb == "on") detail = "给这台机器上电";
-    else if (verb == "off") detail = "立刻断电（iDRAC 直接切电源，不是优雅关机）";
+    else if (verb == "off") detail = QString("立刻断电（%1 直接切电源，不是优雅关机）")
+                                         .arg(PortalAct::ipmiEnv().name);
     else if (verb == "cycle") detail = "冷重启：先断电，再上电";
     else detail = "点亮机箱定位灯（10 秒后自动灭）";
 
     if (QMessageBox::question(this, QString("执行「%1」？").arg(label),
-            QString("会通过 iDRAC（bmc-ctl）%1。\n\n确认继续吗？").arg(detail),
+            QString("会通过 %1（bmc-ctl）%2。\n\n确认继续吗？")
+                .arg(PortalAct::ipmiEnv().name, detail),
             QMessageBox::Yes | QMessageBox::No, QMessageBox::No) != QMessageBox::Yes)
         return;
 
