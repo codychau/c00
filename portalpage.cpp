@@ -136,8 +136,8 @@ QWidget *sectionTitle(const QString &text)
 
 } // namespace
 
-PortalPage::PortalPage(QWidget *parent)
-    : QWidget(parent)
+PortalPage::PortalPage(const QString &configPath, QWidget *parent)
+    : QWidget(parent), m_data(configPath)
 {
     auto *root = new QVBoxLayout(this);
     root->setContentsMargins(0, kTopbarInset, 0, 0);

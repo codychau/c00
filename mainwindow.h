@@ -19,7 +19,9 @@ class MainWindow : public QMainWindow
     Q_OBJECT
 
 public:
-    explicit MainWindow(QWidget *parent = nullptr);
+    // portalConfig：门户卡片配置（portal.toml）的路径；空 = 默认位置。
+    // 面板里若带 --config 就由这里传下去，daemon 模式也用它。
+    explicit MainWindow(const QString &portalConfig = QString(), QWidget *parent = nullptr);
 
 protected:
     bool eventFilter(QObject *watched, QEvent *event) override;
@@ -35,6 +37,7 @@ private:
     void addNav(const QString &group, const QString &icon, const QString &text,
                 QWidget *page, const QString &sub = QString());
 
+    QString m_portalConfig;
     QStackedWidget       *m_pages = nullptr;
     QWidget              *m_mainCol = nullptr;
     class GlassPanel     *m_topbar = nullptr;

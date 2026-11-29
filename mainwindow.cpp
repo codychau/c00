@@ -53,8 +53,8 @@ private:
     int m_stackIndex;
 };
 
-MainWindow::MainWindow(QWidget *parent)
-    : QMainWindow(parent)
+MainWindow::MainWindow(const QString &portalConfig, QWidget *parent)
+    : QMainWindow(parent), m_portalConfig(portalConfig)
 {
     setWindowTitle("家用服务器工具箱");
     resize(1040, 800);
@@ -153,7 +153,7 @@ MainWindow::MainWindow(QWidget *parent)
     addNav("",     "📂", "文件挂载", new MountPage(this),      "SMB / NFS 挂载管理");
     addNav("",     "📁", "NAS", new NasPage(this),            "分区组 RAID 并导出 iSCSI 或 SMB");
     addNav("",     "⚙️", "服务控制", new ServicePage(this),    "systemd 服务");
-    addNav("",     "🌐", "服务门户", new PortalPage(this),      "本机端口与服务卡片");
+    addNav("",     "🌐", "服务门户", new PortalPage(m_portalConfig, this), "本机端口与服务卡片");
     addNav("",     "📋", "日志管理", new LogPage(this),        "应用与系统日志");
     addNav("系统", "🎮", "娱乐选项", new EntertainmentPage(this), "音频与媒体输出");
     addNav("",     "🎨", "个性化桌面", new DesktopPage(this),    "壁纸与界面偏好");

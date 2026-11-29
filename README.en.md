@@ -187,6 +187,43 @@ make -j$(nproc)
 
 VM definitions live in `~/.config/ServerToolbox/vms.toml`, in TOML format.
 
+## Running headless (`--daemon`)
+
+The portal web version can run on its own: no window, no `DISPLAY`, just the HTTP server.
+
+```bash
+server-toolbox --daemon --config /etc/servertoolbox/portal.toml
+```
+
+- Same behaviour as inside the GUI (same `PortalData` / `PortalWebServer`): cards, drag order,
+  action buttons, password checks and the DSH token all work — there is just no window, so cards
+  are edited in the TOML file.
+- `--config <file>` picks the portal config (accepted by `--daemon` and by the GUI too). Without
+  it the default `~/.config/ServerToolbox/portal.toml` is used (inside the container, the host's
+  `c00-app/config`).
+- A busy port is not fatal: the log names the reason (`The bound address is already in use`) and
+  it retries every 5 seconds, taking over as soon as the other process stops.
+- `SIGTERM` / `SIGINT` shut it down cleanly, so systemd can own it:
+
+```ini
+# /etc/systemd/system/server-toolbox-portal.service
+[Unit]
+Description=Home Server Toolbox portal (web only)
+After=network-online.target
+
+[Service]
+ExecStart=/usr/local/bin/server-toolbox --daemon --config /etc/servertoolbox/portal.toml
+Restart=on-failure
+# Pick the user you need: the action password check reads the host's /etc/shadow and falls
+# back to ~/portal/secrets/.dshpasswd; IPMI actions also need the sudoers entry.
+User=root
+
+[Install]
+WantedBy=multi-user.target
+```
+
+`--help` lists every flag (including the internal `--health-daemon` and `--reboot`).
+
 ## Watchdog auto-reboot
 
 The tool ships a `servertoolbox-watchdog` system service (root, started at boot). It probes the

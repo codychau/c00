@@ -167,6 +167,41 @@ make -j$(nproc)
 
 虚拟机配置存储在 `~/.config/ServerToolbox/vms.toml`，使用 TOML 格式。
 
+## 无界面运行（`--daemon`）
+
+门户网页版可以单独跑：不建窗口、不需要 `DISPLAY`，只有那个 HTTP 服务。
+
+```bash
+server-toolbox --daemon --config /etc/servertoolbox/portal.toml
+```
+
+- 行为与界面里那套完全一致（同一份 `PortalData` / `PortalWebServer`）：卡片、拖动顺序、
+  动作按钮、密码校验、DSH token 都在，只是没有图形界面 —— 改卡片就改那个 TOML。
+- `--config <文件>` 指定门户配置（`--daemon` 与界面模式都认）。不给就用默认的
+  `~/.config/ServerToolbox/portal.toml`（容器里是宿主的 `c00-app/config`）。
+- 端口被占不会退出：日志里写明原因（`The bound address is already in use`），每 5 秒重试，
+  对方一停就接管 —— 和界面版同一个行为。
+- `SIGTERM` / `SIGINT` 正常退出，可以直接交给 systemd：
+
+```ini
+# /etc/systemd/system/server-toolbox-portal.service
+[Unit]
+Description=Home Server Toolbox portal (web only)
+After=network-online.target
+
+[Service]
+ExecStart=/usr/local/bin/server-toolbox --daemon --config /etc/servertoolbox/portal.toml
+Restart=on-failure
+# 用户名按需要改：校验门户动作密码会读宿主 /etc/shadow，读不到会退回
+# ~/portal/secrets/.dshpasswd；调 IPMI 还要 sudoers 白名单。
+User=root
+
+[Install]
+WantedBy=multi-user.target
+```
+
+`--help` 列出全部参数（`--health-daemon`、`--reboot` 这些内部用的也在里面）。
+
 ## 看门狗自动重启
 
 工具提供 `servertoolbox-watchdog` 系统服务（root 权限，开机自启）。它周期探测 nginx 端口；一旦 nginx 拒绝连接，立即对 SSH 做**协议握手**验证。当 **nginx 拒绝连接且 SSH 无法完成握手**（连接被拒、卡死无响应或超时，即系统 userspace 异常但内核尚存）时，会自动重启本机。

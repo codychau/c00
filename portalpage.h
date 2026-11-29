@@ -41,7 +41,9 @@ class PortalPage : public QWidget
 {
     Q_OBJECT
 public:
-    explicit PortalPage(QWidget *parent = nullptr);
+    // configPath：portal.toml 的路径，空 = 默认（~/.config/ServerToolbox/portal.toml）。
+    // 面板带 --config / daemon 模式都从这里进来。
+    explicit PortalPage(const QString &configPath = QString(), QWidget *parent = nullptr);
 
     // 离线探针用
     int cardCount() const { return m_cardViews.size(); }
