@@ -101,7 +101,7 @@ private:
     QWidget *buildExtensionsTab();
     void refreshTvDeps();
     void onTvScanClicked();
-    QWidget *buildRaidFsBox();  // 导出页里「挂载到目录」那个出口框（非独立标签页）
+    QWidget *buildRaidFsBox();  // 「RAID 带区卷」页里 mergerfs 的合并目录框
     void refreshRaidFsStatus();
     // 已经在阵列/合并卷里的分区 → 盘位下面的彩线 + 一行图例。
     // 只画不拦：能不能选是 Nas::judge 的事，这里只解决"他看不见"。
@@ -112,7 +112,7 @@ private:
 
     // ── 软件镜像（nasrs RAID1）──
     // 与 mergerfs 那格的区别：这里的每条命令都真能跑，所以徽标写的是
-    // "落后多少"，而不是"引擎未实现"。两者共用一个位置（都是第三个出口），
+    // "落后多少"，而不是"引擎未实现"。两者都在「RAID 带区卷」页里，
     // 但语义完全不同，别把它们的状态合并成一套。
     QWidget *buildMirrorBox();
     void refreshMirrorBox();              // 路径预填 + 按钮可用性
@@ -190,7 +190,6 @@ private:
     QButtonGroup *m_modeGroup = nullptr;
     QRadioButton *m_modeIscsi = nullptr;
     QRadioButton *m_modeSmb = nullptr;
-    QRadioButton *m_modeMount = nullptr; // 第三个出口：挂成 /mnt 目录
     QWidget *m_smbBox = nullptr;
     QLineEdit *m_smbName = nullptr;
     QLineEdit *m_smbPath = nullptr;
@@ -199,6 +198,10 @@ private:
     QCheckBox *m_smbWrite = nullptr;
     QLabel *m_smbWarn = nullptr;       // guest 可写 / 命中系统路径的红字
     QLabel *m_modeHint = nullptr;      // 当前为什么能/不能选 SMB
+    // ── 「RAID 带区卷」标签：盘怎么拼（阵列 / mergerfs / 镜像）──
+    QWidget *m_raidTab = nullptr;
+    QLabel *m_raidHint = nullptr;      // 0/1 个成员、阵列区藏起来时的一句说明
+    QPushButton *m_mountBtn = nullptr; // mergerfs：挂载合并目录（原「RAID 挂载目录」出口）
     QPushButton *m_createBtn = nullptr;
     QPushButton *m_exportBtn = nullptr;
     QPushButton *m_teardownBtn = nullptr;

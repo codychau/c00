@@ -114,6 +114,12 @@ A Qt6 desktop tool for Linux, for driving the various jobs a home server has to 
 - **📋 Logs** — application logs plus system log viewing
 - **📂 File mounting** — mount management for disk devices
 - **📁 NAS** — pick partitions and drag lines between them: mdadm builds a RAID exported as iSCSI, mergerfs merges several partitions into one directory, or the mirror keeps two copies and exports via SMB
+  - The parameters sit on three tabs (left to right = the order you work in): **RAID striped
+    volume** (name, stripe granularity, write policy, the two mirror copies, the merged
+    directory — everything about how the disks are put together), **File sharing service**
+    (iSCSI / SMB — how the volume is handed out) and **Extension services**. Array settings no
+    longer pile up above the tabs, and the "RAID mount directory" radio that could not be clicked
+    is gone.
   - **Install the dependency components** — the full-width orange banner at the very top of the
     page. It knows `dnf` / `apt-get` / `pacman`: first a confirmation dialog (what is missing →
     which packages get installed, which commands get run, and an honest "cannot install this" for
@@ -153,8 +159,9 @@ A Qt6 desktop tool for Linux, for driving the various jobs a home server has to 
     - A failed build never looks like success: the confirmation dialog lists every command first,
       the package manager's / compiler's own words go into the log pane, and a `--version` that
       does not run counts as failure.
-    - The only exits are SMB and mounting the directory (it gives a directory, there is no block
-      device to export as iSCSI).
+    - The only exit is SMB (it gives a directory, there is no block device to export as iSCSI).
+      Mounting the merged directory is mergerfs's own action: the "mount merged directory" button
+      lives on the **RAID striped volume** tab next to the parameters, not as an export radio.
   - **Software mirror RAID1 (`nasrs mirror`)** — pick exactly two partitions: both end up holding a
     complete copy of the directory, and visitors read one of them. It is the only one of the three
     engines that works **end to end today** — no root, no kernel modules, no NBD/LIO, and the sync

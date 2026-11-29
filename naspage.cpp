@@ -121,7 +121,7 @@ NasPage::NasPage(QWidget *parent)
     : QWidget(parent)
 {
     // 整页套一层 QScrollArea。理由：这一页的内容只会越来越多（引擎、盘位画板、
-    // 阵列参数、同盘告警、导出三选一、mergerfs 的说明与依赖表…），而页面高度是
+    // 阵列参数、同盘告警、导出方式、mergerfs 的说明与依赖表…），而页面高度是
     // 窗口给的固定值 —— 不滚动的话，窗口一矮，QFormLayout 的行就被压成一条缝，
     // 输入框只剩几个像素高（用户报的就是这个）。套上之后高度跟着内容走，窗口再
     // 矮也只是出现滚动条，控件本身的高度不再被挤。
@@ -249,7 +249,9 @@ NasPage::NasPage(QWidget *parent)
     m_arrayForm = new QFormLayout();
     m_arrayForm->setContentsMargins(0, 0, 0, 0);
     arrayV->addLayout(m_arrayForm);
-    layout->addWidget(m_arrayBox);
+    // 不直接挂到页面上：整个阵列区（名称 / 条带 / 写入策略 / 两份目录与同步）
+    // 搬进「RAID 带区卷」标签页，见下面建标签的地方。挂在标签外面的话，
+    // 它和导出页讲的是两件事，却并排堆在一起 —— 就是"搞在上面太碍眼"。
     m_arrayBox->setVisible(false);   // 0 个成员，还没到拼阵列的时候
 
     // ── 参数区：导出服务 / 扩展服务 两个标签页 ──
@@ -277,16 +279,16 @@ NasPage::NasPage(QWidget *parent)
     m_modeSmb   = new QRadioButton("SMB 文件共享");
     m_modeIscsi->setToolTip("导出为 iSCSI LUN，发起端拿到的是裸块设备，自己格式化。");
     m_modeSmb->setToolTip("用 Samba 把该分区的挂载点作为共享目录导出。只读文件，不碰分区数据。");
-    m_modeMount = new QRadioButton("RAID 挂载目录");
-    m_modeMount->setToolTip("mergerfs 把选中的分区并成 /mnt 下的目录，影视服务能直接扫。不导 iSCSI。");
+    // 「RAID 挂载目录」那个单选撤掉了：它属于"盘怎么拼"，不属于"卷怎么交出去"，
+    // 而且只在 mergerfs 引擎下可选 —— 选着 mdadm 时它摆在那儿却点不动，正是
+    // "选了两个分区居然不给选 RAID"那团迷惑的来源。挂载合并目录现在在
+    // 「RAID 带区卷」标签里，跟 mergerfs 自己的参数放在一起。
     m_modeIscsi->setChecked(true);       // 默认 iSCSI：与既有行为一致，不擅自改默认
     m_modeGroup = new QButtonGroup(this);
     m_modeGroup->addButton(m_modeIscsi);
     m_modeGroup->addButton(m_modeSmb);
-    m_modeGroup->addButton(m_modeMount);
     modeRow->addWidget(m_modeIscsi);
     modeRow->addWidget(m_modeSmb);
-    modeRow->addWidget(m_modeMount);
     outer->addLayout(modeRow);
 
     // 出口的后果说明：单独一行，并且允许折行。
@@ -447,11 +449,11 @@ NasPage::NasPage(QWidget *parent)
     sform->addRow("可写", m_smbWrite);
     outer->addWidget(m_smbBox);
 
-    // 挂载目录出口：与 iSCSI / SMB 框互斥显隐，由 buildRaidFsBox 造内容。
+    // mergerfs 的挂载目录（合并出来的 /mnt 目录）也归「RAID 带区卷」标签：
+    // 它说的是"几个分区怎么并成一个目录"，不是"卷怎么交出去"。
     // 只给一组控件做显隐的容器，策略要 Fixed，否则吸收页面富余高度。
     m_fsBox = buildRaidFsBox();
     m_fsBox->setSizePolicy(QSizePolicy::Preferred, QSizePolicy::Fixed);
-    outer->addWidget(m_fsBox);
     m_fsBox->setVisible(false);   // 默认 iSCSI，挂载框先藏起来
 
     // mergerfs（第三方 FUSE 合并目录）的参数：哪几个分区的挂载点被并起来、
@@ -462,9 +464,10 @@ NasPage::NasPage(QWidget *parent)
     m_mergerBox->setVisible(false);
 
     // 软件镜像（自研 RAID1）的参数：两份目录、读哪一份、同步状态、定时器。
-    // 这些全是"盘怎么拼"的事，归上方阵列区，不进导出页 —— 导出页只留共享名、
-    // 共享路径、可写这三样共享自己的事。它和 m_fsBox 的语义完全不同
-    //（那边写"引擎未实现"，这边写"副本落后多少"），所以仍是两个框。
+    // 这些全是"盘怎么拼"的事，归「RAID 带区卷」标签，不进导出页 ——
+    // 导出页只留共享名、共享路径、可写这三样共享自己的事。它和 m_fsBox 的
+    // 语义完全不同（那边是 mergerfs 的合并目录，这边写"副本落后多少"），
+    // 所以仍是两个框。
     m_mirrorBox = buildMirrorBox();
     m_mirrorBox->setSizePolicy(QSizePolicy::Preferred, QSizePolicy::Fixed);
     arrayV->addWidget(m_mirrorBox);
@@ -488,8 +491,24 @@ NasPage::NasPage(QWidget *parent)
 
     m_smbBox->setVisible(false);   // 初始 0 个成员，只显示 iSCSI
 
-    // 挂载目录不再是独立标签：它和 SMB 一样是"把卷交出去"的一种出口，
-    // 归到导出页里当第三个单选。这里只剩「导出」与「扩展」两页。
+    // ── 「RAID 带区卷」标签：盘怎么拼 ──
+    // 放在「文件共享服务」左边：先拼卷，再把卷交出去 —— 顺序跟实际做事一致。
+    // 阵列区（名称 / 条带粒度 / 写入策略 / 成员警告）、mergerfs 合并目录、
+    // 镜像（RAID1）的两份目录与同步，全在这一页里。这些原来堆在标签页上方，
+    // 跟导出设置挨在一起，看着像 SMB 的参数。
+    m_raidTab = new QWidget();
+    auto *raidV = new QVBoxLayout(m_raidTab);
+    raidV->setContentsMargins(0, 8, 0, 0);
+    m_raidHint = new QLabel("先在机箱上点选分区：≥2 个分区才能拼阵列"
+                            "（mdadm 条带 / mergerfs 合并 / 镜像要正好 2 个）。");
+    m_raidHint->setWordWrap(true);
+    m_raidHint->setProperty("role", "mute");
+    raidV->addWidget(m_raidHint);
+    raidV->addWidget(m_arrayBox);
+    raidV->addWidget(m_fsBox);
+    raidV->addStretch(1);
+
+    m_tabs->addTab(m_raidTab, "RAID 带区卷");
     m_tabs->addTab(m_svcTab, "文件共享服务");
     m_tabs->addTab(buildExtensionsTab(), "扩展服务");
     // 收口高度：maximumHeight 默认是 QWIDGETSIZE_MAX，光设 Fixed 策略挡不住
@@ -530,7 +549,8 @@ NasPage::NasPage(QWidget *parent)
     m_exportBtn->setEnabled(false);
     connect(m_exportBtn, &QPushButton::clicked, this, &NasPage::onExportClicked);
     btnRow->addWidget(m_exportBtn);
-    // 出口三选一都走同一个「②」按钮（文案随选中的出口变），不再单列挂载按钮。
+    // 出口两个（iSCSI / SMB）都走同一个「②」按钮（文案随选中的出口变）；
+    // mergerfs 的「挂载合并目录」在「RAID 带区卷」页里，不占这一行。
 
     m_teardownBtn = new QPushButton("撤销导出");
     m_teardownBtn->setEnabled(false);
@@ -927,22 +947,17 @@ void NasPage::syncExportMode(int memberCount)
     const bool mirror = eng == Nas::Engine::MirrorRs;
     const bool merger = eng == Nas::Engine::MergerFs;
 
-    // 三个出口的合法成员数各不相同，这是本函数唯一真正的规则来源：
+    // 两个出口的合法成员数各不相同，这是本函数唯一真正的规则来源：
     //   iSCSI  ≥1 且只属于 mdadm —— 块级，单盘也能导（只是没条带）
     //   SMB    mdadm 要正好 1；两条目录路线恒真 —— 文件级，Samba 不跨盘条带
-    //   挂载   ≥2 且只有 mergerfs —— 这条出口的卖点就是"多盘并成一个目录"
+    // 「挂到目录」不再是出口：它是 mergerfs 自己的动作，在「RAID 带区卷」页里，
+    // 这里不再参与三选一，也就没有"点不动的那一格"了。
     const bool iscsiAllowed = !mirror && !merger;
     const bool smbAllowed   = mirror || merger || (memberCount == 1);
-    const bool mountAllowed = merger && memberCount >= 2;
-    const bool wasMount = m_modeMount->isChecked();
 
     m_modeIscsi->setEnabled(iscsiAllowed);
     m_modeSmb->setEnabled(smbAllowed);
-    m_modeMount->setEnabled(mountAllowed);
-    // **点不动的那一格必须自己说为什么**。光置灰不够：主题的置灰只是文字淡一档、
-    // 指示圈几乎没变，用户分不清自己在跟规则较劲还是界面坏了 —— 报上来的原话
-    // 就是"选了两个分区，只能到 SMB，点了 RAID 挂载没有反应"。真相是那时选着
-    // 镜像引擎（它给的是目录，出口只有 SMB），可界面一个字都没说。
+    // 点不动的出口要说为什么（置灰只是文字淡一档，不够）。
     m_modeIscsi->setToolTip(iscsiAllowed
         ? QString::fromUtf8("导出为 iSCSI LUN，发起端拿到的是裸块设备，自己格式化。")
         : QString::fromUtf8(merger
@@ -953,18 +968,8 @@ void NasPage::syncExportMode(int memberCount)
             ? "用 Samba 共享 mergerfs 合并出来的那个目录（/mnt 下，程序算好）。只读文件，不碰分区数据。"
             : "用 Samba 把该分区的挂载点作为共享目录导出。只读文件，不碰分区数据。")
         : QString::fromUtf8("点不动：Samba 不跨盘条带，SMB 只在正好 1 个分区时可用（现在 %1 个）。"
-                            "多盘请走 iSCSI 或挂载目录。").arg(memberCount));
-    m_modeMount->setToolTip(mountAllowed
-        ? QString::fromUtf8("mergerfs 把选中的分区并成 /mnt 下的一个目录，影视服务能直接扫。"
-                            "没有条带，也没有冗余 —— 一个文件整个落在一个分区上。")
-        : merger
-            ? QString::fromUtf8("点不动：mergerfs 至少 2 个分区才有意义（1 个就是直连单盘，"
-                                "现在 %1 个）。").arg(memberCount)
-            : mirror
-                ? QString::fromUtf8("点不动：这一格是 mergerfs 的。镜像两份读的都是目录本身，"
-                                    "出口只有 SMB。")
-                : QString::fromUtf8("点不动：把 mdadm 卷挂到 /mnt 这一步本程序没实现。"
-                                    "请走 iSCSI，或在别处自己 mount /dev/mdX。"));
+                            "多盘请走 iSCSI，或换 mergerfs 把分区并成一个目录再共享。")
+                              .arg(memberCount));
 
     // 成员数或引擎变化可能让当前选中的出口失效，此时回落到本引擎下总是合法的那条：
     // 两条目录路线回 SMB（mergerfs 的 SMB 永远说得通），mdadm 回 iSCSI。
@@ -974,64 +979,58 @@ void NasPage::syncExportMode(int memberCount)
     };
     if (!iscsiAllowed && m_modeIscsi->isChecked())   fallback();
     if (!smbAllowed && m_modeSmb->isChecked())   fallback();
-    if (!mountAllowed && m_modeMount->isChecked()) fallback();
 
-    // 只有"刚刚才允许"时主动切过去，不做每敲一下都跳：
-    //   掉到 1 盘 -> 建议 SMB；升到 ≥2 盘 -> mergerfs 建议并成目录。
-    // 用户手动选过别的就不抢（droppedToOne 那套同理）。镜像不参与这套
-    // 建议：它没有得选，抢着切只会把用户刚看懂的界面搬走。
-    const bool roseToMulti = (memberCount >= 2 && m_lastMemberCount < 2);
+    // 只有"从多盘掉到 1 盘"时主动建议 SMB，不做每敲一下都跳；
+    // 用户手动选过别的就不抢。镜像不参与：它没有得选。
     const bool droppedToOne = (memberCount == 1 && m_lastMemberCount > 1);
     if (!mirror && smbAllowed && droppedToOne && !m_modeSmb->isChecked()) {
         m_modeSmb->setChecked(true);
         setStatus("只剩 1 个分区，已切到 SMB 文件共享（可手动切回别的出口）");
-    } else if (mountAllowed && roseToMulti && !wasMount) {
-        m_modeMount->setChecked(true);
-        setStatus("已选多个分区，mergerfs 可以把它们并成一个目录给影视服务扫（可切回 SMB）");
     }
 
     // 提示语按当前引擎与成员数说明"还能选哪些"，而不是只说选中的那个
     if (mirror)
         m_modeHint->setText(QString::fromUtf8(
             "镜像引擎：出口只有 SMB —— 它给的是目录，不是块设备。"
-            "两份目录与「访问哪一份」在上方阵列区"));
+            "两份目录与「访问哪一份」在「RAID 带区卷」页"));
     else if (merger)
         m_modeHint->setText(QString::fromUtf8(
-            "mergerfs：出口是 SMB 或挂成 /mnt 下的目录（它给的是目录，没有块设备可导 iSCSI）。"
-            "source 与写入策略在上方阵列区；可用容量 = 各分区空闲之和，没有条带也没有冗余。"));
+            "mergerfs 给的是一个合并目录，出口是 SMB（没有块设备可导 iSCSI）。"
+            "source、写入策略与挂载在「RAID 带区卷」页；"
+            "可用容量 = 各分区空闲之和，没有条带也没有冗余。"));
     else if (memberCount == 0)
-        m_modeHint->setText("先在上方点选分区：1 个可走 SMB，≥2 个可做 mdadm RAID（iSCSI）");
+        m_modeHint->setText("先在上方点选分区：1 个可走 SMB，≥2 个可做 mdadm RAID（iSCSI）；"
+                            "拼阵列与镜像的设置都在「RAID 带区卷」页");
     else if (memberCount == 1)
         m_modeHint->setText("单个分区：SMB（文件级，最常用）或 iSCSI（块级）；换 mergerfs 需要 ≥2 个分区");
     else
-        m_modeHint->setText(QString("已选 %1 个分区：mdadm 走 iSCSI；要并成一个目录就换 mergerfs")
+        m_modeHint->setText(QString("已选 %1 个分区：mdadm 走 iSCSI；要并成一个目录就换 mergerfs"
+                                    "（设置都在「RAID 带区卷」页）")
                                 .arg(memberCount));
 
-    // 三选一显隐 + 按钮文案
-    const bool smb   = m_modeSmb->isChecked();
-    const bool mount = m_modeMount->isChecked();
+    // 出口显隐 + 按钮文案
+    const bool smb = m_modeSmb->isChecked();
     m_mirrorBox->setVisible(mirror);
     m_mergerBox->setVisible(merger && memberCount >= 2);
     // 阵列区（名称 / 条带 / 写入策略 / 两份目录与同步）：真在拼阵列时才出现。
     // 镜像永远要（两份目录和名字是它的定义）；其余引擎只有 ≥2 个成员才有
     // 阵列 —— 单分区是直接导出那个分区，没有"拼"这一步，就不该有名字栏。
     m_arrayBox->setVisible(mirror || memberCount >= 2);
+    // 阵列区藏起来时给一句"为什么这里空着"，别让标签页看起来像没做完。
+    if (m_raidHint) m_raidHint->setVisible(!m_arrayBox->isVisible());
     // 条带粒度只对 mdadm 有意义；mergerfs 不条带，它那行是写入策略。
     m_arrayForm->setRowVisible(1, eng == Nas::Engine::Mdadm && memberCount >= 2);
     m_arrayForm->setRowVisible(2, merger && memberCount >= 2);
     // iSCSI 框现在真的只有 iSCSI 的事了（IQN / 监听地址 / 匿名 ACL）。
-    // 这里不再需要那个 "|| mirror" 的例外和逐行藏：例外存在的唯一理由
-    //（要给它留个填名字的地方）已经跟着「名称」搬走了。
-    m_iscsiBox->setVisible(!smb && !mount && !mirror && !merger);
+    m_iscsiBox->setVisible(!smb && !mirror && !merger);
     m_smbBox->setVisible(smb);
     m_smbWarn->setVisible(smb);
-    m_fsBox->setVisible(mount);
+    // 合并目录：mergerfs 且 ≥2 个成员时出现在「RAID 带区卷」页
+    m_fsBox->setVisible(merger && memberCount >= 2);
     // 那条"装包补不了的"说明按出口过滤（configfs / target 模块只有 iSCSI 用得着），
     // 所以换出口就要重算一次，不能等下一次整页刷新。
     refreshBlockNote();
-    m_exportBtn->setText(smb   ? "② 导出 SMB 共享"
-                         : mount ? "② 挂载到目录"
-                                 : "② 导出 iSCSI");
+    m_exportBtn->setText(smb ? "② 导出 SMB 共享" : "② 导出 iSCSI");
     // 「②」的可用条件：有成员就允许点。之前唯一的开关藏在 onAllFinished 里、
     // 判据是"已经成功导过 iSCSI"，于是纯 SMB 与纯镜像的用法永远点不动它 ——
     // 那两个出口连 IQN 都没有。缺什么（Samba 没装、目录不存在、IQN 非法）
@@ -1050,9 +1049,9 @@ void NasPage::syncExportMode(int memberCount)
             break;
         }
     }
-    // 挂载目录预填：按卷名推 /mnt/<卷名>，只在空时填，不覆盖用户输入。
+    // 合并目录预填：按卷名推 /mnt/<卷名>，只在空时填，不覆盖用户输入。
     // 用 defaultMountPoint：它保证返回值为空或必然合法，预填非法路径等于埋雷。
-    if (mount && m_mountPoint->text().isEmpty()) {
+    if (merger && memberCount >= 2 && m_mountPoint->text().isEmpty()) {
         const QString suggest = Nas::defaultMountPoint(m_volName->text().trimmed());
         if (!suggest.isEmpty()) m_mountPoint->setText(suggest);
     }
@@ -1222,8 +1221,9 @@ void NasPage::createArray()
             confirmSteps(steps, QString::fromUtf8("创建 mergerfs 卷（建挂载目录 %1）").arg(mp));
         if (go.isEmpty()) return;
         m_ctl.run(go);
-        setStatus(QString::fromUtf8("目录 %1 已建好。下一步「② 挂到目录（mergerfs）」才真把"
-                                    "几个分区并成它 —— 挂载会在它上面盖一层，"
+        setStatus(QString::fromUtf8("目录 %1 已建好。下一步在「RAID 带区卷」页点"
+                                    "「挂载合并目录」才真把几个分区并成它 —— "
+                                    "挂载会在它上面盖一层，"
                                     "目录里原有的内容会暂时看不见，卸载后回来。").arg(mp));
         return;
     }
@@ -1239,11 +1239,10 @@ void NasPage::createArray()
 // 导出按钮一个就够：按当前模式分派，避免并排两个按钮让用户猜哪个有效。
 void NasPage::onExportClicked()
 {
-    // 出口三选一，跟着当前单选走。三个出口共用同一个「②」按钮，
-    // 按钮文案已由 syncExportMode 改好，这里只负责分发。
-    if (m_modeSmb->isChecked())        exportSmb();
-    else if (m_modeMount->isChecked()) onMountFsClicked();
-    else                               exportIscsi();
+    // 两个出口，跟着当前单选走。合并目录那个动作不在这儿了 ——
+    // 它是 mergerfs 自己的事，按钮在「RAID 带区卷」页里。
+    if (m_modeSmb->isChecked()) exportSmb();
+    else                        exportIscsi();
 }
 
 // 导出 SMB 共享。这条路径**不会**碰分区上的数据，风险全在"暴露范围"，
@@ -1523,12 +1522,18 @@ QWidget *NasPage::buildRaidFsBox()
     m_fsNote->setProperty("role", "note");
     v->addWidget(m_fsNote);
 
-    // 卸载入口内联在这里、且排在说明之后：它是"挂上之后"才成立的撤销动作，
-    // 跟着出口走，不放进底部按钮行（那里是跨出口的 ①/② 主流程，混在一起会
-    // 让人误以为卸载和导出是同一层级的步骤）。
+    // 挂载 / 卸载内联在这里、且排在说明之后：它们是"合并目录"这一格自己的动作，
+    // 跟着 mergerfs 走，不放进底部按钮行（那里是 ① 创建 / ② 导出 的主流程）。
+    // 挂载按钮原先由「RAID 挂载目录」那个单选触发，单选撤掉之后就搬到这里 ——
+    // 少一个出口单选，但动作本身不能丢。
     auto *row = new QHBoxLayout();
     row->setContentsMargins(0, 0, 0, 0);
     row->addStretch(1);
+    m_mountBtn = new QPushButton("挂载合并目录");
+    m_mountBtn->setToolTip("把选中的几个分区并成上面这个 /mnt 目录（mergerfs）。不碰分区数据。");
+    m_mountBtn->setEnabled(false);    // 由 refreshRaidFsStatus 跟着真实状态开
+    connect(m_mountBtn, &QPushButton::clicked, this, &NasPage::onMountFsClicked);
+    row->addWidget(m_mountBtn);
     m_umountBtn = new QPushButton("卸载该目录");
     m_umountBtn->setToolTip("umount 挂载点。目录里原有的内容会重新显现。");
     m_umountBtn->setEnabled(false);   // 由 refreshRaidFsStatus 跟着真实状态开
@@ -1619,6 +1624,13 @@ void NasPage::refreshRaidFsStatus()
     if (m_umountBtn)
         m_umountBtn->setEnabled(m_env.mergerfsBinary
             && Nas::validateMountPoint(m_mountPoint->text().trimmed()).isEmpty());
+    // 挂载按钮的条件与它对称：环境齐、挂载点合法、成员数够 mergerfs 的下限。
+    // 真正能不能挂仍由 onMountFsClicked 里的 mergerDirs() 守卫说了算 ——
+    // 这里只负责"看起来就能点"和"点了会告诉你缺什么"之间不打架。
+    if (m_mountBtn)
+        m_mountBtn->setEnabled(m_env.readyForMerger()
+            && Nas::validateMountPoint(m_mountPoint->text().trimmed()).isEmpty()
+            && m_board->members().size() >= Nas::kMergerMinMembers);
 }
 
 void NasPage::onMountFsClicked()
