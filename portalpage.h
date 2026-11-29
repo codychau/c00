@@ -68,6 +68,10 @@ private:
     void editCard(const PortalCard &v);
     // 新增卡片：端口卡片，或 IPMI / 关机 / 重启这些动作卡片
     void addCard();
+    // 端口速查表右键：按这一行直接建卡片（一行多个端口时列出/全部创建）
+    void portTableMenu(const QPoint &pos);
+    bool createCardFromNote(quint16 port, const QString &name,
+                            const QString &note, bool quiet = false);
     // 输当前用户密码 → 换 token（只存在内存里，关掉程序就没了）
     void unlockToken(quint16 port);
     // 动作卡片的执行

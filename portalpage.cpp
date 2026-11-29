@@ -22,10 +22,12 @@
 #include <QLabel>
 #include <QLineEdit>
 #include <QLayout>
+#include <QMenu>
 #include <QMessageBox>
 #include <QProcess>
 #include <QProgressBar>
 #include <QPushButton>
+#include <QRegularExpression>
 #include <QScrollArea>
 #include <QShowEvent>
 #include <QSpinBox>
@@ -280,6 +282,13 @@ PortalPage::PortalPage(QWidget *parent)
     m_table->setSelectionMode(QAbstractItemView::NoSelection);
     m_table->verticalHeader()->hide();
     m_table->setAlternatingRowColors(true);
+    // 右键按这一行建卡片：速查表里的端口本来就是「点了想用」的入口，
+    // 还要先去别处手填一遍端口号就太绕了。
+    m_table->setContextMenuPolicy(Qt::CustomContextMenu);
+    m_table->setToolTip("右键任意一行：直接按这一行的端口创建卡片"
+                        "（一行多个端口时会列出来）");
+    connect(m_table, &QWidget::customContextMenuRequested,
+            this, &PortalPage::portTableMenu);
     v->addWidget(m_table);
     refreshPortTable();
 
@@ -351,6 +360,141 @@ void PortalPage::refreshPortTable()
         m_table->setItem(i, 2, d);
     }
     m_table->verticalHeader()->setDefaultSectionSize(24);
+}
+
+// 「6080 / 6081」「33901-33903」这种端口标签 → 具体的端口列表。
+// 速查表一行可能是好几个端口（虚机的三个控制台、RDP 的转发段），右键建卡片
+// 得知道到底建哪几个。
+static QVector<quint16> portsInLabel(const QString &label)
+{
+    QVector<quint16> out;
+    static const QRegularExpression re(QStringLiteral("(\\d{1,5})(?:\\s*[-~]\\s*(\\d{1,5}))?"));
+    QRegularExpressionMatchIterator it = re.globalMatch(label);
+    while (it.hasNext()) {
+        const QRegularExpressionMatch m = it.next();
+        int a = m.captured(1).toInt();
+        int b = m.captured(2).isEmpty() ? a : m.captured(2).toInt();
+        if (b < a) std::swap(a, b);
+        if (b - a > 64) b = a;         // 手写的标签别一次展开成上千张卡片
+        for (int p = qMax(a, 1); p <= b && p <= 65535; ++p) out << quint16(p);
+    }
+    return out;
+}
+
+// 按速查表的一行建卡片：名字与说明都用表里的，manual=true 保证服务没在跑
+// 的时候卡片也还在（表里有些端口本来就是「备用 / 临时」的）。
+bool PortalPage::createCardFromNote(quint16 port, const QString &name,
+                                    const QString &note, bool quiet)
+{
+    if (port == 0) return false;
+    PortalCardEdit e;
+    e.kind = QStringLiteral("port");
+    e.port = port;
+    e.proto = Ports::Proto::Tcp;
+    e.manual = true;
+    e.name = name;
+    e.note = note;
+    m_data.store().upsert(e);
+    if (!m_data.store().save()) {
+        QMessageBox::warning(this, "保存失败",
+                             QString("写不进 %1。").arg(m_data.store().path()));
+        return false;
+    }
+    if (quiet) return true;
+    refreshAll();
+    setStatus(QString("已从速查表创建卡片：%1（%2/TCP）").arg(name).arg(port));
+    return true;
+}
+
+// 速查表右键菜单：一行一个端口就直接建，一行多个端口就列出来（可单选也可全部）
+void PortalPage::portTableMenu(const QPoint &pos)
+{
+    // 卡片已经有了（不管是扫出来的还是手动加的）就只给「编辑」，别再建一张同键的
+    auto existing = [this](quint16 port) -> const PortalCard * {
+        for (const PortalCard &c : m_rows)
+            if (!c.isSpecial() && c.port == port) return &c;
+        return nullptr;
+    };
+
+    QMenu menu(this);
+    const QVector<Ports::PortNote> notes = Ports::portNotes();
+    const QModelIndex idx = m_table->indexAt(pos);
+    const bool onRow = idx.isValid() && idx.row() >= 0 && idx.row() < notes.size();
+
+    QString noteName, noteDetail;
+    QVector<quint16> ports;
+
+    if (onRow) {
+        const Ports::PortNote note = notes.at(idx.row());
+        noteName = note.name;
+        noteDetail = note.detail;
+        ports = portsInLabel(note.portLabel);
+
+        QAction *head = menu.addAction(QString("%1 · %2").arg(note.portLabel, note.name));
+        head->setEnabled(false);
+        menu.addSeparator();
+
+        if (ports.size() <= 1) {
+            const quint16 port = ports.isEmpty() ? 0 : ports.first();
+            if (const PortalCard *have = port ? existing(port) : nullptr) {
+                QAction *a = menu.addAction(QString("编辑卡片「%1」…").arg(have->name));
+                a->setData(QString("edit:%1").arg(port));
+            } else if (port) {
+                QAction *a = menu.addAction(QString("创建卡片（%1/TCP）").arg(port));
+                a->setData(QString("create:%1").arg(port));
+            }
+        } else {
+            QMenu *sub = menu.addMenu(QString("创建卡片（这一行 %1 个端口）").arg(ports.size()));
+            for (const quint16 port : ports) {
+                if (const PortalCard *have = existing(port))
+                    sub->addAction(QString("端口 %1 — 已有卡片「%2」…")
+                                       .arg(port).arg(have->name))
+                        ->setData(QString("edit:%1").arg(port));
+                else
+                    sub->addAction(QString("端口 %1").arg(port))
+                        ->setData(QString("create:%1").arg(port));
+            }
+            sub->addSeparator();
+            sub->addAction(QString("全部创建（%1 张）").arg(ports.size()))->setData(QString("all"));
+        }
+    } else {
+        menu.addAction("新增卡片…")->setData(QString("add"));
+        menu.addSeparator();
+        menu.addAction("刷新")->setData(QString("refresh"));
+    }
+
+    // QAbstractScrollArea 上自定义菜单的坐标是 viewport 的
+    QAction *chosen = menu.exec(m_table->viewport()->mapToGlobal(pos));
+    if (!chosen) return;
+
+    // 菜单先关掉再干活：这里会弹「编辑」对话框 / 消息框，塞在 menu.exec() 的
+    // 嵌套事件循环里既别扭又容易出焦点问题。
+    const QString cmd = chosen->data().toString();
+    if (cmd == "refresh") {
+        refreshAll();
+        return;
+    }
+    if (cmd == "add") {
+        addCard();
+        return;
+    }
+    if (cmd == "all") {
+        int made = 0;
+        for (const quint16 port : ports)
+            if (!existing(port) && createCardFromNote(port, noteName, noteDetail, true)) ++made;
+        refreshAll();
+        setStatus(made ? QString("已从速查表创建 %1 张卡片：%2").arg(made).arg(noteName)
+                       : QString("这一行的端口都已经有卡片了"));
+        return;
+    }
+    const QStringList parts = cmd.split(':');
+    const quint16 port = parts.size() == 2 ? parts.at(1).toUShort() : 0;
+    if (port == 0) return;
+    if (parts.first() == "edit") {
+        if (const PortalCard *have = existing(port)) editCard(*have);
+    } else if (parts.first() == "create") {
+        createCardFromNote(port, noteName, noteDetail);
+    }
 }
 
 void PortalPage::refreshAll()
