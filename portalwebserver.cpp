@@ -130,16 +130,21 @@ void PortalWebServer::handleRequest(QTcpSocket *sock, const QByteArray &head)
                     R"({"ok":false,"error":"order 太长了"})");
             return;
         }
-        // 服务卡是 "tcp/8088"，性能卡是 "stat/cpu|mem|disk" —— 别的都不认
-        static const QRegularExpression keyRe(
-            QStringLiteral("^(tcp|udp)/[0-9]{1,5}$|^stat/(cpu|mem|disk)$"));
+        // 服务卡是 "tcp/8088"，性能卡是 "stat/cpu|mem|disk"，动作卡是不带端口
+        // 的类型名（ipmi / fans / power / poweroff / reboot）—— 别的都不认。
+        // 早期只有前两种，动作卡接进来后漏了后一类，前端拖一下就 400（非法键：ipmi）。
+        static const QRegularExpression keyRe(QStringLiteral(
+            "^(tcp|udp)/[0-9]{1,5}$|^stat/(cpu|mem|disk)$"
+            "|^(ipmi|fans|power|poweroff|reboot)$"));
         QStringList keys;
         for (const QJsonValue &v : arr) {
             const QString key = v.toString();
             if (!keyRe.match(key).hasMatch()) {
                 QJsonObject err;
                 err["ok"] = false;
-                err["error"] = QString("非法键：%1").arg(key);
+                err["error"] = QString("非法键：%1（只接受 tcp/端口、udp/端口、"
+                                       "stat/资源 和 ipmi、fans、power、poweroff、reboot）")
+                                   .arg(key);
                 respond(sock, 400, "application/json; charset=utf-8",
                         QJsonDocument(err).toJson(QJsonDocument::Compact));
                 return;
