@@ -268,6 +268,7 @@ private:
     // 另一行也确认过了。
     QLabel *m_membersWarn = nullptr;
     QPushButton *m_membersAckBtn = nullptr;
+    QWidget *m_membersWarnRow = nullptr;   // 整行：点过「知道了」就整行收掉
     // 记住的是**这一对分区**（dev 列表 join），不是"用户点过知道了"这个事实：
     // 换组合就要重新确认。用布尔记的写法会让一次确认永远有效 —— 用户先拿
     // 两块好盘确认过一次，之后换成同一块盘上的两个分区，界面上就再没有障碍了。

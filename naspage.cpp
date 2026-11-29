@@ -388,6 +388,10 @@ NasPage::NasPage(QWidget *parent)
     warnRow->addWidget(m_membersWarn, 1);
     warnRow->addWidget(m_membersAckBtn);
     m_arrayForm->addRow(QString(), warnRowW);
+    // 整行记下来：点过「知道了」之后要连行带按钮一起收掉，而不是只把
+    // 文字藏起来留一个空行 —— 空行也是"还在提醒"的样子。
+    m_membersWarnRow = warnRowW;
+    m_membersWarnRow->setVisible(false);
     connect(m_membersAckBtn, &QPushButton::clicked, this, &NasPage::onMembersAckSameDisk);
 
     m_iqn = new QLineEdit(Nas::makeIqn("local", "26-11", "01"));
@@ -1883,6 +1887,7 @@ void NasPage::refreshMembersWarn()
     if (!shown) {
         m_membersWarn->setVisible(false);
         m_membersAckBtn->setVisible(false);
+        if (m_membersWarnRow) m_membersWarnRow->setVisible(false);
         return;
     }
     const Nas::Plan plan = currentPlan();
@@ -1897,14 +1902,22 @@ void NasPage::refreshMembersWarn()
     const QString pairKey = devList.join(QLatin1Char(','));
     const bool acked = (issue == Nas::MembersIssue::SameDisk && pairKey == m_sameDiskAckKey);
 
+    // 点过「知道了」之后整行收起来：确认这件事已经落进状态栏那句话里
+    // （"坏盘时两份一起没，这条不会因为确认而变"），红字和按钮留着只会占地方。
+    // 换分区组合 → pairKey 变 → acked 变假 → 这一行自己回来。
+    if (acked) {
+        m_membersWarn->setVisible(false);
+        m_membersAckBtn->setVisible(false);
+        if (m_membersWarnRow) m_membersWarnRow->setVisible(false);
+        return;
+    }
+
     m_membersWarn->setText(warn);
     m_membersWarn->setVisible(!warn.isEmpty());
     m_membersAckBtn->setVisible(issue == Nas::MembersIssue::SameDisk);
-    // 已确认的按钮变成"回执"而不是消失：红字还在，用户能看到放行这件事仍然
-    // 生效。让它消失的话，页面看着像"问题自己好了"。
-    m_membersAckBtn->setText(acked ? QString::fromUtf8("已确认：同一块盘")
-                                   : QString::fromUtf8("知道了"));
-    m_membersAckBtn->setEnabled(!acked);
+    m_membersAckBtn->setText(QString::fromUtf8("知道了"));
+    m_membersAckBtn->setEnabled(true);
+    if (m_membersWarnRow) m_membersWarnRow->setVisible(!warn.isEmpty());
 }
 
 // 放行判据只写一份：镜像的按钮、mirrorDirs、定时器、mergerfs 的挂载与创建，

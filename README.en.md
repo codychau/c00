@@ -169,7 +169,8 @@ A Qt6 desktop tool for Linux, for driving the various jobs a home server has to 
     - Usable capacity is **one copy**, not the sum of the two. When both copies sit on the same
       physical disk, red text states the consequence (that disk dies, both copies die = zero
       redundancy) and a **“Got it”** button sits on the right: clicking it lets sync and the
-      check run. **It does not hard-block** — using it as a backup directory on the same disk is a
+      check run, **and the whole red line folds away** (the “the copies still die together”
+      sentence moves to the status bar; changing the pair of partitions brings the line back). **It does not hard-block** — using it as a backup directory on the same disk is a
       legitimate thing to want (it guards against accidental deletion, not against disk failure),
       and the UI should not decide for the user that they do not want a copy. The acknowledgement
       is keyed to **this pair of partitions**: change the pair and you have to acknowledge again
