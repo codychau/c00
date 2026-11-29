@@ -4,7 +4,9 @@
 #include "portalgate.h"
 #include "portalactions.h"
 #include "portalwebserver.h"
+#include "qemudetect.h"
 #include "theme.h"
+#include "vmconfig.h"
 
 #include <QApplication>
 #include <QCheckBox>
@@ -597,16 +599,27 @@ QWidget *PortalPage::makeCard(const PortalCard &v)
     name->setToolTip(v.name);
     top->addWidget(name, 1);
 
-    auto *pill = new QLabel(QString("%1 %2").arg(v.protoText()).arg(int(v.port)));
-    // 外部地址本来就不该在本机监听，别报成"掉线"
-    pill->setProperty("role", (v.listening || v.external) ? "pill" : "pill-warn");
+    auto *pill = new QLabel(v.isSpecial()
+                                ? (v.kind == "vm" ? QString("虚机") : QString("动作"))
+                                : QString("%1 %2").arg(v.protoText()).arg(int(v.port)));
+    // 外部地址本来就不该在本机监听，别报成"掉线"；动作 / 虚机卡片没有端口，
+    // 中性色就行（虚机停着是常态，不是故障）
+    pill->setProperty("role",
+        (!v.isSpecial() && !v.listening && !v.external) ? QStringLiteral("pill-warn")
+                                                        : QStringLiteral("pill"));
     top->addWidget(pill, 0, Qt::AlignTop);
     lay->addLayout(top);
 
     auto *proc = new QLabel();
     proc->setProperty("role", "mute");
     const QString procText =
-        v.listening ? QString("%1 · %2").arg(v.process.isEmpty() ? "归属未知" : v.process,
+        v.kind == "vm" ? v.vmSource
+        : v.kind == "ipmi" || v.kind == "fans" || v.kind == "power"
+            ? (PortalAct::ipmiEnv().ok ? PortalAct::ipmiEnv().name
+                                       : QString("动作卡片：点下面的按钮才会执行"))
+            : (v.kind == "poweroff" || v.kind == "reboot")
+                ? QString("动作卡片：点下面的按钮才会执行")
+        : v.listening ? QString("%1 · %2").arg(v.process.isEmpty() ? "归属未知" : v.process,
                                              v.binds.isEmpty() ? "-" : v.binds)
         : v.external ? QString("外部地址（本机不检查监听）")
                      : QString("没有在监听（手动卡片）");
@@ -804,6 +817,44 @@ QWidget *PortalPage::makeCard(const PortalCard &v)
         q->setProperty("role", "tool");
         connect(q, &QPushButton::clicked, this, &PortalPage::queryIpmiStatus);
         lay->addWidget(q, 0, Qt::AlignLeft);
+    } else if (v.kind == "vm") {
+        auto *st = new QLabel(v.vmState);
+        st->setProperty("role", "mute");
+        st->setText(elide(st, st->text(), kCardWidth - 26));
+        st->setToolTip(v.vmSource + (v.cmdline.isEmpty() ? QString()
+                                                         : QString("\n\n命令行：%1").arg(v.cmdline)));
+        lay->addWidget(st);
+
+        auto *acts = new QHBoxLayout();
+        acts->setSpacing(6);
+        auto addAct = [&](const QString &label, const QString &verb, const QString &role) {
+            auto *b = new QPushButton(label);
+            b->setProperty("role", role);
+            connect(b, &QPushButton::clicked, this, [this, name = v.vmName, verb, label]() {
+                runVmAction(name, verb, label);
+            });
+            acts->addWidget(b);
+        };
+        if (v.listening) {
+            addAct(QString("优雅关机"), "stop", "tool");
+            addAct(QString("强制停止"), "force", "danger");
+        } else {
+            addAct(QString("开机"), "start", "primary");
+        }
+        if (!v.consoleUrl.isEmpty()) {
+            auto *con = new QPushButton("打开控制台");
+            con->setProperty("role", "tool");
+            con->setEnabled(v.listening);
+            con->setToolTip(v.listening
+                                ? QString("交给本机浏览器打开：%1").arg(v.consoleUrl)
+                                : QString("虚机没在运行，控制台现在连不上"));
+            if (v.listening)
+                connect(con, &QPushButton::clicked, this,
+                        [this, u = v.consoleUrl]() { openUrl(u); });
+            acts->addWidget(con);
+        }
+        acts->addStretch(1);
+        lay->addLayout(acts);
     } else if (v.kind == "poweroff" || v.kind == "reboot") {
         const QString label = v.kind == "poweroff" ? QString("关机") : QString("重启");
         auto *b = new QPushButton(label);
@@ -931,7 +982,14 @@ void PortalPage::editCard(const PortalCard &v)
     // 默认值：用来判断"这一项到底改没改"，没改就不落配置（不然默认值会被冻在
     // 配置文件里，以后改内置端口表就带不动了）。
     QString defName, defNote, defUrl;
-    if (v.isSpecial()) {
+    if (v.kind == "vm") {
+        defName = v.vmName;
+        // 默认的说明 / 开机命令以"现扫"为准：用户填回一样的内容 = 没改，不落配置
+        defNote = v.note;
+        for (const PortalVM &p : QemuVm::scan(VMConfigManager::defaultConfigPath()))
+            if (p.name == v.vmName) { defNote = p.noteText(); break; }
+        defUrl = v.consoleUrl;
+    } else if (v.isSpecial()) {
         defName = PortalData::defaultSpecialName(v.kind);
         defNote = PortalData::defaultSpecialNote(v.kind);
     } else {
@@ -960,10 +1018,17 @@ void PortalPage::editCard(const PortalCard &v)
     form->addRow("名称", name);
     form->addRow("说明", note);
     QLineEdit *url = nullptr;
-    if (!v.isSpecial()) {
+    if (!v.isSpecial() || v.kind == "vm") {
         url = new QLineEdit(v.url);
         url->setPlaceholderText(defUrl);
-        form->addRow("地址", url);
+        form->addRow(v.kind == "vm" ? "控制台地址" : "地址", url);
+    }
+    QLineEdit *cmd = nullptr;
+    const PortalCardEdit *cur = v.kind == "vm" ? m_data.store().findVm(v.vmName) : nullptr;
+    if (v.kind == "vm") {
+        cmd = new QLineEdit(v.cmdline);
+        cmd->setPlaceholderText(QString("现扫到的命令行（-name 要和「%1」一致）").arg(v.vmName));
+        form->addRow("开机命令", cmd);
     }
     auto *hidden = new QCheckBox("隐藏这张卡片（扫描还在，只是不显示）");
     hidden->setChecked(v.hidden);
@@ -1001,6 +1066,11 @@ void PortalPage::editCard(const PortalCard &v)
     if (dlg.exec() != QDialog::Accepted) return;
 
     if (doDelete) {
+        if (v.kind == "vm") {
+            // 走卡片「删除」同一套：运行中的 / 虚机管理来的 → 只能隐藏
+            deleteCard(v);
+            return;
+        }
         if (v.isSpecial()) m_data.store().removeKind(v.kind);
         else m_data.store().remove(v.port, v.proto);
         m_data.store().save();
@@ -1016,6 +1086,7 @@ void PortalPage::editCard(const PortalCard &v)
     e.port = v.port;
     e.proto = v.proto;
     e.manual = v.manual || v.isSpecial();
+    if (v.kind == "vm") e.vmName = v.vmName;
     const QString nm = name->text().trimmed();
     const QString nt = note->text().trimmed();
     e.name = (nm == defName) ? QString() : nm;
@@ -1025,10 +1096,30 @@ void PortalPage::editCard(const PortalCard &v)
         const QString u = url->text().trimmed();
         e.url = (u == defUrl) ? QString() : u;
     }
-    if (!e.manual && e.name.isEmpty() && e.note.isEmpty() && e.url.isEmpty() && !e.hidden)
-        m_data.store().remove(v.port, v.proto);     // 全默认 → 不留覆盖项
-    else
+    if (v.kind == "vm") {
+        e.manual = false;                       // 虚机卡片不走 manual 那条路（走 scan）
+        const QString c = cmd->text();
+        if (c == v.cmdline) {
+            // 一个字没改：沿用原状（配置里记的 args；虚机管理来的没有 args，
+            // 开机命令本来就从 vms.toml 现拼，不在这里冻一份）
+            e.vmArgs = cur ? cur->vmArgs : QStringList();
+        } else {
+            e.vmArgs = QemuVm::splitArgs(c.trimmed());
+            if (e.vmArgs.isEmpty()) {
+                QMessageBox::warning(this, "开机命令看不懂", "没有解析出任何参数。");
+                return;
+            }
+        }
+        const bool hasOverride = !e.name.isEmpty() || !e.note.isEmpty()
+                              || !e.url.isEmpty() || e.hidden || !e.vmArgs.isEmpty();
+        if (hasOverride) m_data.store().upsert(e);
+        else m_data.store().removeVm(v.vmName);   // 全默认 → 不留覆盖项
+    } else if (!e.manual && e.name.isEmpty() && e.note.isEmpty()
+               && e.url.isEmpty() && !e.hidden) {
+        m_data.store().remove(v.port, v.proto);   // 全默认 → 不留覆盖项
+    } else {
         m_data.store().upsert(e);
+    }
     m_data.store().save();
     m_data.reloadConfig();
     m_data.refresh(m_udp && m_udp->isChecked());
@@ -1050,18 +1141,38 @@ int PortalPage::hiddenCardCount() const
 //    工具箱只读，删不掉它。隐藏后可以用「已隐藏 N 张」恢复。
 void PortalPage::deleteCard(const PortalCard &v)
 {
-    const PortalCardEdit *entry = v.isSpecial()
-        ? m_data.store().findKind(v.kind)
-        : m_data.store().find(v.port, v.proto);
-    const bool hideOnly = !v.isSpecial() && v.listening;
+    const PortalCardEdit *entry = v.kind == "vm"
+        ? m_data.store().findVm(v.vmName)
+        : v.isSpecial() ? m_data.store().findKind(v.kind)
+                        : m_data.store().find(v.port, v.proto);
+    // 虚机卡片：运行中的（隐藏，别把开机命令弄丢）或来自虚机管理的
+    //（下次扫描还会把它加回来，只能隐藏）；停着的脚本虚机 → 真删，
+    // 连记的开机命令一起删。
+    const bool hideOnly = v.kind == "vm" ? (v.listening || v.known)
+                                         : (!v.isSpecial() && v.listening);
 
-    const QString question = hideOnly
-        ? QString("「%1」是本机正在监听的端口卡片。\n\n"
-                  "删掉只会把它从这一页和网页版隐藏，不会停掉那个服务 —— "
-                  "工具箱只读。之后可以点「已隐藏 %2 张（点此恢复）」把它弄回来。继续？")
-              .arg(v.name).arg(hiddenCardCount() + 1)
-        : QString("从配置里删掉卡片「%1」？\n\n"
-                  "删的只是这张卡片，端口扫描本身不受影响。").arg(v.name);
+    QString question;
+    if (v.kind == "vm")
+        question = hideOnly
+            ? (v.listening
+                   ? QString("「%1」是一台正在运行的虚机。\n\n"
+                             "删除只是把卡片藏起来，不会动虚机本身；开机命令还记着，"
+                             "虚机停了以后点「已隐藏 %1 张（点此恢复）」恢复出来还能开机。继续？")
+                         .arg(v.name)
+                   : QString("「%1」来自虚机管理的配置（vms.toml），每次都会扫出来。\n\n"
+                             "这里删只能隐藏卡片；要删虚机本身请去虚机管理页。继续？")
+                         .arg(v.name))
+            : QString("删除虚机卡片「%1」？\n\n"
+                      "portal.toml 里记的开机命令会一起删掉 —— 这台虚机要是再被跑起来，"
+                      "门户会当新虚机重新认一次。").arg(v.name);
+    else
+        question = hideOnly
+            ? QString("「%1」是本机正在监听的端口卡片。\n\n"
+                      "删掉只会把它从这一页和网页版隐藏，不会停掉那个服务 —— "
+                      "工具箱只读。之后可以点「已隐藏 %2 张（点此恢复）」把它弄回来。继续？")
+                  .arg(v.name).arg(hiddenCardCount() + 1)
+            : QString("从配置里删掉卡片「%1」？\n\n"
+                      "删的只是这张卡片，端口扫描本身不受影响。").arg(v.name);
     if (QMessageBox::question(this, hideOnly ? "隐藏卡片" : "删除卡片", question,
                               QMessageBox::Yes | QMessageBox::No, QMessageBox::No)
         != QMessageBox::Yes)
@@ -1072,9 +1183,12 @@ void PortalPage::deleteCard(const PortalCard &v)
         e.kind = v.kind;
         e.port = v.port;
         e.proto = v.proto;
+        if (v.kind == "vm") e.vmName = v.vmName;   // 开机命令（vmArgs）原样留着
         e.manual = v.manual || e.manual;
         e.hidden = true;            // 名字 / 说明 / 地址都留着，恢复时原样回来
         m_data.store().upsert(e);
+    } else if (v.kind == "vm") {
+        m_data.store().removeVm(v.vmName);
     } else if (v.isSpecial()) {
         m_data.store().removeKind(v.kind);
     } else {
@@ -1157,6 +1271,9 @@ void PortalPage::addCard()
     addType("IPMI 功耗管理（ThermalProfile）", "power", ipmi.ok, ipmiTip);
     addType("主机关机（systemctl poweroff）", "poweroff", true, QString());
     addType("主机重启（systemctl reboot）", "reboot", true, QString());
+    addType("QEMU 虚机（手写开机命令）", "vm", true,
+            "手动登记一台虚机：填 -name 和整条开机命令。运行中的 qemu 一般会自动扫到，"
+            "这个用于想在开机命令上做特殊修改、或想提前登记的情况。");
     type->setModel(typeModel);
     form->addRow("类型", type);
 
@@ -1172,9 +1289,15 @@ void PortalPage::addCard()
     name->setPlaceholderText("留空 = IPMI 电源管理 / 主机关机 / 主机重启");
     auto *note = new QLineEdit();
     note->setPlaceholderText("留空 = 用默认说明");
+    auto *vmName = new QLineEdit();
+    vmName->setPlaceholderText("和开机命令里的 -name 一致（卡片就认这个名字）");
+    auto *vmCmd = new QLineEdit();
+    vmCmd->setPlaceholderText("/usr/libexec/qemu-kvm -name demo -m 512 …（整条，会自动记进配置）");
     form->addRow("端口", port);
     form->addRow("协议", proto);
     form->addRow("地址", url);
+    form->addRow("虚机名", vmName);
+    form->addRow("开机命令", vmCmd);
     form->addRow("名称", name);
     form->addRow("说明", note);
     lay->addLayout(form);
@@ -1186,10 +1309,19 @@ void PortalPage::addCard()
     lay->addWidget(hint);
 
     auto applyType = [&]() {
-        const bool isPort = type->currentData().toString() == "port";
+        const QString k = type->currentData().toString();
+        const bool isPort = k == "port";
+        const bool isVm = k == "vm";
         port->setEnabled(isPort);
         proto->setEnabled(isPort);
-        url->setEnabled(isPort);
+        url->setEnabled(isPort || isVm);       // 虚机：这里是控制台地址（可空）
+        vmName->setEnabled(isVm);
+        vmCmd->setEnabled(isVm);
+        url->setPlaceholderText(isVm
+            ? "留空 = 从 websockify / -vnc 自动认（没网控制台就留空）"
+            : "留空 = http://<对外地址>:<端口>");
+        name->setPlaceholderText(isVm ? "留空 = 用虚机名"
+                                      : "留空 = IPMI 电源管理 / 主机关机 / 主机重启");
     };
     connect(type, &QComboBox::currentIndexChanged, &dlg, [&](int) { applyType(); });
     applyType();
@@ -1218,6 +1350,18 @@ void PortalPage::addCard()
                                                            : Ports::Proto::Tcp;
         e.url = url->text().trimmed();
     }
+    if (kind == "vm") {
+        e.manual = false;                       // 虚机卡片靠 scan 认，不走 manual
+        e.vmName = vmName->text().trimmed();
+        e.vmArgs = QemuVm::splitArgs(vmCmd->text().trimmed());
+        e.url = url->text().trimmed();
+        if (e.vmName.isEmpty() || e.vmArgs.size() < 2) {
+            QMessageBox::warning(this, "还差点东西",
+                "虚机卡片要填虚机名（和命令里的 -name 一致），"
+                "开机命令至少要有程序和一条参数。");
+            return;
+        }
+    }
     m_data.store().upsert(e);
     if (!m_data.store().save()) {
         QMessageBox::warning(this, "保存失败",
@@ -1229,7 +1373,10 @@ void PortalPage::addCard()
     refreshAll();
     setStatus(kind == "port"
                   ? QString("已添加端口卡片：%1").arg(int(e.port))
-                  : QString("已添加动作卡片：%1").arg(PortalData::defaultSpecialName(kind)));
+                  : kind == "vm"
+                        ? QString("已添加虚机卡片：%1").arg(e.vmName)
+                        : QString("已添加动作卡片：%1")
+                              .arg(PortalData::defaultSpecialName(kind)));
 }
 
 // ── 动作卡片的执行 ───────────────────────────────────────────
@@ -1334,6 +1481,51 @@ void PortalPage::runHostAction(const QString &kind)
         return;
     }
     setStatus(QString("已发出%1请求").arg(label));
+}
+
+// ── QEMU 虚机：开机 / 优雅关机 / 强制停止 ─────────────────────
+void PortalPage::runVmAction(const QString &vmName, const QString &verb, const QString &label)
+{
+    const PortalCard *row = nullptr;
+    for (const PortalCard &c : m_rows)
+        if (c.kind == "vm" && c.vmName == vmName) { row = &c; break; }
+
+    if (verb == "start") {
+        const QString cmd = row ? row->cmdline : QString();
+        if (QMessageBox::question(this, QString("虚机「%1」开机？").arg(vmName),
+                QString("会按下面这条命令行执行（启动后脱离工具箱的会话，\n"
+                        "关掉工具箱不会把虚机一起带走）：\n\n%1\n\n确认继续吗？")
+                    .arg(cmd.left(700)),
+                QMessageBox::Yes | QMessageBox::No, QMessageBox::No) != QMessageBox::Yes)
+            return;
+    } else if (verb == "stop") {
+        if (QMessageBox::question(this, QString("优雅关机虚机「%1」？").arg(vmName),
+                QString("给客户机发一次电源键（system_powerdown），客户机操作系统\n"
+                        "自己走关机流程。等一会儿还没关干净，再用「强制停止」。\n\n确认继续吗？")
+                    .arg(vmName),
+                QMessageBox::Yes | QMessageBox::No, QMessageBox::No) != QMessageBox::Yes)
+            return;
+    } else {
+        if (QMessageBox::warning(this, QString("强制停止虚机「%1」？").arg(vmName),
+                QString("相当于拔电源：先发 SIGTERM，5 秒不走再 SIGKILL。\n"
+                        "客户机里没保存的东西会丢。确认吗？")
+                    .arg(vmName),
+                QMessageBox::Yes | QMessageBox::No, QMessageBox::No) != QMessageBox::Yes)
+            return;
+    }
+
+    QApplication::setOverrideCursor(Qt::WaitCursor);
+    QString err;
+    const bool ok = m_data.vmAction(vmName, verb, &err);
+    QApplication::restoreOverrideCursor();
+    refreshAll();                       // 内部已重扫（动作成功会绕开 5 秒缓存）
+    if (!ok) {
+        QMessageBox::warning(this, QString("%1 失败").arg(label), err);
+        return;
+    }
+    setStatus(verb == QLatin1String("stop")
+                  ? QString("已给「%1」发电源键，等客户机自己关干净").arg(vmName)
+                  : QString("已完成：%1").arg(label));
 }
 
 // ── 动作 ─────────────────────────────────────────────────────

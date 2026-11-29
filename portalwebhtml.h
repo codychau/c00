@@ -256,6 +256,36 @@ function actionBtn(label, act, primary){
 
 function specialCard(c){
   const kind = c.kind;
+  if (kind === 'vm'){
+    // QEMU 虚机：状态行 + 开机 / 优雅关机 / 强制停止（都要输密码），
+    // 认得出 noVNC 网页控制台时多一个「打开控制台」
+    const running = !!c.listening;
+    const accent = running ? '#8ce8c1' : '#5b6b7b';
+    const vmAttr = ' data-vm="' + esc(c.vmName) + '"';
+    let acts = running
+      ? '<button class="ghost" data-act="vm:stop"' + vmAttr + '>优雅关机</button>' +
+        '<button class="ghost" data-act="vm:force"' + vmAttr + '>强制停止</button>'
+      : '<button class="btn" data-act="vm:start"' + vmAttr + '>开机</button>';
+    if (c.console){
+      acts += running
+        ? '<a class="ghost" href="' + esc(c.console) + '" target="_blank" rel="noopener">打开控制台</a>'
+        : '<button class="btn disabled" title="虚机没在运行，控制台现在连不上">打开控制台</button>';
+    }
+    return '<article class="card" data-key="vm/' + esc(c.vmName) + '" style="--accent:' + accent + '">' +
+      '<div class="top">' +
+        '<div class="icon"><svg viewBox="0 0 24 24">' + ICON_POWER + '</svg></div>' +
+        '<div class="name" title="' + esc(c.src || '') + '">' + esc(c.name) + '</div>' +
+        '<span class="port">虚机</span>' + GRIP +
+      '</div>' +
+      '<div class="desc" title="' + esc(c.note) + '">' + esc(c.note) + '</div>' +
+      '<div class="meta2" title="' + esc(c.src || '') + '">' + esc(c.state || '') + '</div>' +
+      '<div class="row">' +
+        '<span class="status"><i class="dot ' + (running ? 'on' : '') + '"></i>' +
+          (running ? '运行中' : '已停止') + '</span>' +
+        '<span class="acts">' + acts + '</span>' +
+      '</div>' +
+    '</article>';
+  }
   const accent = kind === 'poweroff' ? '#f2836b' : (kind === 'reboot' ? '#ffd166' : '#8ce8c1');
   let inner = '';
   if (kind === 'ipmi' || kind === 'fans' || kind === 'power'){
@@ -489,7 +519,7 @@ document.addEventListener('click', function(e){
       if (!(v >= 25 && v <= 100)) { toast('最低转速要 25..100'); return; }
       act += ':' + v;
     }
-    doAction(act);
+    doAction(act, a.getAttribute('data-vm') || '');
     return;
   }
   if (e.target.id === 'pwCancel' ||
@@ -532,11 +562,13 @@ const ACTION_LABEL = {
   'fans:minfan':'设最低转速', 'fans:status':'查状态',
   'power:mode:0':'ThermalProfile → 默认', 'power:mode:1':'ThermalProfile → 最大性能',
   'power:mode:2':'ThermalProfile → 最小功耗', 'power:status':'查状态',
-  'poweroff:poweroff':'关机', 'reboot:reboot':'重启'
+  'poweroff:poweroff':'关机', 'reboot:reboot':'重启',
+  'vm:start':'开机', 'vm:stop':'优雅关机', 'vm:force':'强制停止'
 };
-async function runAction(kind, verb, value, pw){
+async function runAction(kind, verb, value, pw, name){
   const body = { kind: kind, verb: verb, password: pw };
   if (value >= 0) body.value = value;
+  if (name) body.name = name;
   const r = await fetch('api/action', {
     method: 'POST', headers: {'Content-Type':'application/json'},
     body: JSON.stringify(body)
@@ -551,19 +583,27 @@ async function runAction(kind, verb, value, pw){
   } else {
     toast('已执行：' + (ACTION_LABEL[kind + ':' + verb + (value >= 0 ? ':' + value : '')] || verb));
     if (kind === 'fans' || kind === 'power') setTimeout(function(){ runAction(kind, 'status', -1, '').catch(function(){}); }, 1500);
+    // 虚机：状态是扫出来的，稍等一下重拉一次，卡片自己变
+    if (kind === 'vm') setTimeout(function(){ load().catch(function(){}); }, 900);
   }
 }
-async function doAction(act){
+async function doAction(act, name){
   const parts = act.split(':');
   const kind = parts[0], verb = parts[1];
   const value = parts.length > 2 ? parseInt(parts[2], 10) : -1;
-  const label = ACTION_LABEL[kind + ':' + verb + (value >= 0 ? ':' + value : '')] || act;
+  let label = ACTION_LABEL[kind + ':' + verb + (value >= 0 ? ':' + value : '')] || act;
+  if (kind === 'vm' && name) label += '虚机「' + name + '」';
   if (verb === 'status'){
     try{ await runAction(kind, verb, -1, ''); }catch(err){ toast('查不到状态：' + err.message); }
     return;
   }
-  if (!confirm('确认执行「' + label + '」？')) return;
-  openPw('执行「' + label + '」', async function(pw){ await runAction(kind, verb, value, pw); });
+  let ask = '确认执行「' + label + '」？';
+  if (kind === 'vm' && verb === 'stop')
+    ask = '给客户机发一次电源键（system_powerdown），让它自己走关机流程。\n\n确认优雅关机虚机「' + name + '」？';
+  if (kind === 'vm' && verb === 'force')
+    ask = '强制停止相当于拔电源：先 SIGTERM，5 秒不走再 SIGKILL，\n客户机里没保存的东西会丢。\n\n确认强制停止虚机「' + name + '」？';
+  if (!confirm(ask)) return;
+  openPw('执行「' + label + '」', async function(pw){ await runAction(kind, verb, value, pw, name); });
 }
 document.getElementById('resetOrder').addEventListener('click', async function(){
   try{

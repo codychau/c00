@@ -36,15 +36,18 @@
 struct PortalCardEdit
 {
     // "port" = 普通端口卡片；"ipmi" / "poweroff" / "reboot" = 特殊动作卡片
-    // （没有端口，port 为 0，键就是 kind 本身）
+    // （没有端口，port 为 0，键就是 kind 本身）；"vm" = QEMU 虚机卡片
+    //（键是 "vm/<虚机名>"，vmArgs 记着整条开机命令，虚机停了也能再开）
     QString kind = QStringLiteral("port");
     quint16 port = 0;
     Ports::Proto proto = Ports::Proto::Tcp;
-    QString name;          // 空 = 用默认（已知端口名 / 进程名）
+    QString name;          // 空 = 用默认（已知端口名 / 进程名 / 虚机名）
     QString note;          // 空 = 用默认（已知用途 / 命令行）
     bool hidden = false;
     bool manual = false;   // 端口没在监听也要出卡片
     QString url;           // 手动卡片的外链；空 = http://<本机>:<端口>
+    QString vmName;        // kind=="vm"：QEMU 的 -name 值
+    QStringList vmArgs;    // kind=="vm"：整条开机命令（argv，第一项是程序）
 };
 
 class PortalCardStore
@@ -89,9 +92,11 @@ public:
 
     const PortalCardEdit *find(quint16 port, Ports::Proto proto) const;
     const PortalCardEdit *findKind(const QString &kind) const;
+    const PortalCardEdit *findVm(const QString &vmName) const;   // kind=="vm" 按虚机名找
     void upsert(const PortalCardEdit &edit);      // 同一个 key 覆盖，否则追加
     void remove(quint16 port, Ports::Proto proto);
     void removeKind(const QString &kind);
+    void removeVm(const QString &vmName);
 
 private:
     QString m_path;

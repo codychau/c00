@@ -18,7 +18,8 @@
 // ─────────────────────────────────────────────────────────────
 struct PortalCard
 {
-    // "port" = 普通端口卡片；"ipmi" / "poweroff" / "reboot" = 动作卡片
+    // "port" = 普通端口卡片；"ipmi" / "poweroff" / "reboot" = 动作卡片；
+    // "vm" = QEMU 虚机卡片（可开关机）
     QString kind = QStringLiteral("port");
     quint16 port = 0;
     Ports::Proto proto = Ports::Proto::Tcp;
@@ -30,19 +31,26 @@ struct PortalCard
     QString cmdline;
     int  uid = -1;
     bool web = false;        // 已知是 HTTP/Web（决定「打开」给不给）
-    bool known = false;      // 命中内置端口表
-    bool listening = false;  // 现在真在监听（false = 手动卡片）
+    bool known = false;      // 命中内置端口表；vm 卡 = 来自虚机管理的配置
+    bool listening = false;  // 现在真在监听（vm 卡 = 真在运行）
     bool manual = false;
     bool hidden = false;
     // 地址指向别的机器 / 域名（外部网址）：本机当然不会监听它，
     // 界面上别当成"掉线的服务"报红，正常给「打开」就行。
     bool external = false;
 
+    // kind=="vm" 专用：虚机名 / 状态行 / 来源行 / 控制台地址
+    QString vmName;
+    QString vmState;
+    QString vmSource;
+    QString consoleUrl;
+
     QString protoText() const { return Ports::protoLabel(proto); }
     // 排序用的稳定键（与 portal.toml 里的 order 一致）：端口卡 "tcp/8088"，
-    // 动作卡就是 kind 本身（同一类只允许一张）
+    // 动作卡就是 kind 本身（同一类只允许一张），虚机卡 "vm/<虚机名>"
     QString key() const
     {
+        if (kind == "vm") return QStringLiteral("vm/") + vmName;
         if (kind != "port") return kind;
         return QString("%1/%2").arg(protoText().toLower()).arg(int(port));
     }
@@ -86,8 +94,14 @@ public:
     static QStringList detectAddresses(); // 下拉框候选：本机所有 IPv4（回环排最后）
 
     // 端口速查表的行：内置表 + 按本机环境现算的行（带内 IPMI 有没有、
-    // 什么机型）。桌面页和网页版都从这里取，两处不会各写一份。
+    // 什么机型、QEMU 虚机的控制台/转发口）。桌面页和网页版都从这里取，
+    // 两处不会各写一份。
     QVector<Ports::PortNote> notes();
+
+    // QEMU 虚机卡片的动作：verb = "start" / "stop"（优雅，走 monitor）/
+    // "force"（SIGTERM→SIGKILL）。会改变机器状态：调用方必须先确认，
+    // 网页版还要输密码。桌面页与网页版共用这一个入口（行为一致）。
+    bool vmAction(const QString &vmName, const QString &verb, QString *error);
 
     // 动作卡片的默认名字/说明（没在配置里覆盖时用）
     static QString defaultSpecialName(const QString &kind);

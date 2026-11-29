@@ -88,6 +88,8 @@ private:
     void runMinFan(int pct);
     void runProfile(int mode, const QString &label);
     void runHostAction(const QString &kind);
+    // QEMU 虚机卡片的开关机（verb: start / stop / force），执行前确认
+    void runVmAction(const QString &vmName, const QString &verb, const QString &label);
 
     void copyToClipboard(const QString &text);
     void openUrl(const QString &url);

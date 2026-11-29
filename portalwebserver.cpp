@@ -131,11 +131,11 @@ void PortalWebServer::handleRequest(QTcpSocket *sock, const QByteArray &head)
             return;
         }
         // 服务卡是 "tcp/8088"，性能卡是 "stat/cpu|mem|disk"，动作卡是不带端口
-        // 的类型名（ipmi / fans / power / poweroff / reboot）—— 别的都不认。
-        // 早期只有前两种，动作卡接进来后漏了后一类，前端拖一下就 400（非法键：ipmi）。
+        // 的类型名（ipmi / fans / power / poweroff / reboot），虚机卡是
+        // "vm/<虚机名>" —— 别的都不认。
         static const QRegularExpression keyRe(QStringLiteral(
             "^(tcp|udp)/[0-9]{1,5}$|^stat/(cpu|mem|disk)$"
-            "|^(ipmi|fans|power|poweroff|reboot)$"));
+            "|^(ipmi|fans|power|poweroff|reboot)$|^vm/[A-Za-z0-9_.:\\-]{1,80}$"));
         QStringList keys;
         for (const QJsonValue &v : arr) {
             const QString key = v.toString();
@@ -143,7 +143,7 @@ void PortalWebServer::handleRequest(QTcpSocket *sock, const QByteArray &head)
                 QJsonObject err;
                 err["ok"] = false;
                 err["error"] = QString("非法键：%1（只接受 tcp/端口、udp/端口、"
-                                       "stat/资源 和 ipmi、fans、power、poweroff、reboot）")
+                                       "stat/资源、动作卡类型 和 vm/虚机名）")
                                    .arg(key);
                 respond(sock, 400, "application/json; charset=utf-8",
                         QJsonDocument(err).toJson(QJsonDocument::Compact));
@@ -250,10 +250,21 @@ void PortalWebServer::handleRequest(QTcpSocket *sock, const QByteArray &head)
         const bool isFans = kind == "fans";
         const bool isPower = kind == "power";
         const bool isHost = kind == "poweroff" || kind == "reboot";
-        if (!isIpmi && !isFans && !isPower && !isHost) {
+        const bool isVm = kind == "vm";
+        if (!isIpmi && !isFans && !isPower && !isHost && !isVm) {
             respond(sock, 400, "application/json; charset=utf-8",
                     R"({"ok":false,"error":"不认识的卡片类型"})");
             return;
+        }
+        // 虚机开关机都是"改变机器状态"级别的动作，和 IPMI / 主机关机同规则：
+        // 要密码。运行状态本身在 /api/state 里每次刷新自动带，没有 status 这一说。
+        if (isVm) {
+            const QString vmName = in.value("name").toString().trimmed();
+            if (vmName.isEmpty()) {
+                respond(sock, 400, "application/json; charset=utf-8",
+                        R"({"ok":false,"error":"虚机动作要带 name（哪一台虚机）"})");
+                return;
+            }
         }
 
         // 读状态免密（和旧门户一样）；其它都会改变机器状态 → 要密码
@@ -298,7 +309,10 @@ void PortalWebServer::handleRequest(QTcpSocket *sock, const QByteArray &head)
         m_pwFails = 0;
 
         bool ok = false;
-        if (isIpmi) {
+        if (isVm) {
+            const QString vmName = in.value("name").toString().trimmed();
+            ok = m_data->vmAction(vmName, verb, &err);
+        } else if (isIpmi) {
             ok = PortalAct::ipmiAction(verb, &err, 15000);
         } else if (isFans) {
             if (verb == "mode") {
@@ -415,6 +429,12 @@ QByteArray PortalWebServer::stateJson()
         o["external"] = c.external;
         o["manual"] = c.manual;
         o["kind"] = c.kind;
+        if (c.kind == QLatin1String("vm")) {
+            o["vmName"] = c.vmName;
+            o["console"] = c.consoleUrl;
+            o["state"] = c.vmState;
+            o["src"] = c.vmSource;
+        }
         cardArr.append(o);
     }
 

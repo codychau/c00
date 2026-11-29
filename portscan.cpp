@@ -250,21 +250,11 @@ QVector<KnownPort> knownPorts()
         { 6081, QString::fromUtf8("noVNC 桌面（备用）"),
           QString::fromUtf8("同一个桌面的备用入口，websockify 另一个监听。"), true,
           "/vnc.html?autoconnect=true&resize=scale", "http" },
-        { 6090, QString::fromUtf8("QEMU 虚机 1 noVNC"),
-          QString::fromUtf8("VM1 的网页控制台，免密码；选页在 8088 的 /vm-list.html。"), true,
-          "/vnc.html?autoconnect=true&resize=scale", "http" },
-        { 6091, QString::fromUtf8("QEMU 虚机 2 noVNC"),
-          QString::fromUtf8("VM2 的网页控制台，免密码。"), true,
-          "/vnc.html?autoconnect=true&resize=scale", "http" },
-        { 6092, QString::fromUtf8("QEMU 虚机 3 noVNC"),
-          QString::fromUtf8("VM3 的网页控制台，免密码。"), true,
-          "/vnc.html?autoconnect=true&resize=scale", "http" },
+        // 「第几台虚机用 6090」是某台机器上的约定，不是通用知识：
+        // QEMU 虚机的控制台 / VNC / 转发口由 PortalData::notes() 从这台机器
+        // 现扫现算（还能对上虚机名），这里不写死。
         { 5901, QString::fromUtf8("VNC 原生 · 桌面"),
           QString::fromUtf8("给外部 VNC 客户端直连的桌面端口，非 HTTP。"), false, {}, "http" },
-        { 5910, QString::fromUtf8("VNC 原生 · VM1"),
-          QString::fromUtf8("外部 VNC 客户端直连 QEMU 虚机 1，非 HTTP。"), false, {}, "http" },
-        { 5911, QString::fromUtf8("VNC 原生 · VM2"), QString::fromUtf8("同上，虚机 2。"), false, {}, "http" },
-        { 5912, QString::fromUtf8("VNC 原生 · VM3"), QString::fromUtf8("同上，虚机 3。"), false, {}, "http" },
         { 8088, QString::fromUtf8("服务门户（工具箱）"),
           QString::fromUtf8("工具箱自己起的网页版：服务卡片 / 资源卡 / 端口速查表。"), true, "/", "http" },
         { 8093, QString::fromUtf8("bmc-ctl（门户同源代理）"),
@@ -273,10 +263,6 @@ QVector<KnownPort> knownPorts()
           QString::fromUtf8("opensshd。本工具的所有远程动作最后都走它。"), false, {}, "http" },
         { 111, QString::fromUtf8("rpcbind"),
           QString::fromUtf8("RPC 端口映射器（NFS 之类会用到），非 HTTP。"), false, {}, "http" },
-        { 33901, QString::fromUtf8("RDP 转发 · VM1"),
-          QString::fromUtf8("QEMU 虚机 1 的 3389 转发到本机 33901，非 HTTP。"), false, {}, "http" },
-        { 33902, QString::fromUtf8("RDP 转发 · VM2"), QString::fromUtf8("同上，虚机 2。"), false, {}, "http" },
-        { 33903, QString::fromUtf8("RDP 转发 · VM3"), QString::fromUtf8("同上，虚机 3。"), false, {}, "http" },
     };
     return kPorts;
 }
@@ -309,19 +295,14 @@ QVector<PortNote> portNotes()
           QString::fromUtf8("本门户所在会话的控制台") },
         { "6080 / 6081", QString::fromUtf8("noVNC 桌面（Xvnc + websockify）"),
           QString::fromUtf8("原生 VNC 5901；6081 为同一桌面的备用入口") },
-        { "6090 / 6091 / 6092", QString::fromUtf8("QEMU 虚机 noVNC"),
-          QString::fromUtf8("VM1-3 网页控制台，免密码；选页 /vm-list.html") },
         { "5901", QString::fromUtf8("VNC 原生（桌面）"),
           QString::fromUtf8("外部 VNC 客户端直连这台机器的桌面") },
-        { "5910 / 5911 / 5912", QString::fromUtf8("VNC 原生（虚机）"),
-          QString::fromUtf8("外部 VNC 客户端直连 QEMU 虚机") },
-        { "33901-33903", QString::fromUtf8("RDP 转发"), QString::fromUtf8("虚机的 3389 各自转发出来") },
         { "8088", QString::fromUtf8("本门户（工具箱自带）"),
           QString::fromUtf8("工具箱的网页版；这里原来是 nginx pod 的静态页") },
-        // 「带内 IPMI」那行不写死：有没有、什么机型都跟机器有关，由
-        // PortalData::notes() 现算（原来这里写死了 iDRAC8，别人装上就看到
-        // 作者的服务器型号）。外置 BMC 这种外链属于某台机器的配置，进
-        // portal.toml 当卡片，不进公共端口表。
+        // 「带内 IPMI」与「QEMU 虚机控制台/转发口」两行不写死：跟机器上
+        // 真有什么有关，由 PortalData::notes() 现算（原来这里写死了
+        // iDRAC8 和 VM1-3 的 6090-6092，别人装上就看到作者的服务器型号
+        // 和作者自己脚本的端口约定）。
         { "22", QString::fromUtf8("SSH"), QString::fromUtf8("远程登录") },
         { "111", QString::fromUtf8("rpcbind"), QString::fromUtf8("RPC 端口映射器（NFS 等）") },
     };

@@ -95,11 +95,23 @@ bool PortalCardStore::load()
             if (auto *v = t->get("kind"))
                 e.kind = QString::fromStdString(v->value_or("port"));
             if (e.kind != "port" && e.kind != "ipmi" && e.kind != "fans"
-                && e.kind != "power" && e.kind != "poweroff" && e.kind != "reboot")
+                && e.kind != "power" && e.kind != "poweroff" && e.kind != "reboot"
+                && e.kind != "vm")
                 e.kind = QStringLiteral("port");
             if (auto *v = t->get("port"))
                 e.port = static_cast<quint16>(v->value_or(int64_t(0)));
             if (e.kind == "port" && e.port == 0) continue;   // 端口卡片没端口就废
+            if (auto *v = t->get("vm"))
+                e.vmName = QString::fromStdString(v->value_or("")).trimmed();
+            if (e.kind == "vm" && e.vmName.isEmpty()) continue;  // 虚机卡片没名字就废
+            if (e.kind == "vm") {
+                if (const toml::array *args = t->get_as<toml::array>("args")) {
+                    for (const auto &el : *args) {
+                        const QString a = QString::fromStdString(el.value_or(""));
+                        if (!a.isEmpty()) e.vmArgs << a;
+                    }
+                }
+            }
             if (auto *v = t->get("proto"))
                 e.proto = protoFromText(QString::fromStdString(v->value_or("tcp")));
             if (auto *v = t->get("name"))
@@ -139,6 +151,12 @@ bool PortalCardStore::save() const
         t.emplace("hidden", e.hidden);
         t.emplace("manual", e.manual);
         if (!e.url.isEmpty()) t.emplace("url", e.url.toStdString());
+        if (e.kind == "vm") {
+            t.emplace("vm", e.vmName.toStdString());
+            toml::array args;
+            for (const QString &a : e.vmArgs) args.push_back(a.toStdString());
+            t.emplace("args", std::move(args));
+        }
         cards.push_back(std::move(t));
     }
     if (!m_order.isEmpty()) {
@@ -187,12 +205,32 @@ void PortalCardStore::upsert(const PortalCardEdit &edit)
     for (PortalCardEdit &e : m_edits) {
         const bool sameKind = e.kind == edit.kind;
         const bool samePort = e.kind == "port" && e.port == edit.port && e.proto == edit.proto;
-        if (sameKind && (e.kind != "port" || samePort)) {
+        // 虚机卡片同 kind 还不够 —— 一台机器可以有很多台虚机，按虚机名区分
+        const bool sameVm = e.kind == "vm" && e.vmName == edit.vmName;
+        if (sameKind && (e.kind == "vm" ? sameVm
+                                        : (e.kind != "port" || samePort))) {
             e = edit;
             return;
         }
     }
     m_edits.append(edit);
+}
+
+const PortalCardEdit *PortalCardStore::findVm(const QString &vmName) const
+{
+    for (const PortalCardEdit &e : m_edits)
+        if (e.kind == "vm" && e.vmName == vmName) return &e;
+    return nullptr;
+}
+
+void PortalCardStore::removeVm(const QString &vmName)
+{
+    for (int i = 0; i < m_edits.size(); ++i) {
+        if (m_edits.at(i).kind == "vm" && m_edits.at(i).vmName == vmName) {
+            m_edits.removeAt(i);
+            return;
+        }
+    }
 }
 
 void PortalCardStore::removeKind(const QString &kind)

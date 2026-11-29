@@ -2,7 +2,10 @@
 
 #include "nasmodel.h"
 #include "portalactions.h"
+#include "qemudetect.h"
+#include "vmconfig.h"
 
+#include <QDir>
 #include <QFile>
 #include <QHostAddress>
 #include <QNetworkInterface>
@@ -21,6 +24,7 @@ QString PortalData::defaultSpecialName(const QString &kind)
     if (kind == "power") return QString("IPMI 功耗管理");
     if (kind == "poweroff") return QString("主机关机");
     if (kind == "reboot") return QString("主机重启");
+    if (kind == "vm") return QString("QEMU 虚机");
     return kind;
 }
 
@@ -108,6 +112,22 @@ QVector<Ports::PortNote> PortalData::notes()
             if (out.at(i).portLabel == QLatin1String("8088")) { at = i + 1; break; }
         out.insert(at, ipmi);
     }
+
+    // QEMU 虚机的控制台 / 转发口：一台虚机一行。6090 那种"第几台虚机"的
+    // 号码是某台机器上的约定，不是通用知识 —— 从这台机器现在跑的东西现算。
+    for (const PortalVM &v : QemuVm::scan(VMConfigManager::defaultConfigPath())) {
+        QStringList labels, which;
+        if (v.webPort > 0) { labels << QString::number(v.webPort); which << QString("%1 网页控制台").arg(v.webPort); }
+        if (v.vncPort > 0) { labels << QString::number(v.vncPort); which << QString("%1 VNC").arg(v.vncPort); }
+        for (int p : v.fwdPorts) { labels << QString::number(p); which << QString("%1 转发进虚机").arg(p); }
+        if (labels.isEmpty()) continue;
+        Ports::PortNote vm;
+        vm.portLabel = labels.join(QStringLiteral(" / "));
+        vm.name = QString("QEMU 虚机 %1（控制台）").arg(v.name);
+        vm.detail = QString("%1；服务门户的虚机卡片可以直接给它开关机")
+                        .arg(which.join(QStringLiteral("，")));
+        out << vm;
+    }
     return out;
 }
 
@@ -148,9 +168,10 @@ void PortalData::refresh(bool includeUdp)
         m_cards << c;
     }
 
-    // 动作卡片（IPMI / 关机 / 重启）：没有端口，名字与说明来自配置
+    // 动作卡片（IPMI / 关机 / 重启）：没有端口，名字与说明来自配置。
+    // vm 卡片不在这里 —— 它来自 QemuVm::scan，配置只是覆盖项。
     for (const PortalCardEdit &e : m_store.edits()) {
-        if (e.kind == "port") continue;
+        if (e.kind == "port" || e.kind == "vm") continue;
         PortalCard c;
         c.kind = e.kind;
         c.manual = true;
@@ -160,9 +181,71 @@ void PortalData::refresh(bool includeUdp)
         m_cards << c;
     }
 
+    // QEMU 虚机卡片：先认工具箱的虚机管理器（vms.toml），再认 qemu 进程 ——
+    // 本机那些脚本起的实例走进程这条路，扫到时顺手把整条命令行记进
+    // portal.toml（args），它停了以后卡片还在，还能按原样开机。
+    {
+        bool persisted = false;
+        for (const PortalVM &v : QemuVm::scan(VMConfigManager::defaultConfigPath())) {
+            const PortalCardEdit *e = m_store.findVm(v.name);
+            PortalCard c;
+            c.kind = QStringLiteral("vm");
+            c.vmName = v.name;
+            c.name = (e && !e->name.isEmpty()) ? e->name : v.name;
+            c.note = (e && !e->note.isEmpty()) ? e->note : v.noteText();
+            c.hidden = e && e->hidden;
+            c.manual = true;                     // 不受「只看网页服务」过滤
+            c.known = v.source == QLatin1String("toolbox");
+            c.listening = v.running;             // 状态色与默认排序复用这个字段
+            c.url = c.consoleUrl = (e && !e->url.isEmpty()) ? e->url
+                                                            : v.consoleUrl(host);
+            c.vmState = v.stateText();
+            c.vmSource = v.sourceText();
+            c.cmdline = v.argv.join(QLatin1Char(' '));
+            m_cards << c;
+            if (!e && v.source == QLatin1String("proc")) {
+                PortalCardEdit ne;
+                ne.kind = QStringLiteral("vm");
+                ne.vmName = v.name;
+                ne.vmArgs = v.argv;
+                m_store.upsert(ne);
+                persisted = true;
+            }
+        }
+        // 配置里记着、但这次没扫到（= 停着）的虚机：卡片必须在，而且能用
+        // 记下的命令行再开 —— 这正是"脚本起的虚机也能在门户里开关机"的下半段。
+        for (const PortalCardEdit &e : m_store.edits()) {
+            if (e.kind != QLatin1String("vm")) continue;
+            bool seen = false;
+            for (const PortalCard &c : m_cards)
+                if (c.kind == QLatin1String("vm") && c.vmName == e.vmName) {
+                    seen = true;
+                    break;
+                }
+            if (seen) continue;
+            PortalCard c;
+            c.kind = QStringLiteral("vm");
+            c.vmName = e.vmName;
+            c.name = e.name.isEmpty() ? e.vmName : e.name;
+            c.note = e.note.isEmpty()
+                         ? QString("已停止；portal.toml 里记着开机命令，点「开机」按原样再跑")
+                         : e.note;
+            c.hidden = e.hidden;
+            c.manual = true;
+            c.known = false;
+            c.listening = false;
+            c.url = c.consoleUrl = e.url;   // 停着的时候认不出网页控制台（VNC 没起）
+            c.vmState = QString("已停止");
+            c.vmSource = QString("之前从 qemu 进程认出来，命令行已记进 portal.toml");
+            c.cmdline = e.vmArgs.join(QLatin1Char(' '));
+            m_cards << c;
+        }
+        if (persisted) m_store.save();
+    }
+
     // 手动卡片：扫描不到（服务停了、或者干脆是外链）也要在
     for (const PortalCardEdit &e : m_store.edits()) {
-        if (!e.manual) continue;
+        if (!e.manual || e.kind != "port") continue;
         bool exists = false;
         for (const PortalCard &c : m_cards)
             if (c.port == e.port && c.proto == e.proto) { exists = true; break; }
@@ -217,6 +300,48 @@ void PortalData::refresh(bool includeUdp)
                              return defaultLess(a, b);
                          });
     }
+}
+
+// QEMU 虚机卡片的动作入口：桌面页与 /api/action 都走这里（行为一致）。
+// 运行中的 pid / socket 以现扫为准；停着的用 portal.toml 里记的命令行。
+bool PortalData::vmAction(const QString &vmName, const QString &verb, QString *error)
+{
+    if (vmName.isEmpty()) { *error = QString("没给虚机名"); return false; }
+
+    PortalVM vm;
+    bool found = false;
+    for (const PortalVM &v : QemuVm::scan(VMConfigManager::defaultConfigPath())) {
+        if (v.name != vmName) continue;
+        vm = v;
+        found = true;
+        break;
+    }
+    if (!found) {
+        const PortalCardEdit *e = m_store.findVm(vmName);
+        if (!e) {
+            *error = QString("不认识这台虚机：%1").arg(vmName);
+            return false;
+        }
+        vm.name = vmName;
+        vm.argv = e->vmArgs;
+        found = true;
+    }
+
+    bool ok = false;
+    if (verb == QLatin1String("start")) {
+        const QString why = vm.startReason();
+        if (!why.isEmpty()) { *error = why; return false; }
+        ok = QemuVm::start(vm, error);
+    } else if (verb == QLatin1String("stop")) {
+        ok = QemuVm::powerdown(vm, error);
+    } else if (verb == QLatin1String("force")) {
+        ok = QemuVm::forceStop(vm, error);
+    } else {
+        *error = QString("虚机动作只认 start / stop / force，收到：%1").arg(verb);
+        return false;
+    }
+    if (ok) QemuVm::invalidate();   // 下一次刷新绕开 5 秒缓存，状态马上变
+    return ok;
 }
 
 PortalMetrics PortalData::sampleMetrics()

@@ -41,18 +41,40 @@ A Qt6 desktop tool for Linux, for driving the various jobs a home server has to 
   - **Port → card** — each card shows the name, port, process and bind addresses, and an address you can open. Names and purposes come from the portal's port table (8088 portal, 63569 DSH, 6080 noVNC, 6090-6092 guests …); unknown ports fall back to the process name, then to "port N"
   - **Copy / Open** — copy the address, or hand it to the local browser. When the image has no browser (and no `xdg-open`), **Open** says so and how to fix it instead of doing nothing
   - **Every card has its own "edit"** — rename, add a note, change the address, hide it; action cards can be deleted too. A separate **"add card"** button adds either a hand-written port card (a stopped service, an external link) or an **action card**: IPMI power (on / off / cycle / locate LED, through the local bmc-ctl), IPMI fans (auto / low / medium / high plus a custom minimum speed), IPMI power profile (ThermalProfile: default / max performance / min power), host shutdown or host reboot (`systemctl poweroff/reboot`). Action buttons ask for confirmation again, and on the web version they also require the current user's password (the same check as the DSH unlock). **IPMI cards are gated by detection**: the toolbox probes for bmc-ctl plus passwordless permission and disables those three types (saying what is missing) when the machine has no IPMI; the model name comes from DMI, so only Dell machines say "iDRAC (model)" and everything else says IPMI/BMC — this is public software and must not assume the user runs a server. Stored in `~/.config/ServerToolbox/portal.toml` (inside the container that is the host's `c00-app/config`)
+  - **QEMU VM cards (power them on and off)** — detection order: first the toolbox's own VM
+    manager (`vms.toml`; the boot command is rebuilt live with `buildQemuArgs`, so config edits
+    carry over), then a scan of QEMU processes (`qemu-system-*` / `qemu-kvm`) — so VMs started
+    by scripts rather than by the toolbox are recognized too. Name, RAM, vCPUs, VNC port,
+    forwarded ports, monitor/QMP sockets and the system disk are parsed from the command line;
+    `websockify` command lines reveal "web port → VNC port", which gives the card an "open
+    console" button without hardcoding some machine's 6090. The card carries **power on /
+    graceful shutdown / force stop** buttons (confirmed first; on the web version the current
+    user's password is also required): power on re-runs the command line (or the `args` saved
+    in `portal.toml`) detached via `setsid` and waits up to 6 s to confirm the process is
+    really there; graceful shutdown sends `system_powerdown` to the monitor/QMP socket (like
+    pressing the chassis power button — the guest shuts itself down); force stop sends
+    `SIGTERM`, then `SIGKILL` after 5 s. When a script-started VM is first seen, its whole
+    command line is recorded in `portal.toml` (the `args` of its `kind="vm"` entry), so the
+    card survives the VM stopping and can boot it again as-is. Running VMs — even ones from
+    the VM manager — can only be hidden, never deleted (delete the VM itself on the VM manager
+    page). When the app runs in a container (the c00 desktop), the host root is at `/host`:
+    paths resolve through it and the host's QEMU is launched via the host's own `ld.so` +
+    library paths (container and host glibc differ); the host PID namespace is shared
+    (`--pid=host`), so `kill()` works directly
   - **Every card has its own "delete"** — a manual or action card is removed from `portal.toml`; for a scanned
     port card (something really listening) delete means **hide**: it stops being shown, and the service itself
     is never touched (the toolbox is read-only). Hidden cards show up as "hidden: N (restore)" under the
     service grid — one click brings them all back.
   - **Resource cards** — CPU (interval usage from two `/proc/stat` samples), memory (`MemAvailable`), the fullest disk volume (one entry per block device)
-  - **Port lookup table** — the portal's port → purpose table plus the extra rows this machine needs (22 / 111 / 6801 / 33901-33903).
+  - **Port lookup table** — the portal's port → purpose table plus the extra rows this machine needs (22 / 111 / 6801).
     **Right-click any row to create a card straight from it**: a single-port row becomes one card; a row
-    covering several ports (6080 / 6081, 6090 / 6091 / 6092, 33901-33903) lists them so you can pick one or
-    "create all". The row's name and note are carried into the card, which stays even while the service is
-    stopped (a manual card). A port that already has a card is not duplicated — the menu offers "edit card".
-    The "in-band IPMI" row is computed from the machine: it is hidden when no IPMI is detected, and only
-    Dell machines say "iDRAC (model)" (others say "in-band IPMI (IPMI/BMC)"). Out-of-band BMC links are not
+    covering several ports (say 6080 / 6081) lists them so you can pick one or "create all". The row's name and
+    note are carried into the card, which stays even while the service is stopped (a manual card). A port that
+    already has a card is not duplicated — the menu offers "edit card".
+    The "in-band IPMI" and the "QEMU VM console / forwarded ports" rows are computed from the machine: the IPMI
+    row is hidden when no IPMI is detected and only Dell machines say "iDRAC (model)" (others say "in-band IPMI
+    (IPMI/BMC)"); the VM row lists the web / VNC / RDP ports of the VMs actually running here, instead of some
+    machine's private convention of VM1-3 sitting on 6090-6092. Out-of-band BMC links are not
     local ports — they belong to one machine's config, so they live as a card in `portal.toml`, not in this
     shared table.
   - **Web version (8088)** — the same data layer in a browser, styled and behaving like the old nginx

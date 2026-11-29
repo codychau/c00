@@ -48,6 +48,8 @@ set(APP_SOURCES
     portalactions.h
     portalwebserver.cpp
     portalwebserver.h
+    qemudetect.cpp
+    qemudetect.h
     portalpage.cpp
     portalpage.h
     nasboardwidget.cpp
