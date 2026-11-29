@@ -65,6 +65,15 @@ public:
     // refresh() 用真 lsblk 覆盖掉。
     void setDisksForTest(const QVector<NasBoardWidget::Disk> &disks);
 
+protected:
+    // 整页是 QScrollArea 里的一张内容卡片，宽度跟着视口走。状态栏那句长确认语
+    // （点「知道了」之后的"已确认：…坏盘时两份一起没…"）如果不做省略，
+    // QLabel 的 minimumSizeHint 就是整句话的宽度 —— 它会顺着布局把内容卡片的
+    // 最小宽度顶到 1500px 以上，页面于是"横向扩展了"、右侧被裁（这页的横条按
+    // 设计是关掉的）。这里盯状态栏标签自己的尺寸变化，一变就重算省略：
+    // 用 NasPage::resizeEvent 读不到它的新宽度（那一刻子控件还没排完）。
+    bool eventFilter(QObject *watched, QEvent *e) override;
+
 private slots:
     void refresh();                       // 重新枚举分区与环境
     void onSlotClicked(const QString &device, int slotIndex);
@@ -74,8 +83,7 @@ private slots:
     void exportIscsi();
     void onExportClicked();            // 按当前模式分派到 iSCSI / SMB
     void exportSmb();                  // 写 SMB 片段并 reload
-    void removeSmb();
-    void teardownIscsiInternal();                  // 删除片段并 reload
+    void removeSmb();    void teardownIscsiInternal();                  // 删除片段并 reload
     void teardownIscsi();
     void showStepLog(int index, bool ok, const QString &output);
     void onAllFinished(bool success);
@@ -159,6 +167,9 @@ private:
     QVector<NasController::Step> confirmSteps(const QVector<NasController::Step> &steps,
                                               const QString &title);
     void setStatus(const QString &text, bool bad = false);
+    // 按状态栏当前可用宽度重算省略。显示的是省略后的句子，原文在 m_statusText
+    // 与 tooltip 里 —— 一句话的长短永远不该影响整页的最小宽度。
+    void refitStatus();
 
     NasBoardWidget *m_board = nullptr;
     QLabel *m_envLabel = nullptr;      // 环境是否齐备
@@ -169,6 +180,13 @@ private:
     // 彩线的图例（"■ 自研镜像「nas」：sdb1、sdc1"）。没有阵列时整行隐藏。
     QLabel *m_arrayLegend = nullptr;
     QLabel *m_status = nullptr;
+    // 状态栏那句话的原文。QLabel 不折行时 minimumSizeHint = 整句话宽度，
+    // 一句长确认语就能把整页最小宽度顶爆（横条又是关掉的，右边直接被裁）。
+    // 所以显示用省略号，原文留在这里 + tooltip，尺寸不再跟文字长度走。
+    QString m_statusText;
+    // refitStatus 会 setText → 标签可能再次 Resize → 又回 eventFilter。
+    // 一层再入保护，保证一次尺寸变化只重算一遍。
+    bool m_statusFitting = false;
     QComboBox *m_engine = nullptr;
     QLineEdit *m_volName = nullptr;    // 阵列/卷名（破坏性确认时要手输核对）
     QSpinBox *m_chunk = nullptr;       // 条带粒度

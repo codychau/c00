@@ -43,6 +43,8 @@
 #include <QTextCursor>
 #include <QTimer>
 #include <QStyle>
+#include <QEvent>
+#include <QFontMetrics>
 #include <QHash>
 #include <algorithm>
 
@@ -115,6 +117,78 @@ static QByteArray captureLsblk()
                       "NAME,TYPE,FSTYPE,MOUNTPOINT,SIZE,LABEL,UUID"});
     if (!p.waitForFinished(6000)) { p.kill(); p.waitForFinished(500); return QByteArray(); }
     return p.readAllStandardOutput();
+}
+
+// 容器里的 /proc/mounts 只有容器自己的挂载（根是 overlay），看不到宿主的
+// / 与 /boot；应用跑在 c00 桌面里时，宿主那一份在 /host/proc/1/mounts。
+// 只给"根/启动分区不摆上盘位"这条判据用 —— 别的地方仍读容器自己的
+// /proc/mounts，那是容器视角的真实路径（mergerfs 的 source 要用它）。
+static QString hostMountsText()
+{
+    const QStringList cands = { QStringLiteral("/host/proc/1/mounts"),
+                                QStringLiteral("/proc/mounts") };
+    for (const QString &p : cands) {
+        QFile f(p);
+        if (f.open(QIODevice::ReadOnly | QIODevice::Text))
+            return QString::fromUtf8(f.readAll());
+    }
+    return QString();
+}
+
+// lsblk 在容器里报的挂载点是 "/host/boot" 这种带前缀的形式，
+// 比较时要换回宿主视角（/boot）。
+static QString hostViewPath(const QString &p)
+{
+    if (p == QLatin1String("/host")) return QStringLiteral("/");
+    if (p.startsWith(QLatin1String("/host/"))) return p.mid(5);
+    return p;
+}
+
+// 承载 /、/boot、/boot/efi 的设备（含 LVM / LUKS 底下真正的分区）。
+// 这些分区永远不该出现在"可加入阵列"的盘位里：根分区进 mergerfs 会把
+// 系统目录并进合并卷，/boot 被抹掉机器就起不来。之前它们之所以能选，
+// 是因为容器里看不到宿主的挂载点（判据读了容器的 /proc/mounts）。
+static QSet<QString> systemPartitionDevices(const QString &mounts)
+{
+    QSet<QString> out;
+    QStringList dmNames;    // 需要展开到底层分区的 dm（dm-0 / 卷名）
+    for (const QString &line : mounts.split('\n')) {
+        const QStringList f = line.split(' ');
+        if (f.size() < 2) continue;
+        const QString dev = f[0];
+        const QString mnt = hostViewPath(f[1]);
+        if (!dev.startsWith(QLatin1String("/dev/"))) continue;   // tmpfs / overlay
+        const bool critical = mnt == QLatin1String("/")
+                           || mnt == QLatin1String("/boot")
+                           || mnt.startsWith(QLatin1String("/boot/"));
+        if (!critical) continue;
+        out.insert(dev);
+        const QString base0 = dev.mid(5);          // 去掉 "/dev/"
+        if (base0.startsWith(QLatin1String("dm-")))
+            dmNames << base0;
+        else if (base0.startsWith(QLatin1String("mapper/")))
+            dmNames << base0.mid(7);              // /dev/mapper/<卷名> → 卷名
+    }
+
+    // 根落在 LVM 上是最常见的情形：/dev/mapper/xxx 背后是 sda4 这类分区，
+    // 只挡 mapper 名字挡不住"选它底下的 PV 分区"。
+    const QStringList blocks = QDir(QStringLiteral("/sys/block")).entryList(QDir::Dirs);
+    for (const QString &b : blocks) {
+        if (!b.startsWith(QLatin1String("dm-"))) continue;
+        QFile nameF(QStringLiteral("/sys/block/%1/dm/name").arg(b));
+        QString dmName;
+        if (nameF.open(QIODevice::ReadOnly | QIODevice::Text))
+            dmName = QString::fromUtf8(nameF.readAll()).trimmed();
+        if (!dmNames.contains(b) && !dmNames.contains(dmName)) continue;
+        const QDir slaves(QStringLiteral("/sys/block/%1/slaves").arg(b));
+        // 必须用 AllEntries：sysfs 里的 slave 是**指向目录的符号链接**，
+        // 只给 QDir::Files 会一个都列不出来（实测 slaves= 空，于是 LVM 上的
+        // 根分区挡不住，sda4 那块 PV 照样出现在盘位上）。
+        for (const QString &s : slaves.entryList(QDir::AllEntries | QDir::System
+                                                | QDir::NoDotAndDotDot))
+            out.insert(QStringLiteral("/dev/") + s);
+    }
+    return out;
 }
 
 NasPage::NasPage(QWidget *parent)
@@ -526,6 +600,14 @@ NasPage::NasPage(QWidget *parent)
     auto *btnRow = new QHBoxLayout();
     m_status = new QLabel("就绪");
     m_status->setProperty("role", "mute");
+    // 状态栏这句话不能决定整页宽度：QLabel 不折行时 minimumSizeHint 就是整句话
+    // 的宽度，而点「知道了」之后那句确认有一两百字 —— 它会顺着布局把内容卡片的
+    // 最小宽度顶到 1500px 以上，表现就是"页面横向扩展了、右边被裁"（这页的横条
+    // 按设计是关着的）。Ignored + minimumWidth(0) 让布局不再按文字量它；真正显示
+    // 多少字由 refitStatus 按实际可用宽度做省略，原文进 tooltip。
+    m_status->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Preferred);
+    m_status->setMinimumWidth(0);
+    m_status->installEventFilter(this);   // 它的宽度一变就重算省略
     btnRow->addWidget(m_status, 1);
 
     m_createBtn = new QPushButton("① 创建阵列");
@@ -746,7 +828,20 @@ void NasPage::refresh()
     for (const Nas::Block &b : all)
         if (b.type == "part") parentWithPart.insert(Nas::parentDiskOf(b.name));
 
+    // 承载 / 与 /boot 的设备：整格不摆出来。容器里 lsblk 的挂载点带着
+    // "/host" 前缀、容器的 /proc/mounts 又看不到宿主的 /，所以判据要用
+    // 宿主那份挂载表（见 systemPartitionDevices）。
+    const QSet<QString> sysParts = systemPartitionDevices(hostMountsText());
+
     for (const Nas::Block &b : all) {
+        if (sysParts.contains(b.path)) continue;   // 根分区 / 启动分区
+        // 裸机上 mountpoint 直接就是 "/boot"，这条兜住 systemPartitionDevices
+        // 认不出的边角（比如 bind 挂载到 /boot 的整盘）。
+        const QString mp = hostViewPath(b.mountpoint);
+        if (mp == QLatin1String("/") || mp == QLatin1String("/boot")
+            || mp.startsWith(QLatin1String("/boot/")))
+            continue;
+
         const Nas::Engine eng = engineFromIndex(m_engine->currentIndex());
         const Nas::Verdict v = Nas::judge(b, sysDisks, eng);
         if (b.type != "part" && b.type != "disk") continue;   // loop/rom 由 judge 拒
@@ -1464,8 +1559,38 @@ void NasPage::onAllFinished(bool success)
 
 void NasPage::setStatus(const QString &text, bool bad)
 {
-    m_status->setText(text);
+    m_statusText = text;
+    // 原文进 tooltip：省略掉的尾巴必须有个地方能看全，否则"确认了什么"就丢了
+    m_status->setToolTip(text);
     m_status->setStyleSheet(bad ? ("color:" + Theme::bad().name()) : QString());
+    refitStatus();
+}
+
+// 状态栏按当前可用宽度做省略。为什么不在 setText 时就算了：那一刻标签的宽度
+// 还是上一次的（布局还没跑），量出来的可用宽度是错的 —— 所以挂在自己的
+// Resize 上，宽度落定之后再算。
+void NasPage::refitStatus()
+{
+    if (!m_status || m_statusFitting) return;
+    m_statusFitting = true;
+    struct G { bool &f; ~G(){ f = false; } } guard{ m_statusFitting };
+
+    // 留 2px 余量：省略号算窄了一丁点就会刚好放不下，反而一个字符都不显示
+    const int avail = m_status->width() - 2;
+    if (avail <= 0) { m_status->setText(m_statusText); return; }
+
+    const QString one = QFontMetrics(m_status->font())
+                            .elidedText(m_statusText, Qt::ElideRight, avail);
+    if (one != m_status->text()) m_status->setText(one);
+}
+
+bool NasPage::eventFilter(QObject *watched, QEvent *e)
+{
+    if (watched == m_status && e->type() == QEvent::Resize) {
+        refitStatus();
+        return false;   // 不是拦下这个事件，只是跟着重算
+    }
+    return QWidget::eventFilter(watched, e);
 }
 
 // ── mergerfs 挂载目录 ──────────────────────────────────────
