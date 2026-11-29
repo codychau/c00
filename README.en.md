@@ -55,12 +55,16 @@ A Qt6 desktop tool for Linux, for driving the various jobs a home server has to 
     pressing the chassis power button — the guest shuts itself down); force stop sends
     `SIGTERM`, then `SIGKILL` after 5 s. When a script-started VM is first seen, its whole
     command line is recorded in `portal.toml` (the `args` of its `kind="vm"` entry), so the
-    card survives the VM stopping and can boot it again as-is. Running VMs — even ones from
-    the VM manager — can only be hidden, never deleted (delete the VM itself on the VM manager
-    page). When the app runs in a container (the c00 desktop), the host root is at `/host`:
+    card survives the VM stopping and can boot it again as-is. **VMs created in the VM manager
+    keep their card for good** (it follows `vms.toml`): after shutdown the card stays visible
+    with a "power on" button, and the portal does not offer delete/hide for it (remove the VM
+    itself on the VM manager page). Only script-started VMs follow the portal's own record:
+    deleting a running one hides it, deleting a stopped one really removes it. When the app
+    runs in a container (the c00 desktop), the host root is at `/host`:
     paths resolve through it and the host's QEMU is launched via the host's own `ld.so` +
     library paths (container and host glibc differ); the host PID namespace is shared
-    (`--pid=host`), so `kill()` works directly
+    (`--pid=host`), so `kill()` works directly, and the socket directory (e.g.
+    `/run/ServerToolbox`) is created before booting so QEMU does not fail to bind
   - **Every card has its own "delete"** — a manual or action card is removed from `portal.toml`; for a scanned
     port card (something really listening) delete means **hide**: it stops being shown, and the service itself
     is never touched (the toolbox is read-only). Hidden cards show up as "hidden: N (restore)" under the

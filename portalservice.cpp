@@ -193,7 +193,9 @@ void PortalData::refresh(bool includeUdp)
             c.vmName = v.name;
             c.name = (e && !e->name.isEmpty()) ? e->name : v.name;
             c.note = (e && !e->note.isEmpty()) ? e->note : v.noteText();
-            c.hidden = e && e->hidden;
+            // 虚机管理里建的虚机：卡片跟着 vms.toml 走，一直在 ——
+            // 停了也显示（下面给「开机」），门户这边不提供隐藏
+            c.hidden = v.source != QLatin1String("toolbox") && e && e->hidden;
             c.manual = true;                     // 不受「只看网页服务」过滤
             c.known = v.source == QLatin1String("toolbox");
             c.listening = v.running;             // 状态色与默认排序复用这个字段
@@ -203,6 +205,13 @@ void PortalData::refresh(bool includeUdp)
             c.vmSource = v.sourceText();
             c.cmdline = v.argv.join(QLatin1Char(' '));
             m_cards << c;
+            if (e && e->hidden && v.source == QLatin1String("toolbox")) {
+                // 早先隐藏过的：这台虚机的卡片不该隐藏，顺手把配置清干净
+                PortalCardEdit fix = *e;
+                fix.hidden = false;
+                m_store.upsert(fix);
+                persisted = true;
+            }
             if (!e && v.source == QLatin1String("proc")) {
                 PortalCardEdit ne;
                 ne.kind = QStringLiteral("vm");

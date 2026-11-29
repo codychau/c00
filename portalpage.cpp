@@ -696,7 +696,8 @@ QWidget *PortalPage::makeCard(const PortalCard &v)
 
     // 删除：每张卡片都有。配置里的卡片是从 portal.toml 里删掉；扫出来的
     // （真在监听）只能隐藏 —— 那个服务不是工具箱起的，停不了。
-    {
+    // 虚机管理里建的虚机例外：卡片跟着 vms.toml 走，删不了也不用删。
+    if (!(v.kind == "vm" && v.known)) {
         auto *del = new QPushButton("删除");
         del->setProperty("role", "danger");
         del->setToolTip(v.listening
@@ -1032,12 +1033,19 @@ void PortalPage::editCard(const PortalCard &v)
     }
     auto *hidden = new QCheckBox("隐藏这张卡片（扫描还在，只是不显示）");
     hidden->setChecked(v.hidden);
+    if (v.kind == "vm" && v.known) {
+        // 虚机管理里建的虚机：卡片跟着 vms.toml 走，一直在，不提供隐藏
+        hidden->setChecked(false);
+        hidden->setEnabled(false);
+        hidden->setText("虚机管理里建的虚机，卡片一直在（停着就显示「开机」）");
+    }
     form->addRow(QString(), hidden);
     lay->addLayout(form);
 
     auto *btns = new QHBoxLayout();
     QPushButton *del = nullptr;
-    if (v.isSpecial() || v.manual) {
+    // 虚机管理里建的虚机：卡片跟着 vms.toml 走，不给「删除卡片」（点了也只能告诉你删不了）
+    if ((v.isSpecial() || v.manual) && !(v.kind == "vm" && v.known)) {
         del = new QPushButton("删除卡片");
         del->setProperty("role", "danger");
         btns->addWidget(del);
@@ -1141,27 +1149,32 @@ int PortalPage::hiddenCardCount() const
 //    工具箱只读，删不掉它。隐藏后可以用「已隐藏 N 张」恢复。
 void PortalPage::deleteCard(const PortalCard &v)
 {
+    // 虚机管理里建的虚机（vms.toml）：卡片跟着配置走，门户这边不删也不隐藏 ——
+    // 它本来就一直在，停了卡片还在、给一个「开机」。要删虚机本身去虚机管理页。
+    if (v.kind == "vm" && v.known) {
+        QMessageBox::information(this, "这台虚机由虚机管理维护",
+                                 QString("「%1」是虚机管理里建的虚机，门户卡片跟着 "
+                                         "vms.toml 走：不用删、也不用隐藏 —— 它停着的"
+                                         "时候卡片还在，点「开机」就能起来。\n\n"
+                                         "要删虚机本身，请到「虚机管理」页。").arg(v.name));
+        return;
+    }
     const PortalCardEdit *entry = v.kind == "vm"
         ? m_data.store().findVm(v.vmName)
         : v.isSpecial() ? m_data.store().findKind(v.kind)
                         : m_data.store().find(v.port, v.proto);
-    // 虚机卡片：运行中的（隐藏，别把开机命令弄丢）或来自虚机管理的
-    //（下次扫描还会把它加回来，只能隐藏）；停着的脚本虚机 → 真删，
+    // 虚机卡片：运行中的脚本虚机（隐藏，别把开机命令弄丢）；停着的 → 真删，
     // 连记的开机命令一起删。
-    const bool hideOnly = v.kind == "vm" ? (v.listening || v.known)
+    const bool hideOnly = v.kind == "vm" ? v.listening
                                          : (!v.isSpecial() && v.listening);
 
     QString question;
     if (v.kind == "vm")
         question = hideOnly
-            ? (v.listening
-                   ? QString("「%1」是一台正在运行的虚机。\n\n"
-                             "删除只是把卡片藏起来，不会动虚机本身；开机命令还记着，"
-                             "虚机停了以后点「已隐藏 %1 张（点此恢复）」恢复出来还能开机。继续？")
-                         .arg(v.name)
-                   : QString("「%1」来自虚机管理的配置（vms.toml），每次都会扫出来。\n\n"
-                             "这里删只能隐藏卡片；要删虚机本身请去虚机管理页。继续？")
-                         .arg(v.name))
+            ? QString("「%1」是一台正在运行的虚机。\n\n"
+                      "删除只是把卡片藏起来，不会动虚机本身；开机命令还记着，"
+                      "虚机停了以后点「已隐藏 %1 张（点此恢复）」恢复出来还能开机。继续？")
+                  .arg(v.name)
             : QString("删除虚机卡片「%1」？\n\n"
                       "portal.toml 里记的开机命令会一起删掉 —— 这台虚机要是再被跑起来，"
                       "门户会当新虚机重新认一次。").arg(v.name);

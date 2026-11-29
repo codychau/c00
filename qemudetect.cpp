@@ -541,7 +541,12 @@ bool QemuVm::start(const PortalVM &vm, QString *error)
         if ((a == QLatin1String("-monitor") || a == QLatin1String("-qmp"))
             && i + 1 < args.size()) {
             const QString sock = unixSockOf(args.at(i + 1));
-            if (!sock.isEmpty() && QFileInfo::exists(sock)) QFile::remove(sock);
+            if (sock.isEmpty()) continue;
+            // 目录不在（容器刚起来、/run 被清过）→ 先补出来，不然 QEMU 直接
+            // "Failed to bind socket … No such file or directory"
+            const QFileInfo si(sock);
+            if (!si.absoluteDir().exists()) QDir().mkpath(si.absolutePath());
+            if (QFileInfo::exists(sock)) QFile::remove(sock);
         } else if (a == QLatin1String("-pidfile") && i + 1 < args.size()) {
             const int oldPid = pidFromFile(args.at(i + 1));
             if (!procAlive(oldPid) && QFileInfo::exists(mapPath(args.at(i + 1))))
