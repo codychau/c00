@@ -263,7 +263,8 @@ PortalPage::PortalPage(QWidget *parent)
     // ── 服务卡片 ──
     v->addWidget(sectionTitle("服务入口"));
     auto *hint2 = new QLabel("扫描的是本机正在监听的端口；名字与用途来自门户那份端口表，"
-                             "表里没有的用进程名。卡片可以改名、隐藏、加手动项（「编辑卡片」）。");
+                             "表里没有的用进程名。卡片可以改名、隐藏、删掉（手动卡片 / 动作卡片），"
+                             "也可以加手动项（「编辑卡片」）。");
     hint2->setProperty("role", "mute");
     hint2->setWordWrap(true);
     v->addWidget(hint2);
@@ -666,6 +667,16 @@ QWidget *PortalPage::makeCard(const PortalCard &v)
     edit->setToolTip("改名、加说明、地址、隐藏；动作卡片还能删掉");
     connect(edit, &QPushButton::clicked, this, [this, v]() { editCard(v); });
     btns->addWidget(edit);
+
+    // 删除：只给配置里的卡片（手动卡片 / 动作卡片）。扫出来的端口卡片
+    // 没有配置项可删，那是别人的服务 —— 想不看见就用「编辑」里的隐藏。
+    if (v.isSpecial() || v.manual) {
+        auto *del = new QPushButton("删除");
+        del->setProperty("role", "danger");
+        del->setToolTip("从 portal.toml 里删掉这张卡片（端口扫描本身不受影响）");
+        connect(del, &QPushButton::clicked, this, [this, v]() { deleteCard(v); });
+        btns->addWidget(del);
+    }
     btns->addStretch(1);
     lay->addLayout(btns);
 
@@ -1006,6 +1017,31 @@ void PortalPage::editCard(const PortalCard &v)
     m_data.refresh(m_udp && m_udp->isChecked());
     refreshAll();
     setStatus(QString("已保存卡片：%1").arg(nm.isEmpty() ? v.name : nm));
+}
+
+// 卡片上的「删除」：只删配置里的这一张（手动卡片 / 动作卡片）。
+// 扫出来的端口卡片没有配置项 —— 那是别人正在跑的服务，删也删不掉，
+// 想让它不显示就走「编辑」里的隐藏。
+void PortalPage::deleteCard(const PortalCard &v)
+{
+    if (!v.isSpecial() && !v.manual) return;
+    if (QMessageBox::question(this, "删除卡片",
+            QString("从配置里删掉卡片「%1」？\n\n"
+                    "删的只是这张卡片，端口扫描本身不受影响。").arg(v.name),
+            QMessageBox::Yes | QMessageBox::No, QMessageBox::No) != QMessageBox::Yes)
+        return;
+
+    if (v.isSpecial()) m_data.store().removeKind(v.kind);
+    else               m_data.store().remove(v.port, v.proto);
+    if (!m_data.store().save()) {
+        QMessageBox::warning(this, "保存失败",
+                             QString("写不进 %1。").arg(m_data.store().path()));
+        return;
+    }
+    m_data.reloadConfig();
+    m_data.refresh(m_udp && m_udp->isChecked());
+    refreshAll();
+    setStatus(QString("已删除卡片：%1").arg(v.name));
 }
 
 // ── 新增卡片：端口卡片 / IPMI / 关机 / 重启 ──────────────────

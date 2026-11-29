@@ -68,6 +68,8 @@ private:
     void editCard(const PortalCard &v);
     // 新增卡片：端口卡片，或 IPMI / 关机 / 重启这些动作卡片
     void addCard();
+    // 卡片上的「删除」：删掉配置里的这张卡（手动卡片 / 动作卡片）
+    void deleteCard(const PortalCard &v);
     // 端口速查表右键：按这一行直接建卡片（一行多个端口时列出/全部创建）
     void portTableMenu(const QPoint &pos);
     bool createCardFromNote(quint16 port, const QString &name,
