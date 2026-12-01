@@ -160,14 +160,15 @@ QVector<Step> planRaidfsUnmount(const QString &mountPoint) const;
     // 提权只到 install -d 为止，并把属主给当前用户（-o/-g）：分区挂载点通常
     // 是 root 所有，不 chown 的话后面以普通用户同步时会撞上 EACCES，
     // 而那句报错看不出根因在目录属主上。
-    QVector<Step> planMirrorCreate(const Nas::Plan &plan) const;
+    QVector<Step> planMirrorCreate(const Nas::Plan &plan, bool autoSync) const;
 
     // 一轮同步。**故意不套 pkexec**：镜像写的就是用户自己的目录，
     // 用 root 跑会把副本里的文件全变成 root 所有，回头 Samba 写不进去，
     // 还得再补一轮 chown —— 为省事提权，最后往往更麻烦。
     QVector<Step> planMirrorSync(const QString &primaryDir,
                                  const QString &secondaryDir,
-                                 bool deleteExtras) const;
+                                 bool deleteExtras,
+                                 bool autoSync) const;
 
     // 状态查询（只读，与 probe() 同类：不提权、不改任何东西）。
     struct MirrorStatus

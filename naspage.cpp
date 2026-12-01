@@ -861,6 +861,10 @@ void NasPage::refresh()
                   .arg(m_disks.size())
                   .arg(std::count_if(m_disks.cbegin(), m_disks.cend(),
                                      [](const NasBoardWidget::Disk &x) { return x.selectable; })));
+
+    // 元数据回填放在最后：它要的是已经建好的 m_disks（挂载点→盘位映射）与
+    // 刚摆好的盘位，早于 setDisks 就选不到成员。只在启动后第一次刷新生效。
+    restoreMirrorFromMeta();
 }
 
 // 盘位下面的彩线：哪些分区已经在某个阵列/合并卷里。
@@ -921,6 +925,49 @@ void NasPage::refreshArrayMarks()
     m_arrayLegend->setText(QString::fromUtf8("盘位下面的彩线 = 已经在阵列/合并卷里的分区：")
                            + legend.join(QString::fromUtf8("　")));
     m_arrayLegend->setVisible(true);
+}
+
+// 启动后第一次刷新，把 nasrs 元数据里的镜像组合回填进底部 RAID 页。
+// 目录名只能说出"哪些挂载点有镜像"，主/副顺序与定时要靠 sidecar 的元数据，
+// 所以这里读 existingArrays（③ 段已解析元数据），按主→副自动选中关联分区。
+// 只做一次：之后用户手动改成员、改勾选，不该被一份上次保存的元数据悄悄覆盖。
+void NasPage::restoreMirrorFromMeta()
+{
+    if (m_mirrorRestoredDone) return;
+    m_mirrorRestoredDone = true;
+
+    QStringList mountPoints;
+    for (const NasBoardWidget::Disk &d : m_disks)
+        if (!d.mountpoint.isEmpty()) mountPoints << d.mountpoint;
+
+    const QVector<Nas::ExistingArray> arrays = m_ctl.existingArrays(mountPoints);
+    for (const Nas::ExistingArray &a : arrays) {
+        if (a.engine != Nas::Engine::MirrorRs) continue;
+        if (a.primaryMount.isEmpty() || a.secondaryMount.isEmpty()) continue;
+
+        // 主、副都要在面板上有盘位，才谈得上"自动选上"；只有一端、或同一块盘，
+        // 回填出来的成员是假的，不如不填。
+        QString pdev, sdev;
+        for (const NasBoardWidget::Disk &d : m_disks) {
+            if (d.mountpoint == a.primaryMount)   pdev = d.device;
+            else if (d.mountpoint == a.secondaryMount) sdev = d.device;
+        }
+        if (pdev.isEmpty() || sdev.isEmpty() || pdev == sdev) continue;
+
+        m_engine->setCurrentIndex(2);   // nasrs 镜像 RAID1
+        m_volName->setText(a.name);
+        // 先恢复"删除多余"，再恢复"定时"：勾了删除会顺手关掉定时（见 buildMirrorBox
+        // 的联动），顺序反过来会让定时盖掉删除那一步。
+        m_mirrorDeleteExtras->setChecked(a.deleteExtras);
+        m_mirrorAuto->setChecked(a.autoSync);
+
+        const QVector<QString> members{ pdev, sdev };   // 主 → 副，顺序即成员序号
+        m_board->setMembers(members);
+        updateSummary();
+        syncExportMode(members.size());
+        setStatus(QString::fromUtf8("已自动载入镜像「%1」：主 %2 / 副 %3").arg(a.name, pdev, sdev));
+        return;   // 底部 RAID 页是单份视图，一次只回填一份
+    }
 }
 
 void NasPage::onSlotClicked(const QString &device, int slotIndex)
@@ -1277,7 +1324,7 @@ void NasPage::createArray()
         // 守卫用的是 mirrorDirs —— 和「同步」「查询」同一套，三处不会各说各话。
         QString p, s, why;
         if (!mirrorDirs(&p, &s, &why)) { setStatus(why, true); return; }
-        steps = m_ctl.planMirrorCreate(plan);
+        steps = m_ctl.planMirrorCreate(plan, m_mirrorAuto->isChecked());
         if (steps.isEmpty()) {
             setStatus("生成建目录命令失败（卷名或路径不合法）", true);
             return;
@@ -1285,6 +1332,7 @@ void NasPage::createArray()
         const QVector<NasController::Step> go =
             confirmSteps(steps, QString::fromUtf8("创建镜像阵列（建两个副本目录）"));
         if (go.isEmpty()) return;
+        m_pendingRun = RunKind::MirrorCreate;   // 建目录 + 登记元数据，完成时给一条点名卷的说明
         m_ctl.run(go);
         return;
     }
@@ -1500,7 +1548,7 @@ void NasPage::teardownIscsiInternal()
 
 void NasPage::showStepLog(int index, bool ok, const QString &output)
 {
-    Q_UNUSED(output)
+    if (!ok) m_lastStepFail = output.trimmed();
     setStatus(QString("步骤 %1：%2").arg(index + 1).arg(ok ? "完成" : "失败"), !ok);
 }
 
@@ -1532,6 +1580,42 @@ void NasPage::onAllFinished(bool success)
         } else {
             setMirrorPill(QString::fromUtf8("同步失败"), "pill-warn");
             m_mirrorState->setText(QString::fromUtf8("同步没有跑完，副本还是旧的"));
+        }
+    }
+
+    if (kind == RunKind::MirrorCreate) {
+        // 建目录那步过去只报一句笼统"完成"，用户分不清建了什么、算不算成了。
+        // 这里点名卷与两端目录，并说清"重开本页会自动选中盘位"，创建这件事才有落点。
+        const QString vol = m_volName->text().trimmed();
+        if (success)
+            setStatus(QString::fromUtf8("✅ 已创建镜像「%1」：建好两个目录并登记了元数据，"
+                                        "重开本页会自动选中主/副盘位。要拷数据请点「同步到副本」。")
+                      .arg(vol));
+        else {
+            setStatus(QString::fromUtf8("❌ 创建镜像「%1」没完成").arg(vol), true);
+            // 建目录那步走 pkexec 提权，最容易在这里断。失败必须弹窗说清"到哪一步、
+            // 疑似为什么"，光靠状态栏那句会被忽略 —— 尤其第一次用的人不知道要授权。
+            const QString out = m_lastStepFail;
+            QString diag;
+            if (out.contains("authentication agent") || out.contains("controlling terminal")
+                || out.contains("polkit"))
+                diag = QString::fromUtf8("怀疑是提权授权（pkexec/polkit）连不上桌面会话的授权 agent —— "
+                                         "本程序多半不是在桌面会话里启动（D-Bus 会话总线不是 xfce 那条），"
+                                         "pkexec 找不到授权 agent 就弹不了密码框，建目录那步直接失败。");
+            else if (out.contains("not authorized") || out.contains("not permitted"))
+                diag = QString::fromUtf8("怀疑是 **当前用户没有提权授权**（不在 sudoers / 被 polkit 拒绝）。");
+            else if (out.contains("Failed to start") || out.contains("No such file")
+                     || out.contains("not found"))
+                diag = QString::fromUtf8("怀疑是 **命令找不到**（pkexec 或 nasrs 引擎不在程序旁边）。");
+            else if (out.contains("EACCES") || out.contains("Permission denied"))
+                diag = QString::fromUtf8("怀疑是 **目录属主/权限**：挂载点不可写，建不了副本目录。");
+            else
+                diag = QString::fromUtf8("创建命令执行失败，具体看下面输出（也记在 LogPage）。");
+
+            const QString box = QString::fromUtf8(
+                "创建镜像「%1」没有成功。\n\n%2\n\n失败命令输出：\n%3")
+                .arg(vol, diag, out.isEmpty() ? "（无输出）" : out);
+            QMessageBox::warning(this, QString::fromUtf8("创建镜像失败"), box);
         }
     }
 
@@ -2191,7 +2275,7 @@ QWidget *NasPage::buildMirrorBox()
             setStatus("定时同步已停：" + why, true);
             return;
         }
-        const auto steps = m_ctl.planMirrorSync(p, s, false);   // 定时：永远只增不删
+        const auto steps = m_ctl.planMirrorSync(p, s, false, true);   // 定时：永远只增不删
         if (steps.isEmpty()) {
             m_mirrorTimer->stop();
             setStatus("定时同步已停：生成命令失败（目录或引擎路径不合法）", true);
@@ -2355,7 +2439,7 @@ void NasPage::onMirrorSyncClicked()
     if (!mirrorDirs(&p, &s, &why)) { setStatus(why, true); return; }
 
     const bool del = m_mirrorDeleteExtras->isChecked();
-    const auto steps = m_ctl.planMirrorSync(p, s, del);
+    const auto steps = m_ctl.planMirrorSync(p, s, del, m_mirrorAuto->isChecked());
     if (steps.isEmpty()) {
         setStatus("生成同步命令失败（目录名不合法，或引擎不在程序旁边）", true);
         return;

@@ -136,6 +136,13 @@ static bool looksLikeRaidMember(const QString &fstype)
 // 最小可用容量：2 GiB。RAID0 至少两个成员，太小没意义。
 static constexpr qint64 kMinBytes = 2LL * 1024 * 1024 * 1024;
 
+// 进程本身就是 root（euid==0）时，系统盘 / 已挂载分区那两条硬锁放开成
+// 「可选、但强制二次确认」：这些锁是给 pkexec 起来的普通用户挡误删的，
+// 以 root 直跑的人本来就能 umount / mkfs，把盘位锁死只是让他够不到盘，
+// 并没有多保护什么。放开之后靠 needsConfirm 兜住「点了创建才知要抹盘」
+// 那一跳 —— 确认框仍在，只是不再整块盘位灰掉带锁、连悬停都进不去。
+static bool runningAsRoot() { return ::geteuid() == 0; }
+
 // 该引擎是否要求分区**已有可写的文件系统**。
 //
 // mdadm 直接拿分区当成员（会抹掉上面的文件系统），所以"已挂载"是障碍、
@@ -173,8 +180,50 @@ Verdict judge(const Block &b, const QVector<QString> &systemDisks, Engine engine
     const QString parent = parentDiskOf(b.name);
     if (systemDisks.contains(parent)) {
         v.risk = Risk::FileSystemRoot;
-        v.reason = QString("所在磁盘 %1 承载系统或用户分区，不可动").arg(parent);
+
+        // 整盘粗判（nasmodel.cpp 头部注释：「选系统盘上任何一个分区都危险」）
+        // 会把「挂给当前用户的数据分区」和 /home、/boot 一起锁死 —— 用户只能
+        // 对着自己的盘位干瞪眼。这里按分区本身细分：
+        //   · 分区就是系统/家目录挂载点本身（/、/boot、/boot/efi、/home 及其子目录）
+        //     → 抹了它系统起不来、家目录没了，任何身份都硬挡。
+        //   · 系统盘上的「数据分区」，已挂载且属主 == 当前用户 → 是用户自己的盘，
+        //     放开成「可选 + 强制二次确认」。
+        const bool isCriticalPart = (b.mountpoint == "/"
+                                     || b.mountpoint == "/boot"
+                                     || b.mountpoint == "/boot/efi"
+                                     || b.mountpoint == "/home"
+                                     || b.mountpoint.startsWith("/home/"));
+
+        if (runningAsRoot()) {
+            // root 直跑：整条放开，锁标与灰位撤掉，创建那一步的强确认兜住。
+            v.selectable = true;
+            v.needsConfirm = true;
+            v.reason = QString("所在磁盘 %1 承载系统/用户分区，root 下可选").arg(parent);
+            v.confirmText = QString("%1 所在磁盘 %2 承载系统或用户分区（/、/boot、/home），"
+                                    "加入 RAID 会**破坏相关分区**。确认要动它？")
+                                .arg(b.name, parent);
+            return v;
+        }
+
+        if (isCriticalPart) {
+            v.selectable = false;
+            v.reason = QString("%1 就是系统/家目录挂载点（%2），抹了它系统起不来").arg(b.name, b.mountpoint);
+            return v;
+        }
+
+        const QString user = currentUserName();
+        const QString owner = (!b.mountpoint.isEmpty()) ? QFileInfo(b.mountpoint).owner() : QString();
+        if (!user.isEmpty() && !b.mountpoint.isEmpty() && owner == user) {
+            v.selectable = true;
+            v.needsConfirm = true;
+            v.reason = QString("所在磁盘 %1 承载系统分区；本分区挂在 %2、属主是你").arg(parent, b.mountpoint);
+            v.confirmText = QString("%1 挂在 %2、属主是当前用户 %3，加入 RAID 会**抹掉该分区上的数据**。"
+                                    "确认要动它？").arg(b.name, b.mountpoint, user);
+            return v;
+        }
+
         v.selectable = false;
+        v.reason = QString("所在磁盘 %1 承载系统或用户分区，不可动").arg(parent);
         return v;
     }
 
@@ -200,6 +249,14 @@ Verdict judge(const Block &b, const QVector<QString> &systemDisks, Engine engine
         }
         v.risk = Risk::Mounted;
         v.reason = QString("已挂载在 %1；mdadm 会抹掉该分区，先卸载").arg(b.mountpoint);
+        if (runningAsRoot()) {
+            v.selectable = true;
+            v.needsConfirm = true;
+            v.confirmText = QString("%1 已挂载在 %2（属主 %3），加入 RAID 会先卸载并"
+                                    "**抹掉该分区上的文件系统**。确认要动它？")
+                                .arg(b.name, b.mountpoint, Nas::currentUserName());
+            return v;
+        }
         v.selectable = false;
         return v;
     }
@@ -712,6 +769,32 @@ bool mergerfsCmdlineSources(const QStringList &argv, QStringList *sources,
 
     if (sources) *sources = srcs;
     if (mountPoint) *mountPoint = positional.at(1);
+    return true;
+}
+
+// 元数据里的 primary/secondary 是镜像目录本身（<挂载点>/<卷名>.nas-mirror）。
+// 挂载点是它的父目录 —— 回读时界面要的是挂载点，好把盘位认出来。
+bool parseMirrorMeta(const QByteArray &json, QString *volume, QString *primaryMount,
+                     QString *secondaryMount, bool *deleteExtras, bool *autoSync)
+{
+    QJsonDocument doc = QJsonDocument::fromJson(json);
+    if (doc.isNull() || !doc.isObject()) return false;
+    const QJsonObject o = doc.object();
+
+    const QString vol  = o.value("volume").toString();
+    const QString pdir = o.value("primary").toString();
+    const QString sdir = o.value("secondary").toString();
+    if (vol.isEmpty() || pdir.isEmpty() || sdir.isEmpty()) return false;
+
+    const QFileInfo pfi(pdir), sfi(sdir);
+    const QString pm = pfi.dir().path(), sm = sfi.dir().path();
+    if (pm.isEmpty() || sm.isEmpty() || pm == sdir || sm == pdir) return false;
+
+    if (volume)        *volume = vol;
+    if (primaryMount)  *primaryMount = QDir::cleanPath(pm);
+    if (secondaryMount)*secondaryMount = QDir::cleanPath(sm);
+    if (deleteExtras)  *deleteExtras = o.value("delete_extras").toBool(false);
+    if (autoSync)      *autoSync = o.value("auto_sync").toBool(false);
     return true;
 }
 

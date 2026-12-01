@@ -1,5 +1,6 @@
 #include "nascontroller.h"
 #include "nasmodel.h"
+#include "logger.h"
 
 #include <QProcess>
 #include <QFile>
@@ -263,32 +264,51 @@ NasController::existingArrays(const QStringList &localMountPoints) const
         }
     }
 
-    // ③ 自研镜像：nasrs 不写状态文件，证据就是目录本身 ——
-    // <挂载点>/<卷名>.nas-mirror。同一份镜像的两端目录同名，按卷名归组。
-    // 只扫调用方给的挂载点（面板上那些本地分区），不遍历整张挂载表：
-    // 网络挂载 stat 一下就可能把界面卡住。
+    // ③ 自研镜像：证据是 <挂载点>/<卷名>.nas-mirror 这个目录本身。nasrs --once
+    // 成功后会在主网目录旁写 <卷名>.nas-mirror.meta.json，把主/副顺序、删不删多余、
+    // 定不定时都记下来。先读元数据（认得出主/副，界面才能自动选分区、回读设置）；
+    // 读不到的卷退回"按目录名归组"（只认得出哪些挂载点上有镜像）。
     {
-        QMap<QString, QStringList> mirrors;      // 卷名 → 挂载点
+        QMap<QString, Nas::ExistingArray> byVol;      // 卷名 → 已认出的镜像
         for (const QString &root : localMountPoints) {
             if (root.isEmpty()) continue;
+
+            const QStringList metas = QDir(root).entryList(
+                QStringList() << "*.nas-mirror.meta.json", QDir::Files);
+            for (const QString &f : metas) {
+                QFile mf(root + "/" + f);
+                if (!mf.open(QIODevice::ReadOnly)) continue;
+                QString vol, pm, sm; bool de = false, au = false;
+                if (!Nas::parseMirrorMeta(mf.readAll(), &vol, &pm, &sm, &de, &au)) continue;
+                if (vol.isEmpty()) continue;
+                Nas::ExistingArray a;
+                a.engine = Nas::Engine::MirrorRs;
+                a.name = vol;
+                a.primaryMount = pm;
+                a.secondaryMount = sm;
+                a.deleteExtras = de;
+                a.autoSync = au;
+                a.members = QStringList() << pm << sm;
+                a.note = QString::fromUtf8("自研镜像「%1」（主 %2 / 副 %3）").arg(vol, pm, sm);
+                byVol.insert(vol, a);
+            }
+
             const QStringList dirs =
                 QDir(root).entryList(QStringList() << "*.nas-mirror",
                                      QDir::Dirs | QDir::NoDotAndDotDot);
             for (const QString &dir : dirs) {
                 const QString vol = dir.left(dir.size() - int(qstrlen(".nas-mirror")));
                 if (vol.isEmpty()) continue;
-                QStringList &list = mirrors[vol];
-                if (!list.contains(root)) list << root;
+                Nas::ExistingArray &a = byVol[vol];
+                if (a.engine != Nas::Engine::MirrorRs) {   // 只有目录、没有元数据
+                    a.engine = Nas::Engine::MirrorRs;
+                    a.name = vol;
+                    a.note = QString::fromUtf8("自研镜像「%1」").arg(vol);
+                }
+                if (!a.members.contains(root)) a.members << root;
             }
         }
-        for (auto it = mirrors.cbegin(); it != mirrors.cend(); ++it) {
-            Nas::ExistingArray a;
-            a.engine = Nas::Engine::MirrorRs;
-            a.name = it.key();
-            a.members = it.value();
-            a.note = QString::fromUtf8("自研镜像「%1」").arg(it.key());
-            out << a;
-        }
+        for (auto &a : byVol) out << a;
     }
 
     // 顺序固定下来，界面上的颜色才不会每次刷新都换一遍：
@@ -706,6 +726,15 @@ void NasController::run(const QVector<Step> &steps)
     m_queueIndex = 0;
     m_cancelRequested = false;
     m_queueRunning = true;
+
+    // 逐条把"将要执行什么"写进日志模块。破坏性操作（建阵列、含删除的同步）
+    // 在 confirmSteps 确认闸之后才到这里，所以日志记的是真执行的命令，不是"计划过"。
+    QStringList cmds;
+    for (const Step &s : steps)
+        cmds << (s.program + " " + s.args.join(" "));
+    Logger::log("NAS", QString("开始执行 %1 条命令：%2")
+                   .arg(steps.size()).arg(cmds.join(" ; ")));
+
     pumpQueue();
 }
 
@@ -735,8 +764,16 @@ void NasController::pumpQueue()
     connect(m_process, &QProcess::finished, this, [this, s](int code) {
         const QString out = QString::fromUtf8(m_process->readAll());
         const bool ok = (code == 0);
-        emit stepFinished(m_queueIndex, ok, out);
+        // 每一步的结果进日志模块：出问题时"哪一步、什么命令、报了什么"能在
+        // LogPage 里读到，而不是只剩界面上一句"完成 / 中途失败"。
+        Logger::log("NAS", QString("%1 步骤 %2/%3 %4：%5")
+                       .arg(ok ? "✅" : "❌")
+                       .arg(m_queueIndex + 1).arg(m_queue.size())
+                       .arg(s.program, s.args.join(" ")));
         if (!ok) {
+            Logger::log("NAS", QString("❌ 步骤失败：%1（输出：%2）")
+                           .arg(s.describe, out.isEmpty() ? QString("退出码 %1").arg(code) : out));
+            emit stepFinished(m_queueIndex, ok, out);
             emit stepFailed(m_queueIndex, s.program,
                             out.isEmpty() ? QString("退出码 %1").arg(code) : out);
             m_queueRunning = false;
@@ -744,6 +781,7 @@ void NasController::pumpQueue()
             emit allFinished(false);
             return;
         }
+        emit stepFinished(m_queueIndex, ok, out);
         ++m_queueIndex;
         pumpQueue();
     });
@@ -751,6 +789,7 @@ void NasController::pumpQueue()
     connect(m_process, &QProcess::errorOccurred, this,
             [this, s](QProcess::ProcessError err) {
         if (err != QProcess::FailedToStart) return;
+        Logger::log("NAS", QString("❌ 无法启动 %1 %2：进程未起").arg(s.program, s.args.join(" ")));
         emit stepFailed(m_queueIndex, s.program, "无法启动进程");
         m_queueRunning = false;
         m_queue.clear();
@@ -805,7 +844,7 @@ NasController::planRaidfsUnmount(const QString &mountPoint) const
 // 那条规矩顺手挡掉了最贵的一种填错 —— 把镜像目录写成挂载点本身，
 // 也就是"镜像整个分区"，一旦带上删除多余文件，副本分区上原有的东西全没。
 QVector<NasController::Step>
-NasController::planMirrorCreate(const Nas::Plan &plan) const
+NasController::planMirrorCreate(const Nas::Plan &plan, bool autoSync) const
 {
     QVector<Step> steps;
     if (!safeVolumeName(plan.volumeName)) return steps;
@@ -845,12 +884,27 @@ NasController::planMirrorCreate(const Nas::Plan &plan) const
         s.destructive = false;
         steps.append(s);
     }
+
+    // 建完目录顺手登记元数据（不拷贝）：这样界面立刻能画彩线、重开时能自动回填
+    // 主/副与定时，不必先跑一轮 --once。nasrs 写 sidecar 是普通用户权限（目录已
+    // 属当前用户），排在 install 之后，install 失败时它会在 nasrs 的目录校验里退非 0。
+    const QString bin = nasrsBinaryPath();
+    if (!bin.isEmpty()) {
+        Step w;
+        w.program = bin;
+        w.args = { "mirror", "--primary", dirs.at(0), "--secondary", dirs.at(1), "--write-meta" };
+        if (autoSync) w.args << "--auto-sync";
+        w.describe = QString::fromUtf8("登记镜像元数据（主 %1 / 副 %2），界面重开据此自动回填与画彩线")
+                        .arg(dirs.at(0), dirs.at(1));
+        w.destructive = false;
+        steps.append(w);
+    }
     return steps;
 }
 
 QVector<NasController::Step>
 NasController::planMirrorSync(const QString &primaryDir, const QString &secondaryDir,
-                              bool deleteExtras) const
+                              bool deleteExtras, bool autoSync) const
 {
     QVector<Step> steps;
     if (!Nas::validateMirrorDir(primaryDir).isEmpty()) return steps;
@@ -864,6 +918,7 @@ NasController::planMirrorSync(const QString &primaryDir, const QString &secondar
     s.args = { "mirror", "--primary", primaryDir,
                "--secondary", secondaryDir, "--once" };
     if (deleteExtras) s.args << "--delete-extras";
+    if (autoSync) s.args << "--auto-sync";   // 只写进元数据；定时是 Qt 的 QTimer，不是 nasrs
     s.describe = deleteExtras
         ? QString::fromUtf8("同步到副本 %1，并删除副本上主网没有的文件").arg(secondaryDir)
         : QString::fromUtf8("同步到副本 %1（只增不删）").arg(secondaryDir);

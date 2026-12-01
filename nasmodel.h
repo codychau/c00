@@ -256,11 +256,23 @@ struct ExistingArray
     QString name;          // /dev/md0、mergerfs 挂载点、镜像卷名
     QStringList members;   // mdadm=分区设备路径；mergerfs/镜像=挂载点路径
     QString note;          // 界面显示的一句话（"mdadm RAID1 /dev/md0"）
+    // 镜像专用：nasrs 写下的元数据（sidecar）。没有元数据时 primaryMount 为空，
+    // 界面退回"按目录名认"（只能认卷名，认不出主/副顺序与定时）。
+    QString primaryMount;    // 主网挂载点
+    QString secondaryMount;  // 副本挂载点
+    bool    deleteExtras = false;
+    bool    autoSync = false;
 };
 
 // /proc/mdstat 里的 "md0 : active raid1 sdb1[0] sdc1[1]" 行。
 // 只认带 [n] 的成员：没有序号的是状态字（active/inactive）与级别（raid1）。
 QVector<ExistingArray> parseMdstat(const QString &text);
+
+// 解析 nasrs 写下的镜像元数据（<挂载点>/<卷名>.nas-mirror.meta.json）。
+// 成功填出 volume / primaryMount / secondaryMount（目录的父目录 = 挂载点）/
+// deleteExtras / autoSync；JSON 不合法或缺字段时返回 false，调用方退回"按目录名认"。
+bool parseMirrorMeta(const QByteArray &json, QString *volume, QString *primaryMount,
+                     QString *secondaryMount, bool *deleteExtras, bool *autoSync);
 
 // mergerfs 进程的 argv → source 列表与挂载点。位置参数第一个是 ':' 分隔的
 // source 列表，第二个是挂载点（与 mergerfsArgs 生成的顺序一致）。

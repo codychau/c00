@@ -114,6 +114,9 @@ private:
     // 已经在阵列/合并卷里的分区 → 盘位下面的彩线 + 一行图例。
     // 只画不拦：能不能选是 Nas::judge 的事，这里只解决"他看不见"。
     void refreshArrayMarks();
+    // 启动后第一次刷新时，把 nasrs 元数据里的镜像组合回填进底部 RAID 页：
+    // 自动按主→副选中关联分区、填卷名、恢复删除与定时勾选。只回填一次。
+    void restoreMirrorFromMeta();
     void onMountFsClicked();
     void onUmountFsClicked();
     void onInstallFuseClicked();
@@ -230,8 +233,10 @@ private:
     // 刚跑完的是哪一类队列。镜像同步跑完要顺手回查一次副本状态（"现在真的
     // 一致了么"），而别的队列跑完不该触发这个 —— 建阵列、导 SMB 之后去扫两遍
     // 目录既慢又莫名其妙。
-    enum class RunKind { None, MirrorSync };
+    enum class RunKind { None, MirrorSync, MirrorCreate };
     RunKind m_pendingRun = RunKind::None;
+    // 最近一步失败的进程输出：完成时弹诊断框要用（"哪条命令、报了什么"）。
+    QString m_lastStepFail;
     QVector<NasBoardWidget::Disk> m_disks;
     QStringList m_sysMounts;           // 刷新时算好的系统挂载点，SMB 护栏用
     QString m_pendingConfirmName;      // 需要手输核对的卷名
@@ -243,6 +248,8 @@ private:
     // 否则改引擎下拉（成员数不变）也会把用户显式选的 iSCSI 翻成 SMB。
     int m_lastMemberCount = 0;
     bool m_syncingExportMode = false; // syncExportMode 再入保护
+    // 元数据回填只在启动后第一次刷新做一次；之后用户的成员/设置改动不该被覆盖。
+    bool m_mirrorRestoredDone = false;
 
     // ── 扩展服务（电视墙）──
     // 标签页把「导出服务」和「扩展服务」分开：扩展关掉不影响导出，
