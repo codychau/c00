@@ -1349,11 +1349,9 @@ void NasPage::createArray()
         const QVector<NasController::Step> go =
             confirmSteps(steps, QString::fromUtf8("创建 mergerfs 卷（建挂载目录 %1）").arg(mp));
         if (go.isEmpty()) return;
+        m_pendingRun = RunKind::MergerCreate;   // 建目录是异步的，成功/失败在 onAllFinished 点名说
+        m_pendingMergerMount = mp;
         m_ctl.run(go);
-        setStatus(QString::fromUtf8("目录 %1 已建好。下一步在「RAID 带区卷」页点"
-                                    "「挂载合并目录」才真把几个分区并成它 —— "
-                                    "挂载会在它上面盖一层，"
-                                    "目录里原有的内容会暂时看不见，卸载后回来。").arg(mp));
         return;
     }
 
@@ -1552,6 +1550,27 @@ void NasPage::showStepLog(int index, bool ok, const QString &output)
     setStatus(QString("步骤 %1：%2").arg(index + 1).arg(ok ? "完成" : "失败"), !ok);
 }
 
+// 把失败输出翻成一句"疑似原因"。创建镜像与挂载 mergerfs 共用这一份判据 ——
+// 分开写必漂（本文件已因"两处各说各话"吃过几次亏）。
+QString NasPage::failureDiagnosis(const QString &out) const
+{
+    if (out.contains("authentication agent") || out.contains("controlling terminal")
+        || out.contains("polkit"))
+        return QString::fromUtf8("怀疑是提权授权（pkexec/polkit）连不上桌面会话的授权 agent —— "
+                                 "本程序多半不是在桌面会话里启动（D-Bus 会话总线不是 xfce 那条），"
+                                 "pkexec 找不到授权 agent 就弹不了密码框，那一步直接失败。");
+    if (out.contains("not authorized") || out.contains("not permitted"))
+        return QString::fromUtf8("怀疑是当前用户没有提权授权（不在 sudoers / 被 polkit 拒绝）。");
+    if (out.contains("Failed to start") || out.contains("No such file")
+        || out.contains("not found"))
+        return QString::fromUtf8("怀疑是命令找不到（pkexec 或 mergerfs / nasrs 引擎不在程序旁边）。");
+    if (out.contains("EACCES") || out.contains("Permission denied"))
+        return QString::fromUtf8("怀疑是目录属主/权限：挂载点不可写，建不了目录。");
+    if (out.contains("fuse") || out.contains("FUSE"))
+        return QString::fromUtf8("怀疑是 FUSE 问题（/dev/fuse 不在，或 mergerfs 挂不上）。");
+    return QString::fromUtf8("命令执行失败，具体看下面输出（也记在 LogPage）。");
+}
+
 void NasPage::onAllFinished(bool success)
 {
     const RunKind kind = m_pendingRun;
@@ -1596,30 +1615,48 @@ void NasPage::onAllFinished(bool success)
             // 建目录那步走 pkexec 提权，最容易在这里断。失败必须弹窗说清"到哪一步、
             // 疑似为什么"，光靠状态栏那句会被忽略 —— 尤其第一次用的人不知道要授权。
             const QString out = m_lastStepFail;
-            QString diag;
-            if (out.contains("authentication agent") || out.contains("controlling terminal")
-                || out.contains("polkit"))
-                diag = QString::fromUtf8("怀疑是提权授权（pkexec/polkit）连不上桌面会话的授权 agent —— "
-                                         "本程序多半不是在桌面会话里启动（D-Bus 会话总线不是 xfce 那条），"
-                                         "pkexec 找不到授权 agent 就弹不了密码框，建目录那步直接失败。");
-            else if (out.contains("not authorized") || out.contains("not permitted"))
-                diag = QString::fromUtf8("怀疑是 **当前用户没有提权授权**（不在 sudoers / 被 polkit 拒绝）。");
-            else if (out.contains("Failed to start") || out.contains("No such file")
-                     || out.contains("not found"))
-                diag = QString::fromUtf8("怀疑是 **命令找不到**（pkexec 或 nasrs 引擎不在程序旁边）。");
-            else if (out.contains("EACCES") || out.contains("Permission denied"))
-                diag = QString::fromUtf8("怀疑是 **目录属主/权限**：挂载点不可写，建不了副本目录。");
-            else
-                diag = QString::fromUtf8("创建命令执行失败，具体看下面输出（也记在 LogPage）。");
-
             const QString box = QString::fromUtf8(
                 "创建镜像「%1」没有成功。\n\n%2\n\n失败命令输出：\n%3")
-                .arg(vol, diag, out.isEmpty() ? "（无输出）" : out);
+                .arg(vol, failureDiagnosis(out), out.isEmpty() ? "（无输出）" : out);
             QMessageBox::warning(this, QString::fromUtf8("创建镜像失败"), box);
         }
     }
 
-    setStatus(success ? "完成" : "中途失败，后面的步骤已跳过", !success);
+    if (kind == RunKind::MergerMount) {
+        const QString mp = m_pendingMergerMount;
+        if (success) {
+            setStatus(QString::fromUtf8("✅ 已把合并目录挂成 %1。可用 = 各分区空闲之和；"
+                                        "一个文件整个落在一个分区上，没有条带、没有冗余。").arg(mp));
+        } else {
+            setStatus(QString::fromUtf8("❌ 挂载 mergerfs 到 %1 没成功").arg(mp), true);
+            const QString out = m_lastStepFail;
+            const QString box = QString::fromUtf8(
+                "mergerfs 挂载到 %1 没有成功。\n\n%2\n\n失败命令输出：\n%3")
+                .arg(mp, failureDiagnosis(out), out.isEmpty() ? "（无输出）" : out);
+            QMessageBox::warning(this, QString::fromUtf8("mergerfs 挂载失败"), box);
+        }
+    }
+
+    if (kind == RunKind::MergerCreate) {
+        const QString mp = m_pendingMergerMount;
+        if (success)
+            setStatus(QString::fromUtf8("✅ 已建好合并目录 %1。下一步点「挂载合并目录」才真把"
+                                        "几个分区并成它 —— 挂载会在它上面盖一层，原有内容暂时看不见，"
+                                        "卸载后回来。").arg(mp));
+        else {
+            setStatus(QString::fromUtf8("❌ 建合并目录 %1 没成功").arg(mp), true);
+            const QString out = m_lastStepFail;
+            const QString box = QString::fromUtf8(
+                "建 mergerfs 合并目录 %1 没有成功。\n\n%2\n\n失败命令输出：\n%3")
+                .arg(mp, failureDiagnosis(out), out.isEmpty() ? "（无输出）" : out);
+            QMessageBox::warning(this, QString::fromUtf8("mergerfs 建目录失败"), box);
+        }
+    }
+
+    // 通用"完成/中途失败"只给没有被上面任一条点名处理的动作兜底，否则会把
+    // 镜像与 mergerfs 那句"点名了什么"的具体说明盖掉（曾经就是被它盖掉的）。
+    if (kind == RunKind::None)
+        setStatus(success ? "完成" : "中途失败，后面的步骤已跳过", !success);
     refresh();
 }
 
@@ -1884,10 +1921,12 @@ void NasPage::onMountFsClicked()
         confirmSteps(steps, QString::fromUtf8("mergerfs：把 %1 个分区并成 %2")
                                   .arg(srcs.size()).arg(mp));
     if (go.isEmpty()) return;
+    // 挂载是异步的：这句"已挂"过去在进程跑完之前就写出去，等于先承诺。
+    // 改成把挂载点交给 onAllFinished 点名，成功/失败都有实测后的说法。
+    m_pendingRun = RunKind::MergerMount;
+    m_pendingMergerMount = mp;
     m_ctl.run(go);
-    setStatus(QString::fromUtf8("已挂 %1（策略 %2）。可用 = 各分区空闲之和；"
-                                "一个文件整个落在一个分区上，没有条带、没有冗余。")
-                  .arg(mp, Nas::mergerPolicyLabel(plan.mergerPolicy)));}
+}
 
 // 卸载。只撤我们自己挂的那个目录，且必须由用户点：
 // umount 一个正在被影视服务读取的目录会让对方的 IO 报错。

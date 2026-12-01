@@ -233,10 +233,14 @@ private:
     // 刚跑完的是哪一类队列。镜像同步跑完要顺手回查一次副本状态（"现在真的
     // 一致了么"），而别的队列跑完不该触发这个 —— 建阵列、导 SMB 之后去扫两遍
     // 目录既慢又莫名其妙。
-    enum class RunKind { None, MirrorSync, MirrorCreate };
+    enum class RunKind { None, MirrorSync, MirrorCreate, MergerMount, MergerCreate };
     RunKind m_pendingRun = RunKind::None;
     // 最近一步失败的进程输出：完成时弹诊断框要用（"哪条命令、报了什么"）。
     QString m_lastStepFail;
+    // mergerfs 建目录/挂载时的合并挂载点，完成时点名它。
+    QString m_pendingMergerMount;
+    // 把失败输出翻成一句"疑似原因"，创建/挂载共用的判据只写一份。
+    QString failureDiagnosis(const QString &out) const;
     QVector<NasBoardWidget::Disk> m_disks;
     QStringList m_sysMounts;           // 刷新时算好的系统挂载点，SMB 护栏用
     QString m_pendingConfirmName;      // 需要手输核对的卷名
