@@ -2,32 +2,24 @@
 #define PORTALGATE_H
 
 #include <QString>
-#include <QVector>
-#include <QtGlobal>
 
 // ─────────────────────────────────────────────────────────────
-//  需要"输密码换 token"的卡片
+//  需要"输密码换 token"的卡片（目前是 DSH Web GUI）
 //
-//  DSH Web GUI（63569）的访问地址是 `…/?token=…`，token 每次启动都会变，
-//  让用户去日志里翻是不现实的。原来 nginx 门户的做法是：
+//  DSH 的访问地址是 `…/?token=…`，token 每次启动都会变，让用户去日志里翻是
+//  不现实的。原来 nginx 门户的做法是：
 //    打码 token 显示在卡片上（明文接口）
 //    卡片上点「解锁」 → 输本用户登录密码 → nginx 用 htpasswd 校验 → 返回完整 token
 //    解锁后「打开」直接带 token
 //  这里把同一套逻辑搬进工具箱：密码由工具箱自己校验（宿主 /etc/shadow，
 //  退而求其次用门户那份 htpasswd），token 从 DSH 自己的日志/门户 token 文件读。
 //  密码与 token 都只在内存里过一遍，不落盘、不进 URL 历史之外的地方。
+//
+//  这一层**不知道端口**：端口属于配置（portal.toml 的 [gate] port，默认跟
+//  端口表里的 DSH Web GUI 走），由调用方判断"哪张卡片要 token"。
+//  这样 DSH 换端口不用改这里，更不用重新编译。
 // ─────────────────────────────────────────────────────────────
 namespace Gate {
-
-struct Spec
-{
-    quint16 port = 0;
-    QString query;   // 查询参数名
-    QString path;    // 落地路径
-};
-
-QVector<Spec> specs();                 // 目前只有 DSH
-bool specFor(quint16 port, Spec *out);
 
 struct TokenInfo
 {
@@ -38,8 +30,13 @@ struct TokenInfo
     QString error;     // 取不到时的人话
 };
 
-// 现在只有 DSH 一种；port 不是 63569 返回 ok=false + 说明
-TokenInfo tokenFor(quint16 port);
+// 读 DSH 的 token：先看 DSH 自己的日志（最后一次启动打印的那条），
+// 读不到再看门户留的 dsh.token。与端口无关。
+TokenInfo token();
+
+// token 走哪个查询参数（DSH 是 ?token=）。只有一处定义，
+// 拼地址和删旧参数的代码都用它，别各写各的字符串。
+QString tokenQuery();
 
 // 校验宿主上的登录密码。顺序：
 //   ① /host/etc/shadow（root 可读，"当前密码"永远是最新的）

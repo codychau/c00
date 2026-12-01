@@ -170,7 +170,7 @@ void PortalWebServer::handleRequest(QTcpSocket *sock, const QByteArray &head)
 
     // 打码 token：不需要密码，只露前 4 后 4
     if (method == "GET" && path == "/api/dsh/mask") {
-        const Gate::TokenInfo ti = Gate::tokenFor(63569);
+        const Gate::TokenInfo ti = Gate::token();
         QJsonObject o;
         o["available"] = ti.ok;
         if (ti.ok) {
@@ -214,7 +214,7 @@ void PortalWebServer::handleRequest(QTcpSocket *sock, const QByteArray &head)
             return;
         }
         m_pwFails = 0;
-        const Gate::TokenInfo ti = Gate::tokenFor(63569);
+        const Gate::TokenInfo ti = Gate::token();
         if (!ti.ok) {
             QJsonObject o;
             o["ok"] = false;
@@ -478,10 +478,10 @@ QByteArray PortalWebServer::stateJson()
 
     // 需要解锁的卡片（目前只有 DSH）：前端据此把「打开」换成「解锁」
     {
-        const Gate::TokenInfo ti = Gate::tokenFor(63569);
+        const Gate::TokenInfo ti = Gate::token();
         QJsonObject gate;
-        gate["port"] = 63569;
-        gate["query"] = QStringLiteral("token");
+        gate["port"] = int(m_data->store().gatePort());
+        gate["query"] = Gate::tokenQuery();
         gate["available"] = ti.ok;
         if (ti.ok) {
             gate["mask"] = ti.mask;

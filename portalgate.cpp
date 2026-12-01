@@ -16,30 +16,14 @@ QString hostPath(const QString &absPath)
     return inHost;      // 都不在就返回 /host 那份，错误信息里能看出找的是哪
 }
 
-QVector<Spec> specs()
+QString tokenQuery()
 {
-    // 加下一张"要 token 的卡片"就是在这里加一行
-    return { { 63569, QStringLiteral("token"), QStringLiteral("/") } };
+    return QStringLiteral("token");
 }
 
-bool specFor(quint16 port, Spec *out)
-{
-    for (const Spec &s : specs())
-        if (s.port == port) {
-            if (out) *out = s;
-            return true;
-        }
-    return false;
-}
-
-TokenInfo tokenFor(quint16 port)
+TokenInfo token()
 {
     TokenInfo info;
-    Spec spec;
-    if (!specFor(port, &spec)) {
-        info.error = QString("端口 %1 不需要 token").arg(int(port));
-        return info;
-    }
 
     // ① DSH 自己的日志：启动时会打印 `…?token=…`，取最后一条
     const QString log = hostPath(QStringLiteral("/home/cody/.dsh/logs/dsh-web.log"));

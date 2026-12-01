@@ -32,6 +32,11 @@
 //      enabled = true
 //      port = 8088
 //      title = "家里的服务门户"   # 可选：浏览器标签 + 页面大标题
+//
+//  以及"要 token 的那张卡片"（`[gate]`，目前是 DSH Web GUI）：
+//      [gate]
+//      user = "cody"    # 解锁时校验谁的登录密码（宿主 /etc/shadow）
+//      port = 3080      # 可选：DSH 的端口。不写 = 跟端口表里的 DSH Web GUI 走
 // ─────────────────────────────────────────────────────────────
 struct PortalCardEdit
 {
@@ -86,6 +91,11 @@ public:
     QString gateUser() const { return m_gateUser; }
     void setGateUser(const QString &u) { m_gateUser = u.trimmed().isEmpty() ? QStringLiteral("cody") : u.trimmed(); }
 
+    // 需要 token 解锁的卡片端口（DSH Web GUI）。端口不写死在代码里：
+    // 配置里给了 [gate] port 就用它，没给就跟端口表里 DSH Web GUI 那一条走。
+    quint16 gatePort() const { return m_gatePort ? m_gatePort : Ports::dshPort(); }
+    void    setGatePort(quint16 p) { m_gatePort = p; }
+
     // 卡片顺序（拖动排序的结果）。空 = 用默认顺序（在监听的在前面，按端口号）。
     const QStringList &order() const { return m_order; }
     void setOrder(const QStringList &order) { m_order = order; }
@@ -107,6 +117,7 @@ private:
     QString m_host;
     QString m_webTitle;
     QString m_gateUser = QStringLiteral("cody");
+    quint16 m_gatePort = 0;      // 0 = 没配，跟端口表里的 DSH Web GUI 走
     QStringList m_order;
 };
 

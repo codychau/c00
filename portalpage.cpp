@@ -513,8 +513,10 @@ void PortalPage::refreshAll()
 {
     m_data.refresh(m_udp && m_udp->isChecked());
     // 打码 token / 是否可用：每次刷新重读（DSH 重启换 token 时这里能跟上）
-    for (const Gate::Spec &spec : Gate::specs())
-        m_gateInfo.insert(spec.port, Gate::tokenFor(spec.port));
+    // 只有一张卡片要 token（DSH），端口由配置给（[gate] port，默认跟端口表走）
+    m_gateInfo.clear();
+    if (const quint16 gatePort = m_data.store().gatePort())
+        m_gateInfo.insert(gatePort, Gate::token());
     rebuildCards();
     refreshResources();
     refreshHint();
@@ -537,12 +539,11 @@ void PortalPage::rebuildCards()
     // 已解锁的卡片：把 token 拼进地址（每次重建都重新拼，token 变了也不会用旧的）
     for (PortalCard &c : m_rows) {
         const QString tok = m_tokens.value(c.port);
-        Gate::Spec spec;
-        if (tok.isEmpty() || !Gate::specFor(c.port, &spec)) continue;
+        if (tok.isEmpty()) continue;
         QUrl u(c.url);
         QUrlQuery q(u);
-        q.removeAllQueryItems(spec.query);
-        q.addQueryItem(spec.query, tok);
+        q.removeAllQueryItems(Gate::tokenQuery());
+        q.addQueryItem(Gate::tokenQuery(), tok);
         u.setQuery(q);
         c.url = u.toString();
     }
@@ -636,8 +637,7 @@ QWidget *PortalPage::makeCard(const PortalCard &v)
     lay->addWidget(url);
 
     // 需要 token 的卡片（DSH）：打码显示，锁着时给「解锁」
-    Gate::Spec gateSpec;
-    const bool gated = Gate::specFor(v.port, &gateSpec);
+    const bool gated = v.port == m_data.store().gatePort();
     const bool unlocked = gated && m_tokens.contains(v.port);
     if (gated) {
         const Gate::TokenInfo ti = m_gateInfo.value(v.port);
@@ -1614,8 +1614,7 @@ void PortalPage::openUrl(const QString &url)
 // ── 解锁 token（DSH 这类卡片）──────────────────────────────────
 void PortalPage::unlockToken(quint16 port)
 {
-    Gate::Spec spec;
-    if (!Gate::specFor(port, &spec)) return;
+    if (port != m_data.store().gatePort()) return;
     const QString user = m_data.store().gateUser();
     bool ok = false;
     const QString pw = QInputDialog::getText(
@@ -1629,7 +1628,7 @@ void PortalPage::unlockToken(quint16 port)
         QMessageBox::warning(this, "解锁失败", err);
         return;
     }
-    const Gate::TokenInfo ti = Gate::tokenFor(port);
+    const Gate::TokenInfo ti = Gate::token();
     if (!ti.ok) {
         QMessageBox::warning(this, "拿不到 token", ti.error);
         return;

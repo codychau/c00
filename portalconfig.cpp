@@ -46,6 +46,7 @@ bool PortalCardStore::load()
     m_webEnabled = true;
     m_webPort = 8088;
     m_gateUser = QStringLiteral("cody");
+    m_gatePort = 0;
     if (!QFileInfo::exists(m_path)) return true;
 
     try {
@@ -81,6 +82,11 @@ bool PortalCardStore::load()
             if (auto *v = gate->get("user")) {
                 const QString u = QString::fromStdString(v->value_or("cody")).trimmed();
                 if (!u.isEmpty()) m_gateUser = u;
+            }
+            // 端口不写默认值：0 表示"没配，跟端口表里的 DSH Web GUI 走"
+            if (auto *v = gate->get("port")) {
+                const int p = int(v->value_or(int64_t(0)));
+                if (p > 0 && p <= 65535) m_gatePort = static_cast<quint16>(p);
             }
         }
 
@@ -167,6 +173,9 @@ bool PortalCardStore::save() const
 
     toml::table gate;
     gate.emplace("user", m_gateUser.toStdString());
+    // 只在真的配过端口时写回去：没配就留空，跟着端口表里的 DSH 走，
+    // 否则"默认值"会被固化进配置，以后端口表改了也跟不过去。
+    if (m_gatePort) gate.emplace("port", int64_t(m_gatePort));
     root.emplace("gate", std::move(gate));
 
     toml::table web;

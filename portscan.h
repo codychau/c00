@@ -75,6 +75,11 @@ struct KnownPort
 QVector<KnownPort> knownPorts();
 KnownPort knownPort(quint16 port);
 
+// 端口表里 DSH Web GUI 那一条的端口（表里没有 = 0）。门户那张"要 token 的
+// 卡片"默认认这个端口，配置里的 [gate] port 可以覆盖它 —— 端口只有这一处
+// 算"知道"，别的地方不再重复写数字。
+quint16 dshPort();
+
 // 端口速查表：门户里那张表，界面上单独一节。
 struct PortNote
 {

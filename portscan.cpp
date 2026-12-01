@@ -277,6 +277,15 @@ KnownPort knownPort(quint16 port)
     return KnownPort{};
 }
 
+quint16 dshPort()
+{
+    // 只查同一个表：DSH 端口变了就改上面 kPorts 里那条，这里跟着变。
+    static const QString kName = QStringLiteral("DSH Web GUI");
+    for (const KnownPort &k : knownPorts())
+        if (k.name == kName) return k.port;
+    return 0;
+}
+
 QVector<PortNote> portNotes()
 {
     // 门户那张速查表 + 这里补的几条（门户没列但机器上真在监听的口）。

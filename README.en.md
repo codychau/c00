@@ -23,6 +23,24 @@ A Qt6 desktop tool for Linux, for driving the various jobs a home server has to 
   - Timed execution needs the toolbox to stay running; settings live in `~/.config/ServerToolbox/scenes.toml`
 - **💾 Storage** — block device tree, partition mounting, S.M.A.R.T health checks
   - **Readiness detection** — compares `/etc/fstab` against what is actually mounted and reports each partition as ready / not ready / not configured
+  - **Live mount state** — read/write or read-only, who the mount belongs to (owner and group of the mount
+    point), the directory permission bits and used / total capacity sit right in the device tree columns;
+    the data comes from the `/proc/mounts` option list, the mount point directory itself and `statvfs`.
+    Double-click or right-click "Mount details…" for the whole picture: UUID, label, the `/etc/fstab`
+    entry, and the places where the options fstab asks for disagree with the ones actually in effect
+    (that line is what explains "why did this volume go read-only")
+  - **Context menu** — mount to… / unmount / open in file manager / mount details / copy device path and
+    mount point. The mount dialog can mount read-only and, for filesystems that carry no Unix ownership
+    (NTFS, exFAT, FAT), takes `uid=`, `gid=` and `umask=` so you decide who owns the mount
+  - **Change owner** — hand the volume to a different user. Which route is taken is decided by the
+    **filesystem type**, not by the user: NTFS / exFAT / FAT / FUSE carry no Unix ownership, so their owner
+    is invented at mount time from `uid=` / `gid=` and can only be changed by unmounting and remounting with
+    new options (the change lives in the mount options only, fstab wins after a reboot); ext4 / XFS / btrfs
+    store ownership inside the filesystem and refuse `uid=`, so those go through `chown` and the change is
+    persistent. The dialog shows the exact commands it is about to run, and if the unmount succeeds but the
+    remount fails, the volume is put back with the original options
+  - **Full page** — the "Mount management" block that used to be embedded below is gone and the device
+    tree now fills the page; that df table still lives under the "File mounts" navigation entry
   - **Hidden loop devices** — ISO, Snap and AppImage loop mounts are filtered out by default (a checkbox shows them); refreshing tries to keep the currently selected real device selected
 - **🖥️ VM manager** — one place for QEMU/KVM and VirtualBox guests
   - Visual editing of guest config (CPU, memory, disks, network, port forwarding, …)

@@ -2,15 +2,11 @@
 #define STORAGEPAGE_H
 
 #include <QWidget>
-#include <QGroupBox>
-#include <QVBoxLayout>
-#include <QScrollArea>
 #include <QLabel>
 #include <QProgressBar>
 #include <QPushButton>
 
 class StorageDevicePage;
-class MountPage;
 class FormatDialog;
 
 class StoragePage : public QWidget
@@ -26,7 +22,6 @@ private slots:
 
 private:
     StorageDevicePage *m_devicePage;
-    MountPage *m_mountPage;
 
     // 底部全局状态栏
     QWidget     *m_statusBar;

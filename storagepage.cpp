@@ -1,12 +1,10 @@
 #include "storagepage.h"
 #include "theme.h"
 #include "storagedevicepage.h"
-#include "mountpage.h"
 #include "formatdialog.h"
 
 #include <QGroupBox>
 #include <QVBoxLayout>
-#include <QScrollArea>
 #include <QHBoxLayout>
 
 // 与 MainWindow 顶栏高度一致：主窗口的页面堆栈铺满整块主区，顶栏以浮层
@@ -20,36 +18,26 @@ StoragePage::StoragePage(QWidget *parent)
     outerLayout->setContentsMargins(0, kTopbarInset, 0, 0);
     outerLayout->setSpacing(0);
 
-    // ── 主体内容（可滚动） ──
-    auto *scroll = new QScrollArea(this);
-    scroll->setWidgetResizable(true);
-    // 显式开启横向滚动条：widgetResizable(true) 下默认横向策略是 Ignored，
-    // 溢出内容会被静默裁掉而不出现滚动条
-scroll->setHorizontalScrollBarPolicy(Qt::ScrollBarAsNeeded);
-    scroll->setFrameShape(QFrame::NoFrame);
+    // ── 主体内容 ──
+    //
+    // 这里不再套 QScrollArea：整页只剩设备树一块，树自己会滚。
+    // 外层再放一个滚动区，树拿到的是内容高度而不是视口高度，
+    // 列宽自适应和横向滚动条都会变得不可控。
+    //
+    // 下方原先还嵌了一整块「挂载管理」（MountPage），设备树被挤掉一半高度，
+    // 而挂载信息在设备树的列和右键菜单里已经有了，独立那份留在导航的「文件挂载」。
+    auto *body = new QWidget();
+    auto *bodyLayout = new QVBoxLayout(body);
+    bodyLayout->setContentsMargins(16, 16, 16, 16);
+    bodyLayout->setSpacing(12);
 
-    auto *container = new QWidget();
-    auto *layout = new QVBoxLayout(container);
-    layout->setContentsMargins(16, 16, 16, 16);
-    layout->setSpacing(12);
-
-    // 存储设备管理
     auto *deviceGroup = new QGroupBox("存储设备管理");
     auto *deviceLayout = new QVBoxLayout(deviceGroup);
     m_devicePage = new StorageDevicePage(deviceGroup);
     deviceLayout->addWidget(m_devicePage);
-    layout->addWidget(deviceGroup);
+    bodyLayout->addWidget(deviceGroup, 1);
 
-    // 挂载管理
-    auto *mountGroup = new QGroupBox("挂载管理");
-    auto *mountLayout = new QVBoxLayout(mountGroup);
-    m_mountPage = new MountPage(mountGroup);
-    mountLayout->addWidget(m_mountPage);
-    layout->addWidget(mountGroup);
-
-    layout->addStretch();
-    scroll->setWidget(container);
-    outerLayout->addWidget(scroll, 1);
+    outerLayout->addWidget(body, 1);
 
     // ── 底部全局状态栏（常驻） ──
     m_statusBar = new QWidget();
