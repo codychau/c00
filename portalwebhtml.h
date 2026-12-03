@@ -79,6 +79,11 @@ inline const char *kHtml = R"HTML(<!doctype html>
         display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden}
   .meta2{font-size:11.5px;color:var(--muted);font-variant-numeric:tabular-nums;
          white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+  /* 卡片上把「打开」用的地址也写出来 —— 网页版原先只有按钮里带着它，
+     所以改了 portal.toml 的 url，页面上那行只有 process·binds（内核里的绑定
+     地址），看不到自己改的东西生效没有。桌面版一直有这一行（portalpage.cpp）。 */
+  .addr{font-size:11.5px;color:var(--text);opacity:.78;font-variant-numeric:tabular-nums;
+        white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
   .row{display:flex;align-items:center;gap:10px;margin-top:auto}
   .status{display:flex;align-items:center;gap:7px;font-size:12px;color:var(--muted);white-space:nowrap}
   .dot{width:8px;height:8px;border-radius:50%;background:var(--offline)}
@@ -379,6 +384,7 @@ function serviceCard(c){
     '</div>' +
     '<div class="desc" title="' + esc(desc) + '">' + esc(desc) + '</div>' +
     '<div class="meta2" title="' + esc(meta) + '">' + esc(meta) + '</div>' +
+    (c.url ? '<div class="addr" title="' + esc(c.url) + '">' + esc(c.url) + '</div>' : '') +
     '<div class="row">' +
       '<span class="status"><i class="dot ' + dotCls + '"></i>' + stateTxt + '</span>' +
       '<span class="acts"><button class="ghost" data-copy="' + esc(url) + '">复制</button>' + open + '</span>' +
