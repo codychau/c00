@@ -10,7 +10,9 @@
 #include <QGroupBox>
 #include <QCheckBox>
 #include <QComboBox>
+#include <QStandardItemModel>
 #include <QLineEdit>
+#include <QRandomGenerator>
 #include <QSpinBox>
 #include <QLabel>
 #include <QPushButton>
@@ -73,6 +75,55 @@ static Nas::Engine engineFromIndex(int i)
     default: return Nas::Engine::Mdadm;
     }
 }
+
+// 标签页的高度只看**当前页**，不取各页最大值。
+// QTabWidget 的 sizeHint / minimumSizeHint 取的是「最宽那页」：mergerfs 那页要
+// 625，共享页只要 262，于是两页被撑成一样高。多出来的高度要分给页内能吃富余的
+// 控件 —— 竖直策略是 Preferred 的告警标签就是那个出口（实测被拉到 242px，正文
+// 只占最上面一行），看起来就是「行有的很高、有的正常」、② 导出按钮被挤到整页
+// 最底下、中间一片空白。而且页高随引擎变：在 RAID 页切到 mergerfs，共享页跟着
+// 长高，用户没碰共享页也中招。
+// 这里把两个量都改成按当前页算，切页后标签页高度跟着这一页的内容走。
+// 宽度仍取各页最大值：横条按设计是关着的，页宽小于最宽那页时右边直接裁。
+class PageSizedTabWidget : public QTabWidget
+{
+public:
+    using QTabWidget::QTabWidget;
+
+    QSize sizeHint() const override        { return forCurrentPage(false); }
+    QSize minimumSizeHint() const override { return forCurrentPage(true); }
+
+    // 把高度**钉死**到「当前页 sizeHint + 标签条与边框」。光改 sizeHint 不够：
+    // 标签页内部的 QStackedLayout 的 minimumSize 是**各页（包括藏着的页）**的最大值
+    // —— mergerfs 那页要 625，共享页只要 262，布局于是把标签页钉在 625 以上，
+    // 共享页被拉满整块，② 按钮跟着页底走。setFixedHeight 写的是显式 min_size，
+    // 布局量最小值时用的就是它，压得住内部布局那条最小高度。
+    void syncToCurrentPage()
+    {
+        QWidget *cur = currentWidget();
+        if (!cur) return;
+        setFixedHeight(chrome() + cur->sizeHint().height());
+    }
+
+private:
+    // 标签条加边框占的高度，用 Qt 自己的算法算（整排标签页的 sizeHint 减去
+    // 最宽那页的 sizeHint），不写死像素数 —— 换样式这两个数都会变。
+    int chrome() const
+    {
+        int widest = 0;
+        for (int i = 0; i < count(); ++i)
+            widest = qMax(widest, widget(i)->sizeHint().height());
+        return QTabWidget::sizeHint().height() - widest;
+    }
+
+    QSize forCurrentPage(bool minimum) const
+    {
+        QWidget *cur = currentWidget();
+        const QSize page = cur ? (minimum ? cur->minimumSizeHint() : cur->sizeHint())
+                               : QSize(0, 0);
+        return QSize(QTabWidget::sizeHint().width(), chrome() + page.height());
+    }
+};
 
 // 策略下拉的下标 → MergerPolicy。与 engineFromIndex 同一套理由：三处要用
 // （组 Plan、生成 mergerfs argv、状态栏那句后果），各写一遍三元迟早会写成
@@ -316,7 +367,7 @@ NasPage::NasPage(QWidget *parent)
     //
     // 标签页自己就是分组，不再另套 QGroupBox：外面那层框的标题和第一个
     // 标签同名，同一个词在相邻两级重复一次是噪声而不是信息。
-    m_tabs = new QTabWidget();
+    m_tabs = new PageSizedTabWidget();
     // 按内容高度，不吸收页面多余空间。否则它会吃掉画板下方的全部富余
     // 高度，把画板顶到中间，看起来就是机箱上方一大片空白。
     //
@@ -324,6 +375,8 @@ NasPage::NasPage(QWidget *parent)
     // 富余时照样把标签页拉高（实测拉到 651，内容只要 253），多出来的高度
     // 会被摊给页内控件，一行提示文字能被撑到几百像素。画板那边踩过同一个
     // 坑，结论一样 —— 得同时把 maximumHeight 收到 sizeHint。
+    // 这里用 PageSizedTabWidget 按当前页给高度，比钉 maximumHeight 稳：
+    // 钉死的数在切页、在显隐变化之后一律是过期的。
     m_tabs->setSizePolicy(QSizePolicy::Preferred, QSizePolicy::Fixed);
     m_svcTab = new QWidget();
     auto *outer = new QVBoxLayout(m_svcTab);
@@ -353,12 +406,14 @@ NasPage::NasPage(QWidget *parent)
     // 横向滚动条已经关掉了，多出来的部分就是右边被裁，看起来像"内容自己
     // 横向撑开了、又不给滚"。放到下一行之后它能用满整行宽度（989 视口下
     // 一句话正好放得下），再窄才折行。
-    // 竖直策略留 Preferred 而不是 Fixed：折行后的高度得由 heightForWidth 算，
-    // 钉死高度会把第二行裁掉。富余高度不会被它吸走 —— 带 ExpandFlag 的
-    // 控件才吸，Preferred 不吸（当初被撑到 297px 是另一回事，见上面）。
+    // 竖直策略钉成 Fixed。原来写的是 Preferred，注释里那句「Preferred 不吸
+    // 富余高度」是错的 —— 布局分富余空间时，Preferred 项照样分（页内没有
+    // stretch、没有 Expanding 项时，它就是最高的那个出口）：实测共享页的告警
+    // 标签被拉到 242px，正文只占最上面一行。Fixed + wordwrap 的高度由
+    // heightForWidth 按实际宽度算，需要两行就两行，不会多留空白。
     m_modeHint = new QLabel();
     m_modeHint->setWordWrap(true);
-    m_modeHint->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Preferred);
+    m_modeHint->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
     m_modeHint->setProperty("role", "mute");
     outer->addWidget(m_modeHint);
 
@@ -371,6 +426,10 @@ NasPage::NasPage(QWidget *parent)
     form->setContentsMargins(0, 0, 0, 0);
     m_volName = new QLineEdit();
     m_volName->setPlaceholderText("nas-data（创建时要手输核对）");
+    auto *step2 = new QLabel(QString::fromUtf8("② 卷名与写入策略：给这卷起个名，选新文件落到哪块盘"));
+    step2->setWordWrap(true);
+    step2->setStyleSheet("font-weight:bold;");
+    m_arrayForm->addRow(QString(), step2);
     m_arrayForm->addRow("名称", m_volName);
     // 副本目录名是由卷名推的，所以名字一改，镜像格与共享路径就得跟着重算。
     // 少了这条，"先点分区、后填名字"这个最常见的顺序会让两条路径标签一直停在
@@ -419,7 +478,10 @@ NasPage::NasPage(QWidget *parent)
     m_membersWarn = new QLabel();
     m_membersWarn->setObjectName("membersWarn");
     m_membersWarn->setWordWrap(true);
-    m_membersWarn->setTextFormat(Qt::RichText);
+    // 纯文本：nasmodel 那两条成员告警本来就是纯文字，没有标签可解。富文本标签的
+    // minimumSizeHint 是文档在最小宽度下排出来的高度（两行起跳），布局照这个预留，
+    // 于是"只需要一行"的红字底下多出一行空白 —— 页高取各标签页最大值，这一页
+    // 高了，别的页下面就多一片空白。同 m_smbWarn 那条是同一个坑。
     m_membersWarn->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
     m_membersWarn->setProperty("role", "bad");
     m_membersWarn->setVisible(false);
@@ -491,6 +553,9 @@ NasPage::NasPage(QWidget *parent)
     m_smbPath = new QLineEdit();
     m_smbPath->setPlaceholderText("选分区后自动填它的挂载点");
     m_smbPath->setToolTip("被共享的目录。只能绝对路径；命中系统/家目录挂载点会红字警告。");
+    // 沿用已有卷时这一格是只读的、值是检测来的 —— tooltip 要跟着换，基准文案存下来
+    // 才还原得回去（与「创建并挂载」的 baseTip 同一套做法）。
+    m_smbPath->setProperty("baseTip", m_smbPath->toolTip());
     sform->addRow("共享路径", m_smbPath);
 
     m_smbAuth = new QComboBox();
@@ -520,7 +585,7 @@ NasPage::NasPage(QWidget *parent)
     // 并成哪个目录。写入策略那一行在阵列表单里（与条带粒度同层、按引擎显隐）。
     m_mergerBox = buildMergerBox();
     m_mergerBox->setSizePolicy(QSizePolicy::Preferred, QSizePolicy::Fixed);
-    arrayV->addWidget(m_mergerBox);
+    arrayV->insertWidget(0, m_mergerBox);   // ① 选分区在最上，② 名称/策略其次，③ 挂载在 fsBox
     m_mergerBox->setVisible(false);
 
     // 软件镜像（自研 RAID1）的参数：两份目录、读哪一份、同步状态、定时器。
@@ -535,7 +600,13 @@ NasPage::NasPage(QWidget *parent)
 
     m_smbWarn = new QLabel();
     m_smbWarn->setWordWrap(true);
-    m_smbWarn->setTextFormat(Qt::RichText);
+    // 纯文本，不是富文本 —— 这一句是**为高度写的**。富文本标签的 minimumSizeHint
+    // 取的是文档在最小宽度下排出来的高度：实测 976px 宽、只需要一行话的红字，
+    // 标签照样占 36px（两行），共享页被多出来的那行空白顶高 18px，整排标签页
+    // 跟着变高（页高取各页最大值，共享页最高，RAID 页下面就是一片空白）。
+    // 纯文本的 minimumSizeHint 就是一行高，折行照旧由 wordwrap 按实际宽度算。
+    // 行内 <b> 也一并撤掉：role="bad" 把整行都上红加粗，行内再加粗没有信息增量。
+    m_smbWarn->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
     outer->addWidget(m_smbWarn);
 
     // 「装包补不了的」前置条件：configfs 没挂、内核里没有 target 模块、
@@ -550,6 +621,41 @@ NasPage::NasPage(QWidget *parent)
     outer->addWidget(m_blockNote);
 
     m_smbBox->setVisible(false);   // 初始 0 个成员，只显示 iSCSI
+
+    // ── 「文件共享服务」页自己的动作行：② 导出 / 撤销导出 ──
+    // 它们只作用于这一页上的那套参数（IQN / 监听地址 / 共享名 / 共享路径），
+    // 摆到页底跨标签页共用的那一行，就会在「RAID 带区卷」「扩展服务」页上
+    // 照常亮着 —— 那两页的参数框是藏着的，点下去读的是用户看不见的那一套值。
+    // 出口两个（iSCSI / SMB）仍走同一个「②」按钮（文案随选中的出口变，
+    // 见 syncExportMode）；mergerfs 的「挂载合并目录」在「RAID 带区卷」页里，
+    // 跟着它自己的参数走，不占这一行。
+    m_exportBtn = new QPushButton("② 导出 iSCSI");
+    m_exportBtn->setEnabled(false);
+    connect(m_exportBtn, &QPushButton::clicked, this, &NasPage::onExportClicked);
+    m_teardownBtn = new QPushButton("撤销导出");
+    m_teardownBtn->setEnabled(false);
+    connect(m_teardownBtn, &QPushButton::clicked, this, &NasPage::teardownIscsi);
+    // 给"导出后发现没密码、当时点了稍后"的人留的入口。可见性由 syncExportMode 管。
+    m_smbPassBtn = new QPushButton("设 Samba 密码…");
+    m_smbPassBtn->setToolTip("给映射用户设一个 Samba 密码：别的电脑打开共享时用它登录。");
+    connect(m_smbPassBtn, &QPushButton::clicked, this, [this]() {
+        const QString user = m_smbUser->text().trimmed();
+        if (user.isEmpty()) { setStatus("先填映射用户", true); return; }
+        askSambaPassword(user);
+    });
+    auto *svcBtnRow = new QHBoxLayout();
+    svcBtnRow->setContentsMargins(0, 0, 0, 0);
+    svcBtnRow->addStretch(1);
+    svcBtnRow->addWidget(m_exportBtn);
+    svcBtnRow->addWidget(m_teardownBtn);
+    svcBtnRow->addWidget(m_smbPassBtn);
+    outer->addLayout(svcBtnRow);
+
+    // 页内富余高度的去处。竖直策略钉成 Fixed 只保证「控件不会被拉长」，富余
+    // 空间本身还得有个落点 —— 没有这一条，布局会把它摊给能长的那几项（本页
+    // 曾经摊给告警标签，实测 242px 一行）。有了这一条，标签页万一比本页内容
+    // 高，空白一律沉在按钮行下面，按钮紧跟在参数后面，不会被挤到整页最底。
+    outer->addStretch(1);
 
     // ── 「RAID 带区卷」标签：盘怎么拼 ──
     // 放在「文件共享服务」左边：先拼卷，再把卷交出去 —— 顺序跟实际做事一致。
@@ -566,19 +672,41 @@ NasPage::NasPage(QWidget *parent)
     raidV->addWidget(m_raidHint);
     raidV->addWidget(m_arrayBox);
     raidV->addWidget(m_fsBox);
+
+    // ① 创建阵列 挂在这一页里，和它要用的参数（名称 / 条带粒度 / 写入策略 /
+    // 两份目录）同页。它原先住在页底那条跨标签页共用的按钮行里，于是"共享页
+    // 不该有创建"这件事只能靠 currentChanged 去藏按钮：切到「文件共享服务」页
+    // ① 被藏掉，用户在这一页找不到创建阵列的地方，而② 一直亮着 —— 两页的动作
+    // 互相牵制。QTabWidget 自己会藏掉非当前页，按钮放进各自页之后，那段按页
+    // 显隐的逻辑整段就不需要了（原来的 syncCreateBtnForTab 已删）。
+    m_createBtn = new QPushButton("① 创建阵列");
+    // 这句话按引擎不同该不一样：mdadm 会格式化成员分区，mergerfs/镜像只建目录。
+    // 统一成中性的一句，具体后果在点下去之后的确认框里逐条写。
+    m_createBtn->setToolTip("按当前引擎创建；点下去会先列出要执行的步骤，确认后才动手");
+    connect(m_createBtn, &QPushButton::clicked, this, &NasPage::createArray);
+    auto *raidBtnRow = new QHBoxLayout();
+    raidBtnRow->setContentsMargins(0, 0, 0, 0);
+    raidBtnRow->addStretch(1);
+    raidBtnRow->addWidget(m_createBtn);
+    raidV->addLayout(raidBtnRow);
+
     raidV->addStretch(1);
 
     m_tabs->addTab(m_raidTab, "RAID 带区卷");
     m_tabs->addTab(m_svcTab, "文件共享服务");
     m_tabs->addTab(buildExtensionsTab(), "扩展服务");
-    // 收口高度：maximumHeight 默认是 QWIDGETSIZE_MAX，光设 Fixed 策略挡不住
-    // 布局拉伸（实测标签页被拉到 651 而内容只要 253，多出来的高度摊给页内
-    // 控件，一行提示文字被撑成几百像素）。画板那边踩过同一个坑。
-    //
-    // 不设高度上限：标签页取最宽那页的高度（扩展服务页比导出页高），
+    // 切页 = 换"当前页"，PageSizedTabWidget 给的高度跟着变，得通知布局重量。
+    connect(m_tabs, &QTabWidget::currentChanged, this, [this](int){ syncTabHeight(); });
+    // 高度由 PageSizedTabWidget 按当前页给（见它的注释）。这里不钉 maximumHeight：
+    // 钉一个数是过期的 —— 引擎一切换、显隐一变，最宽那页就换了。
     layout->addWidget(m_tabs);
 
-    // ── 按钮行 ──
+    // ── 页底行：状态栏 + 刷新 ──
+    // 页底只留整页共用的两样。① 创建阵列 在「RAID 带区卷」页里，② 导出 /
+    // 撤销导出 在「文件共享服务」页里：它们各自只作用于本页那套参数，而跨标签页
+    // 共用一条按钮行就要写"在哪一页把哪个按钮藏掉"，藏掉的偏偏正是用户在
+    // 那一页要做的动作（共享页里找不到「① 创建」就是这么来的）。
+    // 刷新重读 lsblk 与环境，是整页的事，留在页底。
     auto *btnRow = new QHBoxLayout();
     m_status = new QLabel("就绪");
     m_status->setProperty("role", "mute");
@@ -592,8 +720,6 @@ NasPage::NasPage(QWidget *parent)
     m_status->installEventFilter(this);   // 它的宽度一变就重算省略
     btnRow->addWidget(m_status, 1);
 
-    m_createBtn = new QPushButton("① 创建阵列");
-    m_createBtn->setToolTip("会格式化成员分区上的数据，需要逐条确认");
     // 模式互斥切换：只刷新显隐与警告，不重算成员。
     // 用 buttonToggled 而不是 idClicked —— 实测程序化 setChecked 时
     // idClicked 一次都不发（toggled=1、buttonToggled=2 才有）。之前自动切
@@ -610,20 +736,6 @@ NasPage::NasPage(QWidget *parent)
     connect(m_smbName, &QLineEdit::textChanged, this, &NasPage::refreshSmbWarning);
     connect(m_smbUser, &QLineEdit::textChanged, this, &NasPage::refreshSmbWarning);
     connect(m_smbWrite, &QCheckBox::toggled, this, &NasPage::refreshSmbWarning);
-    connect(m_createBtn, &QPushButton::clicked, this, &NasPage::createArray);
-    btnRow->addWidget(m_createBtn);
-
-    m_exportBtn = new QPushButton("② 导出 iSCSI");
-    m_exportBtn->setEnabled(false);
-    connect(m_exportBtn, &QPushButton::clicked, this, &NasPage::onExportClicked);
-    btnRow->addWidget(m_exportBtn);
-    // 出口两个（iSCSI / SMB）都走同一个「②」按钮（文案随选中的出口变）；
-    // mergerfs 的「挂载合并目录」在「RAID 带区卷」页里，不占这一行。
-
-    m_teardownBtn = new QPushButton("撤销导出");
-    m_teardownBtn->setEnabled(false);
-    connect(m_teardownBtn, &QPushButton::clicked, this, &NasPage::teardownIscsi);
-    btnRow->addWidget(m_teardownBtn);
 
     m_refreshBtn = new QPushButton("刷新");
     connect(m_refreshBtn, &QPushButton::clicked, this, &NasPage::refresh);
@@ -638,6 +750,8 @@ NasPage::NasPage(QWidget *parent)
     // 名称只有非空才允许创建，所以每次按键都要重算
     connect(m_volName, &QLineEdit::textChanged, this, [this](const QString &){ updateSummary(); });
 
+    connect(&m_ctl, &NasController::stepStarted, this,
+            [this](int, const QString &describe) { m_runStepDescribe = describe; });
     connect(&m_ctl, &NasController::stepFinished, this, &NasPage::showStepLog);
     connect(&m_ctl, &NasController::allFinished, this, &NasPage::onAllFinished);
 
@@ -647,6 +761,15 @@ NasPage::NasPage(QWidget *parent)
 
 void NasPage::onEngineChanged(int index)
 {
+    // mdadm 那一项在"选中了合并卷成员"时是禁用的；下拉框的 view 会挡住点击，
+    // 但程序性 setCurrentIndex 不看 item 的 enabled 标志，这里兜一次。
+    if (index == 0 && !mdadmAllowedForSelection()) {
+        m_engine->setCurrentIndex(1);
+        setStatus(QString::fromUtf8("这些分区已经在合并卷里：mdadm 会抹掉它们。"
+                                    "可以继续用 mergerfs 扩容，或改用 nasrs 镜像复制到别的盘。"),
+                  true);
+        return;
+    }
     const Nas::Engine e = engineFromIndex(index);
     m_board->setEngine(e);
     // 换引擎 = 换"能不能用"的判据，必须重新判定，
@@ -686,11 +809,15 @@ void NasPage::refreshBlockNote()
 {
     if (!m_blockNote) return;
     const QStringList b = nonPackageBlockers();
-    if (b.isEmpty()) { m_blockNote->setVisible(false); return; }
+    if (b.isEmpty()) { m_blockNote->setVisible(false); syncTabHeight(); return; }
+    // 一条一行话、用「·」连着写，不用 \n：纯文本标签里有 \n 时 minimumSizeHint
+    // 是整句话的宽度（本页 m_status 那段就是为这个写的），会把整页最小宽度顶爆，
+    // 而这页的横条按设计是关着的。折行交给 wordwrap 按实际宽度做。
     m_blockNote->setText(QString::fromUtf8
-        ("下面这几项一键安装管不了（不是缺软件包），用到 iSCSI 导出前得先处理：\n· ")
-        + b.join("\n· "));
+        ("下面这几项一键安装管不了（不是缺软件包），用到 iSCSI 导出前得先处理： · ")
+        + b.join(QString::fromUtf8(" · ")));
     m_blockNote->setVisible(true);
+    syncTabHeight();
 }
 
 // 把"环境探测结果"翻译成界面上的两处提示：右上角的缺失标签 + 页顶通栏按钮。
@@ -884,7 +1011,10 @@ void NasPage::refreshArrayMarks()
     for (const NasBoardWidget::Disk &d : m_disks)
         if (!d.mountpoint.isEmpty()) mountPoints << d.mountpoint;
 
-    const QVector<Nas::ExistingArray> arrays = m_ctl.existingArrays(mountPoints);
+    // 缓存下来：共享页要拿它认"这批分区已经挂在哪儿"（adoptedMergerMount）。
+    // 这里扫一次（读 /proc/<pid>/cmdline 与 /proc/mdstat），共享页再扫一次就是
+    // 在同一次刷新里翻两遍 /proc —— 两次的结果会因为进程起止而不一致。
+    m_arrays = m_ctl.existingArrays(mountPoints);
 
     // 同色 = 同一个阵列。黄色排第一（最常见的是"我做过了，忘了"），
     // 刻意不用主色青（那是"本次选中的成员"描边）也不用红（那是故障）。
@@ -894,7 +1024,7 @@ void NasPage::refreshArrayMarks()
     QHash<QString, NasBoardWidget::SlotMark> marks;
     QStringList legend;
     int colorIdx = 0;
-    for (const Nas::ExistingArray &a : arrays) {
+    for (const Nas::ExistingArray &a : m_arrays) {
         const QColor col = palette[colorIdx % paletteN];
         QStringList labels;
         for (const QString &m : a.members) {
@@ -948,9 +1078,22 @@ void NasPage::restoreMirrorFromMeta()
         // 主、副都要在面板上有盘位，才谈得上"自动选上"；只有一端、或同一块盘，
         // 回填出来的成员是假的，不如不填。
         QString pdev, sdev;
+        QVector<QString> mergeDevs;
         for (const NasBoardWidget::Disk &d : m_disks) {
             if (d.mountpoint == a.primaryMount)   pdev = d.device;
             else if (d.mountpoint == a.secondaryMount) sdev = d.device;
+        }
+        // 主副本 = 合并卷的挂载点（整个合并目录当主副本）：回填成那套卷的
+        // 全部成员盘。那套卷的挂载点不是分区挂载点，上面那轮找不到它。
+        if (pdev.isEmpty()) {
+            for (const Nas::ExistingArray &mg : m_arrays) {
+                if (mg.engine != Nas::Engine::MergerFs || mg.name != a.primaryMount) continue;
+                for (const QString &mp : mg.members) {
+                    const QString d = deviceForMountPoint(mp);
+                    if (!d.isEmpty() && !mergeDevs.contains(d)) mergeDevs << d;
+                }
+            }
+            if (!mergeDevs.isEmpty()) pdev = mergeDevs.first();
         }
         if (pdev.isEmpty() || sdev.isEmpty() || pdev == sdev) continue;
 
@@ -961,13 +1104,86 @@ void NasPage::restoreMirrorFromMeta()
         m_mirrorDeleteExtras->setChecked(a.deleteExtras);
         m_mirrorAuto->setChecked(a.autoSync);
 
-        const QVector<QString> members{ pdev, sdev };   // 主 → 副，顺序即成员序号
+        QVector<QString> members = mergeDevs;           // 主 → 副，顺序即成员序号
+        if (members.isEmpty()) members << pdev;
+        if (!members.contains(sdev)) members << sdev;
         m_board->setMembers(members);
         updateSummary();
         syncExportMode(members.size());
-        setStatus(QString::fromUtf8("已自动载入镜像「%1」：主 %2 / 副 %3").arg(a.name, pdev, sdev));
+        setStatus(QString::fromUtf8("已自动载入镜像「%1」：主 %2 / 副 %3").arg(
+            a.name,
+            mergeDevs.isEmpty() ? pdev : QString::fromUtf8("%1（合并卷）").arg(a.primaryMount),
+            sdev));
         return;   // 底部 RAID 页是单份视图，一次只回填一份
     }
+}
+
+QString NasPage::deviceForMountPoint(const QString &mountPoint) const
+{
+    if (mountPoint.isEmpty()) return QString();
+    for (const NasBoardWidget::Disk &d : m_disks)
+        if (!d.mountpoint.isEmpty() && d.mountpoint == mountPoint) return d.device;
+    return QString();
+}
+
+// 点到的分区属于某个现存的合并卷/镜像 → 把那一套整组选上，并把引擎切过去。
+//
+// 为什么要有这一条：盘位上那条彩线只说明了"这块盘已经有主"，但用户点它的时候
+// 想的是"接着调这套卷"。只选这一块，程序就会拿它单干（mergerfs 缺 source、
+// 镜像缺另一半），而下拉框还停在上一个引擎 —— 用户得自己一块一块点回来、
+// 再自己找是哪个引擎。这一步就是把这个来回省掉。
+//
+// mdadm 阵列不在这条里：它的成员在 judge 里是"已是 RAID 成员、不可选"，
+// 把它们塞进选择只会让创建按钮看起来能做一件会毁阵列的事。
+bool NasPage::selectExistingArrayFor(const QString &device)
+{
+    for (const Nas::ExistingArray &a : m_arrays) {
+        if (a.engine == Nas::Engine::Mdadm) continue;
+        bool hit = false;
+        for (const QString &mp : a.members)
+            if (deviceForMountPoint(mp) == device) { hit = true; break; }
+        if (!hit) continue;
+
+        // 必须先拷一份：下面 setCurrentIndex 会触发 refresh() → refreshArrayMarks()，
+        // 而它整份重写 m_arrays —— 引用 a 在那之后就悬空了（实测崩在 QString::arg）。
+        const Nas::ExistingArray arr = a;
+        QVector<QString> sel = m_board->members();
+        QStringList added;
+        for (const QString &mp : arr.members) {
+            const QString dev = deviceForMountPoint(mp);
+            if (dev.isEmpty() || sel.contains(dev)) continue;   // 面板上没有这块盘 / 已选
+            sel.append(dev);
+            added << dev;
+        }
+        const int want = (arr.engine == Nas::Engine::MergerFs) ? 1 : 2;
+        if (m_engine->currentIndex() != want) m_engine->setCurrentIndex(want);
+        m_board->setMembers(sel);
+        updateSummary();
+        syncExportMode(sel.size());
+        setStatus(added.isEmpty()
+            ? QString::fromUtf8("%1 属于 %2，这一套已经全在选择里").arg(device, arr.note)
+            : QString::fromUtf8("%1 属于 %2：已把 %3 一起选上").arg(
+                  device, arr.note, added.join(QString::fromUtf8("、"))));
+        return true;
+    }
+    return false;
+}
+
+// 选中的分区里只要有一个属于现存的 mergerfs 卷，mdadm 就不能选：
+// mdadm --create 会写 superblock、抹掉这些分区上的文件系统 —— 而它们正被
+// 那个合并目录当着 source 用。可选的只有 mergerfs（扩容）与 nasrs 镜像
+// （把合并出来的目录复制到别的盘）。
+bool NasPage::mdadmAllowedForSelection() const
+{
+    const QVector<QString> sel = m_board->members();
+    for (const Nas::ExistingArray &a : m_arrays) {
+        if (a.engine != Nas::Engine::MergerFs) continue;
+        for (const QString &mp : a.members) {
+            const QString dev = deviceForMountPoint(mp);
+            if (!dev.isEmpty() && sel.contains(dev)) return false;
+        }
+    }
+    return true;
 }
 
 void NasPage::onSlotClicked(const QString &device, int slotIndex)
@@ -995,6 +1211,9 @@ void NasPage::onSlotClicked(const QString &device, int slotIndex)
         return;
     }
 
+    // 点中的是已入卷的分区：先按"整套选中"处理（见 selectExistingArrayFor）
+    if (selectExistingArrayFor(device)) return;
+
     m.append(device);
     m_board->setMembers(m);
     updateSummary();
@@ -1008,9 +1227,20 @@ void NasPage::setMemberDevicesForTest(const QVector<QString> &devices)
     updateSummary();
     syncExportMode(devices.size());
 }
+
+void NasPage::setVolumeNameForTest(const QString &name)
+{
+    m_volName->setText(name);
+    updateSummary();
+    syncExportMode(m_board->members().size());
+}
 void NasPage::onSlotRejected(const QString &device, int slotIndex, const QString &why)
 {
     Q_UNUSED(slotIndex)
+    // 已入卷的分区在别的引擎下会被判"不可选"（例如 mdadm 眼里的已挂载分区）。
+    // 这时点它不该只回一句拒绝 —— 用户的意图是"接着调这一套"，先试试把那套
+    // 整组选中并把引擎切过去。
+    if (selectExistingArrayFor(device)) return;
     setStatus(QString("%1 不可用：%2").arg(device, why), true);
 }
 
@@ -1024,8 +1254,45 @@ Nas::Plan NasPage::currentPlan() const
 
     // members() 是有序的：下标即条带序号，绝不能在这里排序或去重
     const QVector<QString> chosen = m_board->members();
+
+    // 镜像有一个特殊组合：选中的是某个 mergerfs 卷的**全部**成员，另外还有
+    // 卷外的盘。这时那个合并卷在镜像里算**一个**成员 —— 主副本 = 合并挂载点
+    // 本身（A+B 的合并内容整份同步到 C），而不是某一成员的挂载点。
+    // 折叠之后成员数才是 2（一主一备）；不折叠的话 A+B+C 会被当成 3 个成员，
+    // 创建按钮永远点不亮 —— 用户看到的"要么扩容、要么镜像"就断在镜像这头。
+    QString mergePrimary;         // 合并卷挂载点；空 = 这次不折叠
+    QString mergeRep;             // 代表盘（成员数/同盘判定用它，仍必须是 /dev/x）
+    QSet<QString> mergedDevs;
+    if (plan.engine == Nas::Engine::MirrorRs) {
+        for (const Nas::ExistingArray &a : m_arrays) {
+            if (a.engine != Nas::Engine::MergerFs || a.members.size() < 2) continue;
+            QVector<QString> devs;
+            bool all = true;
+            for (const QString &mp : a.members) {
+                const QString d = deviceForMountPoint(mp);
+                if (d.isEmpty()) { all = false; break; }
+                devs << d;
+            }
+            if (!all) continue;
+            for (const QString &d : devs)
+                if (!chosen.contains(d)) { all = false; break; }
+            if (!all) continue;
+            // 卷外还得有盘，否则折叠完只剩一个成员（1 个没有副本）
+            bool extra = false;
+            for (const QString &d : chosen)
+                if (!devs.contains(d)) { extra = true; break; }
+            if (!extra) continue;
+            mergePrimary = a.name;
+            mergeRep = devs.first();
+            for (const QString &d : devs) mergedDevs.insert(d);
+            break;   // 一次只折叠一套
+        }
+    }
+
     for (const QString &dev : chosen) {
         if (dev.isEmpty()) continue;
+        if (!mergedDevs.isEmpty() && mergedDevs.contains(dev) && dev != mergeRep)
+            continue;   // 其余成员并进代表那一条
         Nas::Member m;
         m.device = dev;
         for (const NasBoardWidget::Disk &d : m_disks) {
@@ -1043,10 +1310,13 @@ Nas::Plan NasPage::currentPlan() const
         } else if (plan.engine == Nas::Engine::MirrorRs) {
             // 镜像目录同样落在挂载点里，由模型层拼（它顺手处理了卷名清洗与
             // "挂载点为空就返回空串"）。这里不自己拼字符串：拼法有两份，
-            // 迟早和创建/同步那两处对不上，而对不上的表现是"同步的是另一个目录"。
+            // 迟早和创建/同步那几处对不上，而对不上的表现是"同步的是另一个目录"。
             m.kind = Nas::MemberKind::MirrorDir;
-            for (const NasBoardWidget::Disk &d : m_disks)
-                if (d.device == dev) m.filePath = Nas::mirrorDirPath(d.mountpoint, plan.volumeName);
+            if (!mergePrimary.isEmpty() && dev == mergeRep)
+                m.filePath = mergePrimary;   // 整个合并目录当主副本
+            else
+                for (const NasBoardWidget::Disk &d : m_disks)
+                    if (d.device == dev) m.filePath = Nas::mirrorDirPath(d.mountpoint, plan.volumeName);
         } else {
             m.kind = Nas::MemberKind::Partition;
         }
@@ -1122,10 +1392,7 @@ void NasPage::syncExportMode(int memberCount)
             "镜像引擎：出口只有 SMB —— 它给的是目录，不是块设备。"
             "两份目录与「访问哪一份」在「RAID 带区卷」页"));
     else if (merger)
-        m_modeHint->setText(QString::fromUtf8(
-            "mergerfs 给的是一个合并目录，出口是 SMB（没有块设备可导 iSCSI）。"
-            "source、写入策略与挂载在「RAID 带区卷」页；"
-            "可用容量 = 各分区空闲之和，没有条带也没有冗余。"));
+        m_modeHint->setText(QString());   // merger 不需要这段长解释，留着会把下面控件挤走
     else if (memberCount == 0)
         m_modeHint->setText("先在上方点选分区：1 个可走 SMB，≥2 个可做 mdadm RAID（iSCSI）；"
                             "拼阵列与镜像的设置都在「RAID 带区卷」页");
@@ -1135,6 +1402,9 @@ void NasPage::syncExportMode(int memberCount)
         m_modeHint->setText(QString("已选 %1 个分区：mdadm 走 iSCSI；要并成一个目录就换 mergerfs"
                                     "（设置都在「RAID 带区卷」页）")
                                 .arg(memberCount));
+
+    // 文本为空时整行收掉，别在页面上留一条空白（merger 分支就是空文本）。
+    m_modeHint->setVisible(!m_modeHint->text().isEmpty());
 
     // 出口显隐 + 按钮文案
     const bool smb = m_modeSmb->isChecked();
@@ -1164,9 +1434,19 @@ void NasPage::syncExportMode(int memberCount)
     // 那两个出口连 IQN 都没有。缺什么（Samba 没装、目录不存在、IQN 非法）
     // 由各自的出口给出具体错误，比把按钮一直灰着说得更清楚。
     m_exportBtn->setEnabled(memberCount >= 1);
+    // 「设 Samba 密码」只有"需账号密码"的 SMB 共享才有这回事：匿名共享没有账号可设。
+    if (m_smbPassBtn)
+        m_smbPassBtn->setVisible(smb
+            && Nas::SmbAuth(m_smbAuth->currentData().toInt()) == Nas::SmbAuth::Password);
 
     // SMB 表单预填：只在没被用户改过时填默认值，别覆盖用户输入
-    if (smb && !mirror) {
+    //
+    // mergerfs 且 ≥2 个成员时**不预填**：那一格的共享路径与共享名都由合并目录
+    // 推（refreshMergerBox）。在这里按"第一个成员"预填，等于先把名字写成某个
+    // 分区的挂载点名（本机实测 "vol1"），随后路径被改成合并目录 /mnt/vault-6585，
+    // 名字与路径各说各话 —— 用户在 smb.conf 里看到的是 [vol1] 指向合并目录。
+    // 单分区的 mergerfs（<2 个成员）没有合并目录这回事，照旧按分区预填。
+    if (smb && !mirror && !(merger && memberCount >= 2)) {
         const QString dev = m_board->members().value(0);
         for (const NasBoardWidget::Disk &d : m_disks) {
             if (d.device != dev) continue;
@@ -1177,24 +1457,58 @@ void NasPage::syncExportMode(int memberCount)
             break;
         }
     }
-    // 合并目录预填：按卷名推 /mnt/<卷名>，只在空时填，不覆盖用户输入。
-    // 用 defaultMountPoint：它保证返回值为空或必然合法，预填非法路径等于埋雷。
-    if (merger && memberCount >= 2 && m_mountPoint->text().isEmpty()) {
-        const QString suggest = Nas::defaultMountPoint(m_volName->text().trimmed());
-        if (!suggest.isEmpty()) m_mountPoint->setText(suggest);
+    // merger 且选了两块盘时，若名字还空着就预填一个随机卷名：省得每次现编，
+    // 挂载点随后由 defaultMountPoint(卷名) 推出，两者不会各说各话。
+    // 只在空时填、只在 merger 下填 —— 不覆盖用户输入、不干扰 mdadm/镜像。
+    //
+    // **已挂载的卷优先于随机名**：这批分区正好是某个 mergerfs 卷的全部成员时，
+    // 沿用那个真挂载点，卷名用它的叶子，于是 defaultMountPoint(卷名) 就等于真
+    // 挂载点，两个页面算出同一个路径。随机名是"还没挂的目录名"，它回答不了
+    // "这台机器上 mergerfs 挂在哪"—— 重启后卷每轮换一个名，共享页的共享路径
+    // 指向一个不存在的目录，点② 只会报"不存在"（本机实测）。
+    m_adoptedMount = (merger && memberCount >= 2) ? adoptedMergerMount() : QString();
+    if (merger && memberCount >= 2) {
+        // 这一格只收 /mnt 的直接子目录，所以"能沿用"要求真挂载点是那个形状。
+        // /data/merged 这种（别人挂的）装不进来：那时装载/卸载都谈不上，只把
+        // 真路径喂给共享页，挂载点照旧按卷名推。
+        const bool adoptUsable = adoptedMountUsable();
+        if (m_volName->text().trimmed().isEmpty()) {
+            const QString leaf = m_adoptedMount.section(QLatin1Char('/'), -1);
+            if (adoptUsable && Nas::defaultMountPoint(leaf) == m_adoptedMount)
+                m_volName->setText(leaf);
+            else {
+                const quint32 r = QRandomGenerator::global()->generate() & 0xFFFF;
+                m_volName->setText(QStringLiteral("vault-%1").arg(r, 4, 16, QLatin1Char('0')));
+            }
+        }
+        // 挂载点这一格跟着真挂载点走（这里覆盖用户输入是有意的）：它决定
+        // 「卸载该目录」umount 谁。指向凭空推的 /mnt/<随机名>，卸载按钮对着一个
+        // 没挂过的空目录，真挂载点从界面上卸不掉。
+        if (adoptUsable) {
+            if (m_mountPoint->text() != m_adoptedMount) m_mountPoint->setText(m_adoptedMount);
+        } else if (m_mountPoint->text().isEmpty()) {
+            const QString suggest = Nas::defaultMountPoint(m_volName->text().trimmed());
+            if (!suggest.isEmpty()) m_mountPoint->setText(suggest);
+        }
     }
     refreshSmbWarning();
     refreshRaidFsStatus();
     refreshMergerBox();
     refreshMirrorBox();
     m_lastMemberCount = memberCount;
+    syncTabHeight();
 }
 
 // SMB 的红字警告。刻意「不过度报警」：正常配置只说清授予了什么权限，
 // 不做每敲一个字都变红那种，否则用户会无视所有警告。
 void NasPage::refreshSmbWarning()
 {
-    if (!m_smbBox || !m_smbBox->isVisible()) { m_smbWarn->clear(); return; }
+    if (!m_smbBox || !m_smbBox->isVisible()) {
+        m_smbWarn->clear();
+        m_smbWarn->setVisible(false);   // 空标签照旧占一行高（18px），藏掉才不占
+        syncTabHeight();
+        return;
+    }
 
     const int authIdx = m_smbAuth->currentData().toInt();
     const Nas::SmbAuth auth = Nas::SmbAuth(authIdx);
@@ -1204,17 +1518,18 @@ void NasPage::refreshSmbWarning()
     // 面板的可用性判定给出不同答案。
     const QStringList &sysMounts = m_sysMounts;
 
+    // 纯文本（见构造函数里 m_smbWarn 的注释）：行内 <b> 撤掉，整行已经是红的。
     QStringList msgs;
     if (auth == Nas::SmbAuth::GuestRW)
-        msgs << "<b>匿名可写</b>：局域网内任何设备无需密码即可写入、删除这里的文件。";
+        msgs << "匿名可写：局域网内任何设备无需密码即可写入、删除这里的文件。";
     else if (auth == Nas::SmbAuth::GuestRO)
         msgs << "匿名只读：局域网内任何设备都能浏览并下载，无需密码。";
-    else if (m_smbWrite->isChecked())
-        msgs << QString("可写共享：拿到账号密码的设备能写入。映射用户 <b>%1</b> "
-                        "需已用 smbpasswd -a 设过 Samba 密码。").arg(m_smbUser->text());
+    // 需密码 + 可写 原来这里有一句"记得先 smbpasswd -a"。删掉了：那是一条
+    // 条件提醒，不是异常，占一整行红字只让人紧张。真缺密码这件事现在由 ②
+    // 的脚本查出来，查到了当场问"现在设一个吗"，不需要用户记命令。
 
     if (Nas::isRiskySharePath(path, sysMounts))
-        msgs << QString("路径 <b>%1</b> 命中系统或家目录挂载点，会暴露不该暴露的内容。")
+        msgs << QString("路径 %1 命中系统或家目录挂载点，会暴露不该暴露的内容。")
                     .arg(path.isEmpty() ? "(空)" : path);
 
     const QString nameErr = Nas::validateShareName(m_smbName->text());
@@ -1222,9 +1537,28 @@ void NasPage::refreshSmbWarning()
     const QString pathErr = Nas::validateSharePath(path);
     if (!pathErr.isEmpty()) msgs << QString("路径：%1").arg(pathErr);
 
-    if (msgs.isEmpty()) { m_smbWarn->clear(); return; }
-    m_smbWarn->setText("⚠ " + msgs.join("<br>⚠ "));
-    m_smbWarn->setProperty("role", "bad");
+    // 主配置缺 include 那一行时，② 的计划里带两步：备份主配置、把索引的
+    // include 加进 [global]。这一条要在点② **之前**露出来：改的是这台机器
+    // 上所有共享的入口，用户得知道自己马上要点的是这个，而不是在填共享。
+    if (!m_env.smbIncludeOk)
+        msgs << "主 smb.conf 没有 include 本程序的片段索引 —— 点② 会多出两步：备份主配置、"
+             "把 include = /etc/samba/server-toolbox.conf 加进 [global] 段（索引逐条列出片段，"
+             "因为实测 Samba 的 include 不认通配符）。确认框里逐条摊开，那两步要手输共享名核对。";
+
+    if (msgs.isEmpty()) {
+        m_smbWarn->clear();
+        m_smbWarn->setVisible(false);
+        syncTabHeight();
+        return;
+    }
+    // 多条合并成一行话、用「｜」分隔，不用 \n：纯文本里有 \n 时 minimumSizeHint
+    // 是整句话的宽度（本页 m_status 那段就是为这个写的），会把整页最小宽度顶爆，
+    // 而这页的横条按设计是关着的，多出来的部分右边直接裁掉。折行交给 wordwrap
+    // 按实际宽度做 —— 宽度够就是一行，窄了才变成两三行。
+    m_smbWarn->setText(QString::fromUtf8("⚠ ") + msgs.join(QString::fromUtf8(" ｜ ")));
+    setRole(m_smbWarn, "bad");   // 换 role 要重新 polish，见 setRole 上的注释
+    m_smbWarn->setVisible(true);
+    syncTabHeight();
 }
 
 void NasPage::updateSummary()
@@ -1244,6 +1578,45 @@ void NasPage::updateSummary()
     if (plan.engine == Nas::Engine::MergerFs)
         canCreate = info.members >= Nas::kMergerMinMembers && !plan.volumeName.isEmpty();
     m_createBtn->setEnabled(canCreate);
+
+    // 选择里带上合并卷的成员时，mdadm 那一项禁掉（理由见 mdadmAllowedForSelection）。
+    // 引擎正好停在 mdadm 就先切到 mergerfs —— 不能让界面停在一个已经禁用的
+    // 选项上，那样用户点"创建阵列"做的正是我们刚禁止的事。
+    const bool mdadmOk = mdadmAllowedForSelection();
+    if (auto *model = qobject_cast<QStandardItemModel *>(m_engine->model())) {
+        if (QStandardItem *it = model->item(0)) {
+            it->setEnabled(mdadmOk);
+            it->setToolTip(mdadmOk
+                ? QStringLiteral("内核 mdadm 建阵列，稳，但要 root 与 mdadm 包。")
+                : QString::fromUtf8("这些分区已经在合并卷里，mdadm 会抹掉它们。"
+                                    "改用 mergerfs 扩容，或用 nasrs 镜像复制到别的盘。"));
+        }
+    }
+    if (!mdadmOk && m_engine->currentIndex() == 0) {
+        m_engine->setCurrentIndex(1);
+        // 这句话要放在 setCurrentIndex 之后：切引擎会 refresh()，而 refresh()
+        // 结尾会把状态栏改成"已枚举 N 个设备"，先说就被它盖掉了。
+        setStatus(QString::fromUtf8("这些分区已经在合并卷里：mdadm 会抹掉它们，"
+                                    "已切到 mergerfs（扩容）—— 或改用 nasrs 镜像复制到别的盘。"),
+                  true);
+        return;   // 切引擎会 refresh()，本帧余下的计算作废
+    }
+
+    syncTabHeight();
+}
+
+// 标签页的高度按当前页算（PageSizedTabWidget）。高度是布局量出来的，页内显隐
+// 一变 sizeHint 就变，布局不会自己重新量 —— 必须显式通知它。挂在刷新链的末端：
+// 这条链的终点（updateSummary / syncExportMode）覆盖所有改显隐与折行的入口，
+// 不用在每个 setter 后面各补一句。
+void NasPage::syncTabHeight()
+{
+    if (!m_tabs) return;
+    // m_tabs 只由本页的构造函数创建成 PageSizedTabWidget，这一眼就能看全，
+    // 所以用静态转换而不是 dynamic_cast（后者在 offscreen 探针里也一样成立，
+    // 但写出来像是"这里可能有别的类型"，而这里没有）。
+    static_cast<PageSizedTabWidget *>(m_tabs)->syncToCurrentPage();
+    m_tabs->updateGeometry();
 }
 
 QVector<NasController::Step>
@@ -1251,14 +1624,27 @@ NasPage::confirmSteps(const QVector<NasController::Step> &steps, const QString &
 {
     if (steps.isEmpty()) return steps;
 
-    // 把每条命令摊开来给用户看。破坏性的排在前面也照实写，
-    // 不藏进"详细信息"里 —— 看过 argv 再点确认才算真确认。
-    QString text = QString("%1\n\n将依次执行 %2 条命令：\n").arg(title).arg(steps.size());
+    // 只列**步骤**，不列命令行。
+    // 早先这里把每条 argv 全摊开（包括 SELinux 那段 sh -c 脚本），真机上对话框
+    // 高到把按钮挤出屏幕 —— 按钮看不见的确认框等于没有。命令原文不是没地方看：
+    // 执行时 run() 会把 program+args 逐条写进「日志」页，出问题去那里查。
+    // 合成一条提权脚本的步（subs 非空）逐条摊开子步骤，标题里数的是子步骤数，
+    // 不是脚本条数 —— 不然列表 7 行、标题写"1 条"，用户会以为程序在撒谎。
+    int total = 0;
+    for (const NasController::Step &s : steps)
+        total += s.subs.isEmpty() ? 1 : s.subs.size();
+
+    QString text = QString("%1\n\n将依次执行 %2 步：\n").arg(title).arg(total);
     int i = 1;
     for (const NasController::Step &s : steps) {
-        text += QString("\n%1) %2\n   %3 %4\n")
-                    .arg(i++).arg(s.describe, s.program, s.args.join(" "));
+        if (!s.subs.isEmpty()) {
+            for (const NasController::Step::Sub &sub : s.subs)
+                text += QString("\n%1) %2").arg(i++).arg(sub.describe);
+        } else {
+            text += QString("\n%1) %2").arg(i++).arg(s.describe);
+        }
     }
+    text += "\n\n（一次授权，按序执行；任何一步失败就停。命令原文记在「日志」页。）";
 
     bool hasDestructive = false;
     for (const NasController::Step &s : steps)
@@ -1273,12 +1659,12 @@ NasPage::confirmSteps(const QVector<NasController::Step> &steps, const QString &
                                               QMessageBox::No);
         if (ret != QMessageBox::Yes) return {};
 
-        // 第二道闸：手输卷名。RAID 建错盘是救不回来的，
+        // 第二道闸：手输名字。RAID 建错盘是救不回来的，
         // 让"手滑回车"这一类失误在这里断掉。
         bool ok = false;
         const QString name = QInputDialog::getText(
             this, "再确认一次",
-            QString("输入卷名 %1 以确认：").arg(m_pendingConfirmName),
+            QString("输入%1 %2 以确认：").arg(m_pendingConfirmLabel, m_pendingConfirmName),
             QLineEdit::Normal, QString(), &ok).trimmed();
         if (!ok || name != m_pendingConfirmName) {
             setStatus("已取消（名称未核对）", true);
@@ -1315,7 +1701,8 @@ void NasPage::createArray()
         if (!mergerDirs(&srcs, mergerMountPoint(), &why)) { setStatus(why, true); return; }
     }
 
-    m_pendingConfirmName = plan.volumeName;
+    m_pendingConfirmName  = plan.volumeName;
+    m_pendingConfirmLabel = QString::fromUtf8("卷名");   // 显式写：不让上一次 SMB 导出的"共享名"留在这儿
 
     QVector<NasController::Step> steps;
     if (plan.engine == Nas::Engine::MirrorRs) {
@@ -1379,9 +1766,21 @@ void NasPage::exportSmb()
 {
     if (!m_env.readyForSmb()) {
         QStringList need;
-        if (!m_env.smbd)       need << "smbd（先装 Samba：apt install samba）";
+        if (!m_env.smbd) {
+            // 装法的措辞按本机认出的包管理器走。写死 apt 是本机实测出来的坑：
+            // 这台 openEuler 只有 dnf，提示"apt install samba"等于给一条跑不通的命令。
+            const QString mgr = Nas::pkgManagerName(m_env.pkg);
+            need << (mgr.isEmpty()
+                ? QString::fromUtf8("smbd（Samba 没装，用系统的包管理器装 samba 包）")
+                : QString::fromUtf8("smbd（先装 Samba：%1 install samba）").arg(mgr));
+        }
         if (!m_env.testparm)   need << "testparm（smbclient 包里，用来校验配置）";
-        if (!m_env.smbService) need << "smbd.service（systemd 服务单元）";
+        if (!m_env.smbService) need << QString::fromUtf8(
+            "Samba 的 systemd 单元（smbd.service 与 smb.service 都没找到）");
+        // 主配置读不到是硬挡：程序不知道往哪儿加 include 那一行。缺 include
+        // 本身不挡 —— ② 的计划里带补那一步（界面先说明，逐条确认）。
+        if (!m_env.smbConfPresent) need << QString::fromUtf8(
+            "/etc/samba/smb.conf（读不到。程序不猜主配置内容，也不往不存在的文件上加行）");
         setStatus("SMB 环境未就绪，缺少：" + need.join("；"), true);
         return;
     }
@@ -1434,12 +1833,25 @@ void NasPage::exportSmb()
 
     const QVector<NasController::Step> steps =
         m_ctl.planSmbExport(name, Nas::makeShareSection(sh));
-    if (steps.isEmpty()) { setStatus("生成导出步骤失败：共享名或路径未通过校验", true); return; }
+    if (steps.isEmpty()) {
+        setStatus("生成导出步骤失败：共享名或路径未通过校验，"
+                  "或主 smb.conf 读不到（程序不猜主配置内容）", true);
+        return;
+    }
+
+    // 主配置缺 include 那两步是破坏性的（改的是整机共享配置），会走手输核对：
+    // 核对的是共享名，不是卷名 —— SMB 这条路全程和卷名无关。
+    m_pendingConfirmName  = name;
+    m_pendingConfirmLabel = QString::fromUtf8("共享名");
 
     const QVector<NasController::Step> go =
-        confirmSteps(steps, QString("导出 SMB 共享 \\主机\%1  →  %2").arg(name, path));
+        confirmSteps(steps, QString("导出 SMB 共享 \\\\主机\\%1  →  %2").arg(name, path));
     if (go.isEmpty()) return;
     m_currentSmbShare = name;
+    m_pendingSmbShare = name;
+    m_pendingSmbPath  = path;
+    m_pendingSmbUser  = user;   // pdbedit 的结果按这个账号核对
+    m_pendingRun = RunKind::SmbExport;   // 完成时点名共享，失败时弹诊断框
     m_ctl.run(go);
 }
 
@@ -1447,15 +1859,52 @@ void NasPage::removeSmb()
 {
     if (m_currentSmbShare.isEmpty()) { setStatus("没有记录本次导出的共享名", true); return; }
     const auto r = QMessageBox::question(this, "撤销 SMB 共享",
-        QString("将删除共享 %1 的配置片段并重载 smbd。\n\n"
-                "只删配置片段，不碰分区上的文件。").arg(m_currentSmbShare),
+        QString("将删除共享 %1 的配置片段并重载 Samba 服务。\n\n"
+                "只删配置片段，不碰分区上的文件。"
+                "下面那条 systemctl 用的是本机实测定出来的单元名（smbd 或 smb）。")
+            .arg(m_currentSmbShare),
         QMessageBox::Yes | QMessageBox::No, QMessageBox::No);
     if (r != QMessageBox::Yes) return;
+    m_pendingConfirmName  = m_currentSmbShare;
+    m_pendingConfirmLabel = QString::fromUtf8("共享名");
     const QVector<NasController::Step> go =
         confirmSteps(m_ctl.planSmbRemove(m_currentSmbShare),
                      QString("撤销 SMB 共享 %1").arg(m_currentSmbShare));
     if (go.isEmpty()) return;
+    m_pendingRun = RunKind::SmbRemove;
     m_ctl.run(go);
+}
+
+// 缺 Samba 密码时就地问、当场设。密码进子进程 stdin，不进 argv / 日志。
+// 两次输入必须一致：打错的密码比没有密码更难查（用户会以为客户端有问题）。
+void NasPage::askSambaPassword(const QString &user)
+{
+    bool ok1 = false;
+    const QString pw1 = QInputDialog::getText(
+        this, QString::fromUtf8("设 Samba 密码"),
+        QString::fromUtf8("给 %1 设一个 Samba 密码。\n\n"
+                          "别的电脑打开共享时，用户名填 %1、密码填这个。\n"
+                          "（这是 Samba 的密码，可以和开机密码不一样。）").arg(user),
+        QLineEdit::Password, QString(), &ok1);
+    if (!ok1) return;
+    if (pw1.isEmpty()) { setStatus("密码不能为空，没有设", true); return; }
+
+    bool ok2 = false;
+    const QString pw2 = QInputDialog::getText(
+        this, QString::fromUtf8("再输一遍"),
+        QString::fromUtf8("再输一遍同一个密码（防止打错）："),
+        QLineEdit::Password, QString(), &ok2);
+    if (!ok2) return;
+    if (pw1 != pw2) { setStatus("两次输入不一样，密码没有改", true); return; }
+
+    const QVector<NasController::Step> steps = m_ctl.planSambaPassword(user, pw1);
+    if (steps.isEmpty()) { setStatus("用户名校验不过，没有设", true); return; }
+    // 不再过 confirmSteps：这条链只有 `pkexec smbpasswd -s -a <user>`，没有路径、
+    // 没有删除，给谁设、密码是什么已经在上面两个框里明确问过了。再摆一张
+    // "将依次执行 1 条命令" 的确认框，只会把人训练成闭眼点"是"。
+    m_pendingSmbUser = user;
+    m_pendingRun = RunKind::SmbPasswd;
+    m_ctl.run(steps);
 }
 
 void NasPage::exportIscsi()
@@ -1546,7 +1995,10 @@ void NasPage::teardownIscsiInternal()
 
 void NasPage::showStepLog(int index, bool ok, const QString &output)
 {
+    if (index == 0) m_lastStepOut.clear();   // 新一批开始：上一批的输出不许留在这儿
     if (!ok) m_lastStepFail = output.trimmed();
+    else m_lastStepOut = output;             // 成功步的输出也要留：SMB 那条 pdbedit 的
+                                             // 结果就是从这儿读的（见 onAllFinished）
     setStatus(QString("步骤 %1：%2").arg(index + 1).arg(ok ? "完成" : "失败"), !ok);
 }
 
@@ -1559,6 +2011,9 @@ QString NasPage::failureDiagnosis(const QString &out) const
         return QString::fromUtf8("怀疑是提权授权（pkexec/polkit）连不上桌面会话的授权 agent —— "
                                  "本程序多半不是在桌面会话里启动（D-Bus 会话总线不是 xfce 那条），"
                                  "pkexec 找不到授权 agent 就弹不了密码框，那一步直接失败。");
+    if (out.contains("NT_STATUS_LOGON_FAILURE") || out.contains("session setup failed"))
+        return QString::fromUtf8("Samba 拒绝了这次登录：密码对不上（或者这个账号在密码库里"
+                                 "是禁用状态）。set -e 之外的检查都过了 —— 问题在凭据本身。");
     if (out.contains("not authorized") || out.contains("not permitted"))
         return QString::fromUtf8("怀疑是当前用户没有提权授权（不在 sudoers / 被 polkit 拒绝）。");
     if (out.contains("Failed to start") || out.contains("No such file")
@@ -1653,6 +2108,90 @@ void NasPage::onAllFinished(bool success)
         }
     }
 
+    // ② 导出 SMB：一条提权脚本里 7 条命令，一次授权。失败要说清"到哪一步"，
+    // 因为 set -e 的语义是"任一条断，后面的不跑" —— 主配置/片段可能只改到一半，
+    // 而那条备份文件正是恢复的入口。
+    if (kind == RunKind::SmbExport) {
+        const QString share = m_pendingSmbShare;
+        if (success) {
+            setStatus(QString::fromUtf8("✅ 已导出共享 %1 → %2。从局域网用 \\\\本机\\%1 打开。")
+                          .arg(share, m_pendingSmbPath), false);
+            // 最后那条 pdbedit -L 的输出：一行一个 Samba 账号（`用户:uid:...`）。
+            // 只在"本地 tdbsam 读得到"时下结论；ldap/winbind/AD/读不到 → 不猜。
+            // 查到账号不在，就当场问一句"现在设一个吗" —— 不让用户去开终端敲
+            // smbpasswd。设密码的整条流程就在本页，见 askSambaPassword。
+            const QString user = m_pendingSmbUser;
+            const Nas::SmbPassdbProbe probe = Nas::parsePdbeditList(m_lastStepOut, user);
+            if (!user.isEmpty() && probe.known && !probe.hasUser) {
+                QMessageBox ask(QMessageBox::Question, QString::fromUtf8("给共享设个密码"),
+                                QString::fromUtf8("共享「%1」已经导出。\n\n"
+                                                  "用别的电脑打开它，要输 %2 的 Samba 密码 —— "
+                                                  "这个账号现在还没有密码。\n\n现在设一个吗？")
+                                    .arg(share, user),
+                                QMessageBox::NoButton, this);
+                QPushButton *now = ask.addButton(QString::fromUtf8("现在设"), QMessageBox::AcceptRole);
+                ask.addButton(QString::fromUtf8("稍后"), QMessageBox::RejectRole);
+                ask.exec();
+                if (ask.clickedButton() == now) askSambaPassword(user);
+            }
+        } else {
+            setStatus(QString::fromUtf8("❌ 导出共享 %1 没有成功").arg(share), true);
+            const QString out = m_lastStepFail;
+            const QString box = QString::fromUtf8(
+                "导出共享「%1」没有成功。\n\n%2\n\n这批命令是「一次提权、按序执行」的，"
+                "任何一条失败后面的就不跑：主配置与片段可能只改到一半。主配置的备份在 "
+                "/etc/samba/smb.conf.server-toolbox.bak（如果这次动过它）。\n\n"
+                "失败输出：\n%3").arg(share, failureDiagnosis(out),
+                                      out.isEmpty() ? "（无输出）" : out);
+            QMessageBox::warning(this, QString::fromUtf8("导出 SMB 共享失败"), box);
+        }
+    }
+
+    if (kind == RunKind::SmbPasswd) {
+        const QString user = m_pendingSmbUser;
+        if (success)
+            setStatus(QString::fromUtf8("✅ 已给 %1 设好 Samba 密码，本机登录验证通过。"
+                                        "从别的电脑打开共享时，用户名填 %1、密码填刚设的这个。")
+                          .arg(user), false);
+        else {
+            // 两步：设密码 → 用这个密码在本机登录一次。分清是哪一步断的：
+            // 「设了但登不上」和「根本没设上」对用户是两种完全不同的下一步。
+            const bool verifyFailed = m_runStepDescribe.contains(QString::fromUtf8("本机登录"));
+            const QString out = m_lastStepFail;
+            if (verifyFailed) {
+                setStatus(QString::fromUtf8("❌ 密码写进去了，但 Samba 不接受它登录"), true);
+                QMessageBox::warning(this, QString::fromUtf8("密码验证没通过"),
+                    QString::fromUtf8("密码已经写进 Samba 的密码库，但用它在本机登录共享时被拒了。\n\n%1\n\n"
+                                      "本机 smbclient 的原话：\n%2")
+                        .arg(failureDiagnosis(out),
+                             out.isEmpty() ? QString::fromUtf8("（无输出）") : out));
+            } else {
+                setStatus(QString::fromUtf8("❌ 没给 %1 设成 Samba 密码").arg(user), true);
+                QMessageBox::warning(this, QString::fromUtf8("设 Samba 密码失败"),
+                    QString::fromUtf8("%1\n\n失败输出：\n%2")
+                        .arg(failureDiagnosis(out),
+                             out.isEmpty() ? QString::fromUtf8("（无输出）") : out));
+            }
+        }
+    }
+
+    if (kind == RunKind::SmbRemove) {
+        const QString share = m_pendingSmbShare;
+        if (success) {
+            m_currentSmbShare.clear();   // 撤销成功就没有这个共享了，撤销按钮不该再能点
+            setStatus(QString::fromUtf8("✅ 已撤销共享 %1（片段删除、索引重写、服务重载）。"
+                                        "分区上的文件没动。").arg(share), false);
+        } else {
+            setStatus(QString::fromUtf8("❌ 撤销共享 %1 没有成功").arg(share), true);
+            const QString out = m_lastStepFail;
+            const QString box = QString::fromUtf8(
+                "撤销共享「%1」没有成功。\n\n%2\n\n共享的配置片段可能还在，"
+                "局域网里它照样能被连上。失败输出：\n%3")
+                .arg(share, failureDiagnosis(out), out.isEmpty() ? "（无输出）" : out);
+            QMessageBox::warning(this, QString::fromUtf8("撤销 SMB 共享失败"), box);
+        }
+    }
+
     // 通用"完成/中途失败"只给没有被上面任一条点名处理的动作兜底，否则会把
     // 镜像与 mergerfs 那句"点名了什么"的具体说明盖掉（曾经就是被它盖掉的）。
     if (kind == RunKind::None)
@@ -1707,12 +2246,17 @@ bool NasPage::eventFilter(QObject *watched, QEvent *e)
 // 说成不能用。同时不叫它 RAID0：没有条带、没有冗余，可用容量是各分区之和。
 QWidget *NasPage::buildRaidFsBox()
 {
-    // 这是导出页里的一个出口框，不是独立标签页。所以不再自带整页标题和
+    // 这是「RAID 带区卷」页里的一个出口框，不是独立标签页。所以不再自带整页标题和
     // 尾部 stretch —— 那些是标签页才需要的；出口框只负责"挂载目录"这块
     // 表单本身，显隐由 syncExportMode 统一管（与 m_iscsiBox/m_smbBox 一致）。
     auto *box = new QWidget();
     auto *v = new QVBoxLayout(box);
     v->setContentsMargins(0, 8, 0, 0);
+
+    auto *step3 = new QLabel(QString::fromUtf8("③ 挂载点与挂载：填一个 /mnt 子目录，再点「挂载合并目录」（建目录+挂载合成一条命令、只弹一次授权）"));
+    step3->setWordWrap(true);
+    step3->setStyleSheet("font-weight:bold;");
+    v->addWidget(step3);
 
     m_mountPoint = new QLineEdit();
     m_mountPoint->setPlaceholderText("/mnt/raid");
@@ -1750,19 +2294,22 @@ QWidget *NasPage::buildRaidFsBox()
 
     m_fsNote = new QLabel();
     m_fsNote->setWordWrap(true);
-    m_fsNote->setTextFormat(Qt::RichText);
     m_fsNote->setProperty("role", "note");
     v->addWidget(m_fsNote);
 
     // 挂载 / 卸载内联在这里、且排在说明之后：它们是"合并目录"这一格自己的动作，
-    // 跟着 mergerfs 走，不放进底部按钮行（那里是 ① 创建 / ② 导出 的主流程）。
+    // 跟着 mergerfs 走，不放进页底那一行（页底只留整页共用的状态栏与刷新）。
     // 挂载按钮原先由「RAID 挂载目录」那个单选触发，单选撤掉之后就搬到这里 ——
     // 少一个出口单选，但动作本身不能丢。
     auto *row = new QHBoxLayout();
     row->setContentsMargins(0, 0, 0, 0);
     row->addStretch(1);
-    m_mountBtn = new QPushButton("挂载合并目录");
-    m_mountBtn->setToolTip("把选中的几个分区并成上面这个 /mnt 目录（mergerfs）。不碰分区数据。");
+    m_mountBtn = new QPushButton("创建并挂载");
+    m_mountBtn->setToolTip("建挂载目录 + mergerfs 挂载合成一条命令（只弹一次授权）。把选中的几个分区并成上面这个 /mnt 目录。不碰分区数据。");
+    // 禁用的原因有好几种（缺依赖 / 已挂载），tooltip 要跟着换。基准文案存下来，
+    // 换完之后能还原 —— 这里刻意用属性而不是把整句在 refreshRaidFsStatus 里
+    // 重抄一遍：两处文案迟早会写成两个版本，而 hover 时用户看到的是同一行。
+    m_mountBtn->setProperty("baseTip", m_mountBtn->toolTip());
     m_mountBtn->setEnabled(false);    // 由 refreshRaidFsStatus 跟着真实状态开
     connect(m_mountBtn, &QPushButton::clicked, this, &NasPage::onMountFsClicked);
     row->addWidget(m_mountBtn);
@@ -1828,9 +2375,15 @@ void NasPage::refreshRaidFsStatus()
             ? QString::fromUtf8("缺 FUSE 挂载助手")
             : QString::fromUtf8("检测不到 mergerfs"));
     }
+    // 纯文本，同 m_membersWarn / m_smbWarn：整段一行话、条与条之间用「｜」连，
+    // 段内的 \n 撤掉。富文本标签的 minimumSizeHint 是文档在最小宽度下排出来的
+    // 高度（两行起跳），布局照这个预留，于是"两行话"的说明底下多一行空白，
+    // 整页高度取各标签页最大值，这一页高了共享页下面就多一片空白。
+    // 纯文本里带 \n 更是把 minimumSizeHint 的宽度顶成整句话 —— 这页的横条按设计
+    // 是关着的，顶爆之后右边直接裁。折行交给 wordwrap 按实际宽度做。
     QStringList notes;
     notes << QString::fromUtf8(
-        "<b>mergerfs 不是 RAID0</b>：一个文件整个落在一个分区上，没有条带；"
+        "mergerfs 不是 RAID0：一个文件整个落在一个分区上，没有条带；"
         "可用容量 = 各分区空闲之和；坏一块盘，丢的是那块盘上的文件，不是整卷。");
     if (!m_env.mergerfsBinary)
         notes << QString::fromUtf8(
@@ -1838,17 +2391,17 @@ void NasPage::refreshRaidFsStatus()
             "有现成的包，直接装；openEuler / Fedora 的仓库里没有（实测 dnf 报 "
             "No matching Packages），Arch 只在 AUR —— 那两家它会**从源码编一个**：mergerfs "
             "的源码自带 vendored libfuse（作者改过的 fork），所以不需要发行版的 fuse3 开发头，"
-            "只要 g++、make、curl，编完装到 /usr/local/bin/mergerfs（十几兆的中间产物会清掉）。\n"
+            "只要 g++、make、curl，编完装到 /usr/local/bin/mergerfs（十几兆的中间产物会清掉）；"
             "编完这一格就变成「mergerfs 已就位」——程序按「同目录 → ../lib → /usr/local/bin → "
             "/usr/bin → PATH」找它，装完不用重启程序，刷新一下就认。");
     if (!m_env.fuseDevice)
         notes << QString::fromUtf8(
-            "<b>/dev/fuse 不在</b>：那属内核 fuse 模块，装包补不了，"
+            "/dev/fuse 不在：那属内核 fuse 模块，装包补不了，"
             "需要先加载 fuse 模块（modprobe fuse）。");
     notes << QString::fromUtf8(
         "挂载目录现在就能填：路径是否合法、会不会遮住现有内容，这些与 mergerfs 无关，"
         "现在就校验并报错。挂载会在目录上盖一层，原有内容暂时看不见，卸载后回来。");
-    m_fsNote->setText(notes.join("<br>"));
+    m_fsNote->setText(notes.join(QString::fromUtf8(" ｜ ")));
 
     // 卸载按钮跟着"这一格在不在、挂载点合不合法"走。它以前在构造时置灰之后
     // 就再没人动过 —— 这一格换成真能跑的 mergerfs 之后，那条灰就说谎了：
@@ -1859,15 +2412,37 @@ void NasPage::refreshRaidFsStatus()
     // 挂载按钮的条件与它对称：环境齐、挂载点合法、成员数够 mergerfs 的下限。
     // 真正能不能挂仍由 onMountFsClicked 里的 mergerDirs() 守卫说了算 ——
     // 这里只负责"看起来就能点"和"点了会告诉你缺什么"之间不打架。
-    if (m_mountBtn)
-        m_mountBtn->setEnabled(m_env.readyForMerger()
+    if (m_mountBtn) {
+        const bool ready = m_env.readyForMerger()
             && Nas::validateMountPoint(m_mountPoint->text().trimmed()).isEmpty()
-            && m_board->members().size() >= Nas::kMergerMinMembers);
+            && m_board->members().size() >= Nas::kMergerMinMembers;
+        // 沿用已有卷时禁用：这批分区已经挂在检测出来的那个目录上。技术上
+        // mergerfs 能把同一批 source 再挂一处，但那等于同一份数据有两个入口，
+        // "写哪份"要看挂载顺序 —— 不是这一格该替用户做的决定，所以禁掉，
+        // 并说明先卸载才能挂到别处。禁用而不解释，用户只会以为按钮坏了。
+        // （沿用一个不在 /mnt 下的卷时不禁用：那一格指向的是它自己的挂载目录，
+        // 挂的是新目录，与检测到的那个卷无关，禁用会把正常用法也封死。）
+        m_mountBtn->setEnabled(ready && !adoptedMountUsable());
+        m_mountBtn->setToolTip(adoptedMountUsable()
+            ? QString::fromUtf8("这批分区已经挂在 %1。要挂到别的目录，先「卸载该目录」再挂。")
+                  .arg(m_adoptedMount)
+            : m_mountBtn->property("baseTip").toString());
+    }
 }
 
 void NasPage::onMountFsClicked()
 {
     const QString mp = m_mountPoint->text().trimmed();
+
+    // 沿用已有卷时这一格指向的就是真挂载点，挂上去等于把同一批分区挂两遍。
+    // 按钮已经禁用，这里再守一道：探针或以后别的入口直接调它，也要说出同一句话。
+    // （沿用的卷不在 /mnt 下时不拦：那一格此时指向的是它自己推出来的新目录，
+    // 挂的是另一份视图，与检测到的那个卷无关，拦下来会把正常用法封死。）
+    if (adoptedMountUsable() && mp == m_adoptedMount) {
+        setStatus(QString::fromUtf8("这批分区已经挂在 %1，先卸载才能挂到别处")
+                      .arg(m_adoptedMount), true);
+        return;
+    }
 
     // 1) 路径合法性（纯字符串，不碰磁盘）
     const QString mpErr = Nas::validateMountPoint(mp);
@@ -1928,6 +2503,7 @@ void NasPage::onMountFsClicked()
     m_ctl.run(go);
 }
 
+
 // 卸载。只撤我们自己挂的那个目录，且必须由用户点：
 // umount 一个正在被影视服务读取的目录会让对方的 IO 报错。
 void NasPage::onUmountFsClicked()
@@ -1981,6 +2557,11 @@ QWidget *NasPage::buildMergerBox()
     auto *form = new QFormLayout();
     form->setContentsMargins(0, 0, 0, 0);
 
+    auto *step1 = new QLabel(QString::fromUtf8("① 选分区：在上方盘位图点选 ≥2 个已挂载分区（mergerfs 合并的是它们的挂载点，不碰分区数据）"));
+    step1->setWordWrap(true);
+    step1->setStyleSheet("font-weight:bold;");
+    v->addWidget(step1);
+
     m_mergerSources = new QLabel();
     m_mergerSources->setObjectName("mergerSources");
     m_mergerSources->setTextInteractionFlags(Qt::TextSelectableByMouse);
@@ -1990,6 +2571,18 @@ QWidget *NasPage::buildMergerBox()
     m_mergerMount->setTextInteractionFlags(Qt::TextSelectableByMouse);
     form->addRow(QString::fromUtf8("合并哪些分区"), m_mergerSources);
     form->addRow(QString::fromUtf8("并成一个目录"), m_mergerMount);
+
+    // 沿用已有卷时的那一句：路径从哪儿来、为什么「创建并挂载」点不动。只在这里
+    // 说，共享页不重复 —— 共享页显示的就是这条算出来的路径。
+    // 纯文本 + (Expanding, Fixed)：与 m_smbWarn 同一套（见构造里那段注释）。富文本
+    // 标签的 minimumSizeHint 按最小宽度排文档，会凭空多占一行，整页高度取各标签页
+    // 最大值，于是共享页底下多一片空白。
+    m_mergerAdopt = new QLabel();
+    m_mergerAdopt->setWordWrap(true);
+    m_mergerAdopt->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
+    m_mergerAdopt->setProperty("role", "note");
+    m_mergerAdopt->setVisible(false);
+    v->addWidget(m_mergerAdopt);
 
     // "这不是 RAID0"写在选它的地方，不藏进 tooltip：坏盘时丢什么，是这一格
     // 唯一真正的风险，必须常驻可见。状态栏那句策略后果说的是新文件落哪，
@@ -2010,6 +2603,39 @@ QString NasPage::mergerMountPoint() const
     // 只走 defaultMountPoint：它保证返回空串或必然合法的路径，
     // 预填一个非法挂载点等于把雷埋进 argv。
     return Nas::defaultMountPoint(m_volName->text().trimmed());
+}
+
+// 所选分区如果**正好**是某个已挂载 mergerfs 卷的全部成员，返回那个真挂载点。
+//
+// 动机是本机实测：mergerfs 卷在上一轮挂上、重启后由 fstab/系统自己重挂，程序
+// 启动时看见的是一批"已在 mergerfs 里"的分区（盘位图上的彩线和图例说得清清楚楚）。
+// 而共享页的共享路径由卷名凭空推：卷名每启动一次换一个随机 vault-xxxx，于是共享
+// 路径指向一个磁盘上根本不存在目录，点② 只会报"不存在"，真挂载点从界面上碰不到，
+// 卸载按钮也对着那个空目录。检测数据一直在（existingArrays 从 mergerfs 进程 argv
+// 读得出挂载点与成员），只是没人把它喂给输入框。
+QString NasPage::adoptedMergerMount() const
+{
+    QStringList srcs;
+    for (const QString &dev : m_board->members()) {
+        for (const NasBoardWidget::Disk &d : m_disks)
+            if (d.device == dev && !d.mountpoint.isEmpty()) srcs << d.mountpoint;
+    }
+    if (srcs.size() < Nas::kMergerMinMembers) return QString();
+
+    // 归一到宿主视角再比：容器里 lsblk 的挂载点带 /host 前缀（"/host/mnt/vol1"），
+    // mergerfs 的 argv 是宿主路径（"/mnt/vol1"），直接比会整批不命中 —— 在宿主上
+    // 修好了、容器里照旧凭空生成目录。宿主直跑时 hostViewPath 是恒等的，不改变结果。
+    QStringList norm;
+    for (const QString &s : srcs) norm << Container::hostViewPath(s);
+    return Nas::mergerMountForSources(m_arrays, norm);
+}
+
+// 「挂载目录」这一格只收 /mnt 的直接子目录，所以非那个形状的挂载点装不进来
+// （/data/merged 是别人挂的形态）。这条区别决定按钮该不该禁、说明该说哪句：
+// 能表达的形态 → 「先卸载才能挂到别处」；不能表达的形态 → 「这一格管不到它」。
+bool NasPage::adoptedMountUsable() const
+{
+    return !m_adoptedMount.isEmpty() && Nas::validateMountPoint(m_adoptedMount).isEmpty();
 }
 
 // mergerfs 的 source 列表与合并挂载点，带全部守卫。与 mirrorDirs 同一套形状：
@@ -2070,7 +2696,11 @@ void NasPage::refreshMergerBox()
         // 换走引擎就把这两条恢复成普通可编辑：mergerfs 模式下 SMB 路径是
         // 程序算出来的只读值，别的模式下它归用户。
         m_smbPath->setReadOnly(false);
+        m_smbPath->setToolTip(m_smbPath->property("baseTip").toString());
         m_smbWrite->setEnabled(true);
+        // 沿用的说明也跟着清掉：这一格在 mdadm 下是藏着的，藏着的标签留着上一句
+        // "沿用检测到的挂载 /mnt/…"，探针与以后别的读取方会被它骗到。
+        if (m_mergerAdopt) { m_mergerAdopt->clear(); m_mergerAdopt->setVisible(false); }
         refreshMembersWarn();
         return;
     }
@@ -2086,14 +2716,43 @@ void NasPage::refreshMergerBox()
         ? QString::fromUtf8("（先在上方点选分区，顺序就是 mergerfs 的 source 顺序）")
         : lines.join("\n"));
 
-    const QString mp = mergerMountPoint();
+    // 沿用已有卷时这一格说真挂载点，不是按卷名推的那个目录。
+    const QString mp = m_adoptedMount.isEmpty() ? mergerMountPoint() : m_adoptedMount;
     m_mergerMount->setText(mp.isEmpty()
         ? QString::fromUtf8("（填名称后自动出现 /mnt/<名称>）") : mp);
+
+    if (m_mergerAdopt) {
+        const bool show = !m_adoptedMount.isEmpty();
+        m_mergerAdopt->setVisible(show);
+        m_mergerAdopt->clear();     // 不沿用时清空：藏着的标签留着上一句"沿用 /mnt/…"，
+                                    // 探针和以后别的读取方会被它骗到
+        if (show) {
+            QStringList srcs;
+            for (const Nas::ExistingArray &a : m_arrays)
+                if (a.engine == Nas::Engine::MergerFs && a.name == m_adoptedMount)
+                    srcs = a.members;
+            const QString who = QString::fromUtf8("沿用检测到的挂载 %1（mergerfs 进程认出的成员：%2）")
+                                    .arg(m_adoptedMount, srcs.join(QString::fromUtf8("、")));
+            m_mergerAdopt->setText(adoptedMountUsable()
+                ? QString::fromUtf8("%1。共享路径与「卸载该目录」都跟着这一条走。"
+                                    "「创建并挂载」已禁用：这批分区已经挂在上面那个目录上，"
+                                    "要先卸载才能挂到别处。").arg(who)
+                : QString::fromUtf8("%1。它不是 /mnt 的直接子目录，这一格的挂载目录装不下它，"
+                                    "所以「创建并挂载 / 卸载该目录」说的是别的目录：这一卷要卸载，"
+                                    "请自己 umount %2。共享页的共享路径用的是真挂载点。")
+                      .arg(who, m_adoptedMount));
+        }
+    }
 
     // SMB 共享路径 = 合并出来的那个目录。这里覆盖 m_smbPath 是有意的：
     // mergerfs 模式下它是只读的，被覆盖的只能是程序自己填的值。
     const bool smb = m_modeSmb->isChecked();
     m_smbPath->setReadOnly(true);
+    m_smbPath->setToolTip(m_adoptedMount.isEmpty()
+        ? m_smbPath->property("baseTip").toString()
+        : QString::fromUtf8("沿用检测到的 mergerfs 挂载 %1：这一格只读，路径由程序按真实挂载点填，"
+                            "不是按卷名推出来的目录。要改共享别的目录，换 mdadm 或单分区。")
+              .arg(m_adoptedMount));
     if (smb && !mp.isEmpty() && m_smbPath->text() != mp) m_smbPath->setText(mp);
     // 共享名跟卷名走：mergerfs 的共享就是那个合并目录，名字用第一个分区的
     // 挂载点推出来的话，共享名会和目录名对不上，用户在 smb.conf 里找不到自己
@@ -2272,8 +2931,9 @@ QWidget *NasPage::buildMirrorBox()
     // 成员组合的告警行（红字 +「知道了」）不在这里 —— 它挂在阵列区，镜像与
     // mergerfs 共用一行。见构造函数里的 m_membersWarn。
 
-    // 同步按钮排最后：它是"上面都填好之后"才成立的动作，和 SMB 那格里的
-    // 「卸载该目录」同一层级，不放进底部的 ①/② 主流程行。
+    // 同步按钮排最后：它是"上面都填好之后"才成立的动作，和 mergerfs 那格里的
+    // 「创建并挂载 / 卸载该目录」同一层级 —— 动作跟着自己的参数走，不占 ① 创建
+    // 那一行（那一行是阵列区共用的主流程，在「RAID 带区卷」页里）。
     auto *row = new QHBoxLayout();
     row->setContentsMargins(0, 0, 0, 0);
     row->addStretch(1);
@@ -2314,7 +2974,8 @@ QWidget *NasPage::buildMirrorBox()
             setStatus("定时同步已停：" + why, true);
             return;
         }
-        const auto steps = m_ctl.planMirrorSync(p, s, false, true);   // 定时：永远只增不删
+        const auto steps = m_ctl.planMirrorSync(p, s, false, true,
+                                                m_volName->text().trimmed());   // 定时：永远只增不删
         if (steps.isEmpty()) {
             m_mirrorTimer->stop();
             setStatus("定时同步已停：生成命令失败（目录或引擎路径不合法）", true);
@@ -2397,15 +3058,22 @@ void NasPage::refreshMirrorBox()
         // 是这一页最不该出现的事。
         if (m_mirrorAuto && m_mirrorAuto->isChecked()) m_mirrorAuto->setChecked(false);
         m_smbPath->setReadOnly(false);
+        m_smbPath->setToolTip(m_smbPath->property("baseTip").toString());
         m_smbWrite->setEnabled(true);
         return;
     }
 
     const Nas::Plan plan = currentPlan();
     QString devs;
-    auto labelFor = [&plan](int i) -> QString {
+    auto labelFor = [this, &plan](int i) -> QString {
         if (i >= plan.members.size()) return QString();
-        return plan.members.at(i).device;
+        const Nas::Member &m = plan.members.at(i);
+        // 主副本可能是整个合并卷（filePath 就是合并挂载点）：这时再报"· /dev/sdb5"
+        // 会让人以为副本只落在一块盘上。
+        for (const Nas::ExistingArray &a : m_arrays)
+            if (a.engine == Nas::Engine::MergerFs && a.name == m.filePath)
+                return QString::fromUtf8("合并卷");
+        return m.device;
     };
     const QString p = plan.members.size() > 0 ? plan.members.at(0).filePath : QString();
     const QString s = plan.members.size() > 1 ? plan.members.at(1).filePath : QString();
@@ -2478,7 +3146,8 @@ void NasPage::onMirrorSyncClicked()
     if (!mirrorDirs(&p, &s, &why)) { setStatus(why, true); return; }
 
     const bool del = m_mirrorDeleteExtras->isChecked();
-    const auto steps = m_ctl.planMirrorSync(p, s, del, m_mirrorAuto->isChecked());
+    const auto steps = m_ctl.planMirrorSync(p, s, del, m_mirrorAuto->isChecked(),
+                                             m_volName->text().trimmed());
     if (steps.isEmpty()) {
         setStatus("生成同步命令失败（目录名不合法，或引擎不在程序旁边）", true);
         return;
@@ -2487,7 +3156,8 @@ void NasPage::onMirrorSyncClicked()
     QVector<NasController::Step> go;
     if (del) {
         // 会删文件 → 走完整确认（逐条列命令 + 手输卷名），和建阵列同一档。
-        m_pendingConfirmName = m_volName->text().trimmed();
+        m_pendingConfirmName  = m_volName->text().trimmed();
+        m_pendingConfirmLabel = QString::fromUtf8("卷名");
         go = confirmSteps(steps, QString::fromUtf8("同步到副本（含删除多余文件）"));
     } else {
         // 只增不删不弹框：这一步不会让任何文件消失。每次同步都弹一框，
@@ -2888,6 +3558,7 @@ void NasPage::refreshTvDeps()
                 QString::fromUtf8(r.why) + "</span></span>";
     }
     m_tvDeps->setText(html);
+    syncTabHeight();
 }
 
 void NasPage::onTvScanClicked()
@@ -3007,4 +3678,5 @@ void NasPage::onTvScanClicked()
     } else {
         setStatus(QString("电视墙扫描完成：%1 项（只读，未改动任何文件）").arg(rows.size()));
     }
+    syncTabHeight();   // 这段说明的折行数变了，标签页高度要跟着重算
 }

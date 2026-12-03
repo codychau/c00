@@ -52,6 +52,8 @@ nasrs mirror —— 把主网目录完整镜像到副本目录（软件 RAID1，
   --delete-extras   副本上「主网没有」的文件也删掉（默认不删）
   --auto-sync       记录「每 5 分钟定时同步」这个开关（只写进元数据，本程序不做定时）
   --write-meta      只写元数据、不拷贝（给界面建目录后立刻登记组合用）
+  --volume 名字     元数据里的卷名。主目录叫 <卷名>.nas-mirror 时可省；
+                    主目录是合并卷根目录这类「整个目录当主副本」时必给
   --help            本说明
 
 方向永远是 主 → 副本，副本不是第二个写入口。两侧只要有任何不一致都以主网
@@ -62,8 +64,9 @@ nasrs mirror —— 把主网目录完整镜像到副本目录（软件 RAID1，
 不做什么：不跟符号链接、不镜像空目录、不解引用设备文件；单侧最多 200000 个文件。
 定时由调用方负责（本程序保持前台单轮执行，不做后台守护）。
 
-元数据：--once 成功且无失败时，在主网目录旁写 <卷名>.nas-mirror.meta.json
+元数据：--once 成功且无失败时写 <卷名>.nas-mirror.meta.json
 （volume / primary / secondary / delete_extras / auto_sync），给界面回读用。
+位置：主目录叫 <卷名>.nas-mirror 时放在它旁边；主目录是合并卷根目录时放在它里面。
 ";
 
 /// 一行 JSON 里的字符串转义。只用得上这两个：错误信息里可能出现 `"` 和 `\`，
@@ -92,6 +95,7 @@ fn cmd_mirror(argv: &[String]) -> i32 {
     let mut delete_extras = false;
     let mut auto_sync = false;
     let mut write_meta = false;
+    let mut volume: Option<String> = None;
 
     let mut i = 0;
     while i < argv.len() {
@@ -100,12 +104,13 @@ fn cmd_mirror(argv: &[String]) -> i32 {
         // 之前写成返回 Option 的闭包再在 i32 函数里用 `?`，编译不过 ——
         // 真正的教训是这里不该有 Option：缺失就是要退出，不是要传播。
         match flag {
-            "--primary" | "--secondary" => {
+            "--primary" | "--secondary" | "--volume" => {
                 let Some(v) = argv.get(i + 1) else {
                     eprintln!("缺少 {flag} 的参数");
                     return 2;
                 };
-                if flag == "--primary" { primary = Some(PathBuf::from(v)); }
+                if flag == "--volume" { volume = Some(v.clone()); }
+                else if flag == "--primary" { primary = Some(PathBuf::from(v)); }
                 else { secondary = Some(PathBuf::from(v)); }
                 i += 2;
                 continue;
@@ -142,32 +147,40 @@ fn cmd_mirror(argv: &[String]) -> i32 {
     // 只写元数据（创建时调，不拷贝）：让界面在"建目录"之后立刻能画彩线、重开能自动
     // 回填，不必先跑一轮 --once。目录已由上一步 install 建好，这里只落 sidecar。
     if write_meta && !once {
+        // 卷名：显式 --volume 优先；否则只能是主目录叫 <卷名>.nas-mirror 的形态。
+        // 合并卷根目录（/mnt/vault-6585）这种"整个目录当主副本"必须显式给名字。
         let leaf = proot.file_name().map(|l| l.to_string_lossy().to_string());
-        let vol = leaf.as_deref().and_then(|l| l.strip_suffix(".nas-mirror"));
-        if let Some(vol) = vol {
-            let m = meta::MirrorMeta {
-                volume: vol,
-                primary: &proot.display().to_string(),
-                secondary: &sroot.display().to_string(),
-                delete_extras,
-                auto_sync,
-            };
-            match meta::write_sidecar(&proot, &m) {
-                Ok(()) => {
-                    if json { println!("{{\"ok\":true,\"meta\":\"written\"}}"); }
-                    else {
-                        let sp = meta::sidecar_path(&proot)
-                            .map(|x| x.display().to_string())
-                            .unwrap_or_default();
-                        println!("已写元数据：{sp}");
-                    }
-                    return 0;
+        let vol = volume.clone().or_else(|| {
+            leaf.as_deref()
+                .and_then(|l| l.strip_suffix(".nas-mirror"))
+                .map(|s| s.to_string())
+        });
+        let Some(vol) = vol else {
+            eprintln!("主网目录不是 <卷名>.nas-mirror 形状，也没给 --volume，写不了元数据");
+            return 1;
+        };
+        let m = meta::MirrorMeta {
+            volume: &vol,
+            primary: &proot.display().to_string(),
+            secondary: &sroot.display().to_string(),
+            delete_extras,
+            auto_sync,
+        };
+        let Some(target) = meta::sidecar_path_for(&proot, &vol) else {
+            eprintln!("写不了元数据：主目录路径认不出");
+            return 1;
+        };
+        match meta::write_sidecar_at(&target, &m) {
+            Ok(()) => {
+                if json { println!("{{\"ok\":true,\"meta\":\"written\"}}"); }
+                else {
+                    let sp = target.display().to_string();
+                    println!("已写元数据：{sp}");
                 }
-                Err(e) => { eprintln!("元数据没写：{e}"); return 1; }
+                return 0;
             }
+            Err(e) => { eprintln!("元数据没写：{e}"); return 1; }
         }
-        eprintln!("主网目录不是 <卷名>.nas-mirror 形状，写不了元数据");
-        return 1;
     }
     let src = match sync::listing(&proot) {
         Ok(v) => v,
@@ -198,17 +211,22 @@ fn cmd_mirror(argv: &[String]) -> i32 {
     // 关联分区自动选中、把设置回读到底部 RAID 页。本轮有失败就不写 —— 一份
     // "上次用的组合"配着一次没跑完的同步，回读出来反而误导人。
     if once && tally.failed == 0 {
-        if let Some(leaf) = proot.file_name() {
-            let leaf = leaf.to_string_lossy();
-            if let Some(vol) = leaf.strip_suffix(".nas-mirror") {
-                let m = meta::MirrorMeta {
-                    volume: vol,
-                    primary: &proot.display().to_string(),
-                    secondary: &sroot.display().to_string(),
-                    delete_extras,
-                    auto_sync,
-                };
-                if let Err(e) = meta::write_sidecar(&proot, &m) {
+        let leaf = proot.file_name().map(|l| l.to_string_lossy().to_string());
+        let vol = volume.clone().or_else(|| {
+            leaf.as_deref()
+                .and_then(|l| l.strip_suffix(".nas-mirror"))
+                .map(|s| s.to_string())
+        });
+        if let Some(vol) = vol {
+            let m = meta::MirrorMeta {
+                volume: &vol,
+                primary: &proot.display().to_string(),
+                secondary: &sroot.display().to_string(),
+                delete_extras,
+                auto_sync,
+            };
+            if let Some(target) = meta::sidecar_path_for(&proot, &vol) {
+                if let Err(e) = meta::write_sidecar_at(&target, &m) {
                     // 同步已经做完，元数据没落盘只是"下次回读不到"，不能报成失败。
                     errors.push(format!("同步已完成，但元数据没落盘：{e}"));
                 }

@@ -51,6 +51,8 @@ public:
     // 刻意复用 onSlotClicked 之外的同一段逻辑，避免测试走的是另一条代码
     // 路径（那样测试通过也说明不了线上行为）。
     void setMemberDevicesForTest(const QVector<QString> &devices);
+    // 探针没有"用户在卷名格里打字"这条路径，给它一个直通入口
+    void setVolumeNameForTest(const QString &name);
 
     // 同样是探针专用：塞进一个假的探测结果，然后走与 refresh() 完全相同的
     // 那段同步代码（右上角缺失提示 + 页顶通栏按钮的显隐）。装齐之后按钮该
@@ -78,6 +80,13 @@ private slots:
     void refresh();                       // 重新枚举分区与环境
     void onSlotClicked(const QString &device, int slotIndex);
     void onSlotRejected(const QString &device, int slotIndex, const QString &why);
+    // 点中的分区属于某个现存的合并卷/镜像：把那套的成员一起选上，并把引擎
+    // 切到对应的路线。返回 true = 已处理（调用方不要再走"单个加入/拒绝"）。
+    bool selectExistingArrayFor(const QString &device);
+    // 挂载点 → 盘位上的设备路径（面板上没有这块盘时返回空串）
+    QString deviceForMountPoint(const QString &mountPoint) const;
+    // 现存 mergerfs 卷的成员被选中时，mdadm 必须禁用（会抹掉这些分区）
+    bool mdadmAllowedForSelection() const;
     void onEngineChanged(int index);
     void createArray();
     void exportIscsi();
@@ -87,6 +96,9 @@ private slots:
     void teardownIscsi();
     void showStepLog(int index, bool ok, const QString &output);
     void onAllFinished(bool success);
+    // 缺 Samba 密码时当场问、当场设（两次输入一致 → smbpasswd -s -a）。
+    // 密码只走子进程 stdin，不进命令行、不进日志。
+    void askSambaPassword(const QString &user);
 
     // ── 页顶通栏「一键安装依赖的组件」（dnf / apt-get / pacman）──
     // 分四步是因为提权可能失败要重来，而装包是异步的：
@@ -106,6 +118,9 @@ private:
     // 按成员数刷新导出区：恰好 1 个才允许 SMB；从 >1 掉到 1 时自动切 SMB
     void syncExportMode(int memberCount);
     void refreshSmbWarning();
+    // 标签页高度按当前页重算（见 PageSizedTabWidget）。任何改变页内显隐或
+    // 折行的刷新之后都要调 —— sizeHint 变了不通知布局，布局不会重新给高度。
+    void syncTabHeight();
     QWidget *buildExtensionsTab();
     void refreshTvDeps();
     void onTvScanClicked();
@@ -137,6 +152,12 @@ private:
     QWidget *buildMergerBox();
     void refreshMergerBox();              // source 列表 + 合并挂载点 + 按钮/策略
     QString mergerMountPoint() const;     // /mnt/<卷名>，卷名空时为空串
+    // 所选分区的挂载点若**恰好**等于某个已挂载 mergerfs 卷的全部成员，返回那个
+    // 真挂载点（空 = 没有）。子集/超集都不算：那是要新建卷，不是沿用。
+    QString adoptedMergerMount() const;
+    // 真挂载点能不能被「挂载目录」这一格表达（只收 /mnt 的直接子目录）。
+    // /data/merged 这种装不进来：那条路线只沿用共享路径，挂载/卸载谈不上。
+    bool adoptedMountUsable() const;
 
     // 成员组合的告警与「知道了」：**两条路线共用一行**（阵列区里，不在各自那格）。
     // 同盘这件事对镜像是"零冗余"、对 mergerfs 是"没有加速也没有冗余"，话要说
@@ -223,27 +244,60 @@ private:
     QWidget *m_raidTab = nullptr;
     QLabel *m_raidHint = nullptr;      // 0/1 个成员、阵列区藏起来时的一句说明
     QPushButton *m_mountBtn = nullptr; // mergerfs：挂载合并目录（原「RAID 挂载目录」出口）
-    QPushButton *m_createBtn = nullptr;
-    QPushButton *m_exportBtn = nullptr;
-    QPushButton *m_teardownBtn = nullptr;
-    QPushButton *m_refreshBtn = nullptr;
+    QPushButton *m_createBtn = nullptr;   // ① 创建阵列：长在「RAID 带区卷」页里
+    QPushButton *m_exportBtn = nullptr;   // ② 导出 iSCSI/SMB：长在「文件共享服务」页里
+    QPushButton *m_teardownBtn = nullptr; // 撤销导出：同上，与 ② 同页
+    // 设 Samba 密码：② 导完发现映射用户没账号时会主动问（见 onAllFinished），
+    // 这里给当时点了「稍后」的人留一个入口 —— 否则唯一的补救是重导一次。
+    // 只在 SMB + 需账号密码时露出来。
+    QPushButton *m_smbPassBtn = nullptr;
+    QPushButton *m_refreshBtn = nullptr;  // 刷新：整页的，留在页底
+    // 三个主流程按钮各自长在"它要用的参数"所在的那一页里，不共用一条页底按钮行。
+    // 共用的话就得按当前页写显隐，而藏掉的那一个正是用户在当前页要做的动作
+    // （共享页里找不到「① 创建」、RAID 页里 ② 一直亮着就是这么来的）。
+    // QTabWidget 自己会藏非当前页，所以放进各自页之后不再需要任何显隐逻辑。
 
     NasController m_ctl;
     NasController::Env m_env;
     // 刚跑完的是哪一类队列。镜像同步跑完要顺手回查一次副本状态（"现在真的
     // 一致了么"），而别的队列跑完不该触发这个 —— 建阵列、导 SMB 之后去扫两遍
     // 目录既慢又莫名其妙。
-    enum class RunKind { None, MirrorSync, MirrorCreate, MergerMount, MergerCreate };
+    enum class RunKind { None, MirrorSync, MirrorCreate, MergerMount, MergerCreate,
+                         SmbExport, SmbRemove, SmbPasswd };
     RunKind m_pendingRun = RunKind::None;
     // 最近一步失败的进程输出：完成时弹诊断框要用（"哪条命令、报了什么"）。
     QString m_lastStepFail;
+    // 最近一条**成功**步的输出：② 最后那条 pdbedit -L 的结果从这里读
+    // （映射用户有没有 Samba 密码；见 onAllFinished 的 SmbExport 分支）。
+    QString m_lastStepOut;
+    // 正在跑的那一步的说明：失败时用来分清"设密码"和"设完的登录验证"哪一步断的。
+    QString m_runStepDescribe;
     // mergerfs 建目录/挂载时的合并挂载点，完成时点名它。
     QString m_pendingMergerMount;
+    // ②/撤销 那一次运行的共享名与路径（完成时的说明要点名，不能读当时输入框的
+    // 现值 —— 用户在进程跑着的时候改了输入框，说明就会指向没跑过的那个共享）。
+    QString m_pendingSmbShare;
+    QString m_pendingSmbPath;
+    QString m_pendingSmbUser;   // 这次导出的映射用户（pdbedit 那段输出按它解析）
     // 把失败输出翻成一句"疑似原因"，创建/挂载共用的判据只写一份。
     QString failureDiagnosis(const QString &out) const;
     QVector<NasBoardWidget::Disk> m_disks;
     QStringList m_sysMounts;           // 刷新时算好的系统挂载点，SMB 护栏用
-    QString m_pendingConfirmName;      // 需要手输核对的卷名
+    // 刷新时扫到的已有阵列（画盘位彩线 + 认"这批分区已经挂在哪儿"共用一份）。
+    // 只扫一次：两处各扫一遍会在同一次刷新里翻两遍 /proc，而两次结果会因为
+    // mergerfs 进程起止而不一致 —— 彩线说"已挂载"、共享页说"没挂载"。
+    QVector<Nas::ExistingArray> m_arrays;
+    // mergerfs 模式下，所选分区若**正好**是某个已挂载 mergerfs 卷的全部成员，
+    // 这里就是那个真挂载点（空 = 没有匹配的卷）。没有它的话，共享页的共享路径
+    // 是程序按卷名凭空推出来的 /mnt/<随机卷名>：重启后卷名每轮都换，那个目录
+    // 在磁盘上不存在，点② 只会报"不存在"，真挂载点从界面上碰不到（本机实测）。
+    QString m_adoptedMount;
+    QString m_pendingConfirmName;      // 需要手输核对的名字
+    // 那条"输入 X 以确认"里 X 的身份（卷名 / 共享名）。写死"卷名"是本机实测
+    // 出来的坑：撤销 SMB 共享的 rm 那一步标了破坏性，走的是同一道二次确认，
+    // 于是弹框让用户"输入卷名 X"，而 SMB 导出全程和卷名无关 —— 用户对着一个
+    // 没见过的词，只能取消。
+    QString m_pendingConfirmLabel;
     // 最近一次成功导出的对象，撤销时要用同一组值，不能让用户改完再撤
     QString m_currentIqn;
     QString m_currentBlockDev;
@@ -314,6 +368,8 @@ private:
     QWidget *m_mergerBox = nullptr;
     QLabel  *m_mergerSources = nullptr;   // 哪几个分区的挂载点被并起来
     QLabel  *m_mergerMount = nullptr;     // /mnt/<卷名>
+    // 「这一卷早就挂着，路径是检测来的不是编的」那一句：只在沿用已有卷时出现。
+    QLabel  *m_mergerAdopt = nullptr;
     QComboBox *m_policy = nullptr;        // mergerfs 写入策略（新文件落到哪个分区）
 
     // ── 页顶通栏「一键安装依赖的组件」──

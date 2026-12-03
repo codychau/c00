@@ -772,6 +772,23 @@ bool mergerfsCmdlineSources(const QStringList &argv, QStringList *sources,
     return true;
 }
 
+// 集合相等才算"这一批分区就是那个已有的卷"。QSet 比的是内容，顺序无关：
+// mergerfs 的 source 顺序决定写入策略的落点，不改变"哪几个分区在里面"这件事，
+// 所以比对必须与顺序无关（界面上点盘位的先后顺序是随机的）。
+QString mergerMountForSources(const QVector<ExistingArray> &arrays,
+                              const QStringList &sourceMounts)
+{
+    if (sourceMounts.size() < kMergerMinMembers) return QString();
+    const QSet<QString> want = QSet<QString>(sourceMounts.begin(), sourceMounts.end());
+    for (const ExistingArray &a : arrays) {
+        if (a.engine != Engine::MergerFs) continue;
+        if (a.name.isEmpty()) continue;
+        const QSet<QString> have = QSet<QString>(a.members.begin(), a.members.end());
+        if (have == want) return a.name;
+    }
+    return QString();
+}
+
 // 元数据里的 primary/secondary 是镜像目录本身（<挂载点>/<卷名>.nas-mirror）。
 // 挂载点是它的父目录 —— 回读时界面要的是挂载点，好把盘位认出来。
 bool parseMirrorMeta(const QByteArray &json, QString *volume, QString *primaryMount,
@@ -787,7 +804,14 @@ bool parseMirrorMeta(const QByteArray &json, QString *volume, QString *primaryMo
     if (vol.isEmpty() || pdir.isEmpty() || sdir.isEmpty()) return false;
 
     const QFileInfo pfi(pdir), sfi(sdir);
-    const QString pm = pfi.dir().path(), sm = sfi.dir().path();
+    // "挂载点"怎么算看主目录的形态：
+    //   · <卷名>.nas-mirror → 它是挂载点下面的目录，挂载点 = 父目录（经典形态）
+    //   · 其它（整个合并卷当主副本）→ 主目录本身就是挂载点。nasrs 把这种
+    //     sidecar 写在主目录里面，回读时必须按这个形态还原，否则会算成
+    //     它的父目录（/mnt），自动回填就指向一个不存在的挂载点。
+    const bool pShaped = pfi.fileName() == vol + QStringLiteral(".nas-mirror");
+    const QString pm = pShaped ? pfi.dir().path() : pfi.absoluteFilePath();
+    const QString sm = sfi.dir().path();
     if (pm.isEmpty() || sm.isEmpty() || pm == sdir || sm == pdir) return false;
 
     if (volume)        *volume = vol;
@@ -913,7 +937,131 @@ QString validateSharePath(const QString &path)
     return QString();
 }
 
-// 把值安全地写进 ini：转义会让 share 段错位的字符。
+// Samba 的 systemd 单元名。发行版叫法不一样：
+//   Debian/Ubuntu、Arch   → smbd.service
+//   RHEL/Fedora/openEuler/SUSE → smb.service
+// 只认一个名字的代价是本机实测出来的：openEuler 26.09 的 Samba 单元叫
+// smb.service，程序原先只认 smbd.service，于是 smbd 与 testparm 明明都在，
+// 界面还报"服务单元缺"，导出被挡；reload 那一步会对着不存在的单元跑。
+// 候选顺序按上面的常见叫法。返回不带 .service 的名字（systemctl 两种写法都吃）。
+QString smbUnitName(const QStringList &unitDirs)
+{
+    const QStringList candidates = { "smbd", "smb", "samba" };
+    for (const QString &dir : unitDirs) {
+        for (const QString &u : candidates) {
+            if (QFileInfo::exists(dir + QLatin1Char('/') + u + ".service"))
+                return u;
+        }
+    }
+    return QString();
+}
+
+// 逐行看 include 关键字，值按空白分词后找 indexPath。不认通配符的写法
+// （include = /etc/samba/smb.d/*.conf）：那一条**不算数** —— 实测 Samba 读不出
+// 片段，认了就是骗界面"环境就绪"。
+bool smbIncludePresent(const QString &smbConfText, const QString &indexPath)
+{
+    if (indexPath.isEmpty()) return false;
+    for (const QString &raw : smbConfText.split(QLatin1Char('\n'))) {
+        const QString t = raw.simplified();
+        if (t.startsWith(QLatin1Char('#')) || t.startsWith(QLatin1Char(';'))) continue;
+        if (!t.startsWith(QLatin1String("include"), Qt::CaseInsensitive)) continue;
+        const QString val = t.section(QLatin1Char('='), 1).trimmed();
+        for (const QString &one : val.split(QRegularExpression("\\s+")))
+            if (one == indexPath) return true;
+    }
+    return false;
+}
+
+// 把 include 行插进主配置全文，返回**新的整份内容**。已经有那一行时原样返回
+// （调用方不该进来，兜一道底）。带一行注释，让人事后能在主配置里认出这是程序加的。
+//
+// **插的位置是实测出来的**：紧跟 [global] 段头之后插，Samba 会把片段里开的段
+// 当成"当前段"，[global] 剩下的参数全落进那个共享段里 —— testparm 每次reload都报
+// "Global parameter workgroup found in service section!"（实测 5 条）。插到
+// [global] **段尾**（下一个段头之前）就干净：无告警、片段读得到。所以这里认的是
+// 段尾。没有 [global] 段头、或 [global] 之后没有别的段头时，添在文件末尾，实测
+// 同样生效（include 是 (S) 参数，放在段里合法，片段照样被读）。
+QString insertSmbInclude(const QString &smbConfText, const QString &indexPath)
+{
+    if (indexPath.isEmpty()) return smbConfText;
+    if (smbIncludePresent(smbConfText, indexPath)) return smbConfText;
+
+    const QString block = QStringLiteral(
+        "   # server-toolbox：共享片段索引（Samba 的 include 不认通配符，索引逐条列出片段）\n"
+        "   include = %1\n").arg(indexPath);
+
+    const QStringList lines = smbConfText.split(QLatin1Char('\n'));
+    QString out;
+    bool inGlobal = false, inserted = false;
+    for (const QString &l : lines) {
+        const QString t = l.simplified();
+        if (t.compare(QLatin1String("[global]"), Qt::CaseInsensitive) == 0) {
+            inGlobal = true;
+            out += l; out += QLatin1Char('\n');
+            continue;
+        }
+        // 下一个段头就是 [global] 段的结尾：include 要在它**之前**落地
+        if (inGlobal && !inserted && t.startsWith(QLatin1Char('[')) && t.endsWith(QLatin1Char(']'))) {
+            out += block;
+            inserted = true;
+            inGlobal = false;
+        }
+        out += l;
+        out += QLatin1Char('\n');
+    }
+    if (!inserted) out += block;   // 没有 [global] 段头，或 [global] 在最后
+    return out;
+}
+
+// 索引正文。每行一个 include = 具体文件。任一路径不合规矩整份作废：
+// 索引是程序全权拥有的文件，写半份带病索引比不写更糟 —— 后面每条共享
+// 都建立在它上面，而 testparm 只报"这一段读不到"，谁都不会想到是索引坏了。
+// 空列表是正常结果（没有共享了），返回空正文、ok 为真。
+QString smbIndexContent(const QStringList &fragmentPaths, bool *ok)
+{
+    if (ok) *ok = true;
+    QString out;
+    for (const QString &raw : fragmentPaths) {
+        const QString p = raw.trimmed();
+        if (p.isEmpty())                       { if (ok) *ok = false; return QString(); }
+        if (!p.startsWith(QLatin1Char('/')))   { if (ok) *ok = false; return QString(); }
+        if (p.contains(QRegularExpression("[ \\t\\n\\r]"))) {
+            if (ok) *ok = false;
+            return QString();
+        }
+        out += QStringLiteral("include = %1\n").arg(p);
+    }
+    return out;
+}
+
+SmbPassdbProbe parsePdbeditList(const QString &output, const QString &user)
+{
+    // pdbedit -L 在本机（Samba 4.22.5）每个账号一行：`用户名:uid:注释`。
+    // 读不到密码库时它打的那些话（tdbsam_open / User Search failed 等）
+    // **退出码仍是 0**，所以只能逐行看内容。
+    SmbPassdbProbe r;
+    for (const QString &ln : output.split(QLatin1Char('\n'))) {
+        const QString t = ln.trimmed();
+        if (t.isEmpty()) continue;
+        // 错误行/别的后端：不下结论（域里账号不在本地库里，"没设过"是错话）
+        if (t.contains(QLatin1String("tdbsam"), Qt::CaseInsensitive)
+            || t.contains(QLatin1String("Failed"), Qt::CaseInsensitive)
+            || t.contains(QLatin1String("not found"), Qt::CaseInsensitive)
+            || t.contains(QLatin1String("not supported"), Qt::CaseInsensitive)
+            || t.contains(QLatin1String("ldapsam"), Qt::CaseInsensitive)
+            || t.contains(QLatin1String("winbind"), Qt::CaseInsensitive)
+            || t.contains(QLatin1String("Unable"), Qt::CaseInsensitive)
+            || t.contains(QLatin1String("denied"), Qt::CaseInsensitive)) {
+            r.known = false;
+            continue;
+        }
+        if (!user.isEmpty() && t.startsWith(user + QLatin1Char(':')))
+            r.hasUser = true;
+    }
+    return r;
+}
+
 static QString iniEscape(const QString &v)
 {
     QString out;
@@ -1406,7 +1554,8 @@ const QVector<DepSpec> &nasDepSpecs()
           {},
           {} },
 
-        // Samba：smbd 与 smbd.service 都在 samba 包里。Debian/Ubuntu 把
+        // Samba：smbd 与单元文件都在 samba 包里（单元名随发行版：smbd.service
+        // 或 smb.service，见 Nas::smbUnitName）。Debian/Ubuntu 把
         // testparm（离线校验 smb.conf 的那个）拆进了 samba-common-bin，
         // 少了它 SMB 页会一直报"无法校验"，所以 apt 这条带两个包；
         // Fedora 与 Arch 的 testparm 就在 samba 里，一个就够。

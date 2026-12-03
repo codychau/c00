@@ -280,6 +280,16 @@ bool parseMirrorMeta(const QByteArray &json, QString *volume, QString *primaryMo
 bool mergerfsCmdlineSources(const QStringList &argv, QStringList *sources,
                             QString *mountPoint);
 
+// 从已检测到的阵列里，找出"成员恰好是 sourceMounts 这一批"的 mergerfs 挂载点。
+// 为本机实测写的：程序原先只按卷名凭空推 /mnt/<卷名>，而启动时 mergerfs 卷早就
+// 挂着（上一轮自己挂的），于是共享页的共享路径指向一个**不存在的目录**，点② 报
+// "不存在"，卸载按钮也对着空目录，真挂载点从界面上碰不到。
+// 判据是集合相等（顺序无关，mergerfs 的 source 顺序只影响写入策略）：
+// 选一个成员（子集）不算，选三个（超集）也不算 —— 那是要新建卷，不是沿用。
+// 没有匹配返回空串。
+QString mergerMountForSources(const QVector<ExistingArray> &arrays,
+                              const QStringList &sourceMounts);
+
 // IQN：遵循 ietf.2007-06 规范，反序域名 + 日期 + 序号
 // 例：iqn.2026-11.com.example:servertoolbox-01
 QString makeIqn(const QString &reverseDomain, const QString &dateYYMM,
@@ -328,6 +338,67 @@ QString makeShareSection(const SmbShare &share);
 // Samba 会拒绝某些字符出现在路径配置里，这里做保守转义/校验。
 // 返回空串表示可安全写入 smb.conf，否则返回拒绝原因。
 QString validateSharePath(const QString &path);
+
+// Samba 的 systemd **单元名**。这一句是为本机实测写的：本程序原先只认
+// smbd.service（Debian/Ubuntu、Arch 的叫法），而 openEuler 26.09 装完 Samba
+// 之后单元文件叫 **smb.service**（本机 /usr/lib/systemd/system/smb.service
+// 在、smbd.service 不在），RHEL/Fedora/SUSE 系同样是 smb.service。只认一个
+// 名字的结果是：smbd 与 testparm 都在，界面照样报"服务单元缺"、导出被挡，
+// 而 reload 那一步会对着不存在的单元跑。
+// 返回**不带 .service 的单元名**（systemctl 两种都接受），找不到返回空串。
+// 候选顺序按发行版常见叫法：smbd → smb → samba。
+QString smbUnitName(const QStringList &unitDirs);
+
+// ── 主 smb.conf 里的 include 行 ──
+// 程序把每个共享写成 /etc/samba/smb.d/<共享名>.conf 片段，而 Samba 只读
+// 主配置 include 指向的路径 —— 少这一行，共享"导出成功"却不生效，且
+// testparm 校验的是主配置，连片段的语法错误都测不出来。
+// 本机（openEuler 26.09，Samba 4.22.5）实测：smb.conf 里只有
+// include = /etc/samba/usershares.conf，没有指向片段目录的行。
+//
+// **include 不认通配符、也不认目录**（实测：include = /x/*.conf 那一段
+// 配置完全不进 testparm 的输出；samba 邮件列表 2017 年官方答复同样是
+// "neither supports directory paths nor wildcards"）。所以"主配置写
+// include = /etc/samba/smb.d/*.conf"这条最省事的写法是**假**的。真正能用的
+// 组织是：一个索引文件（/etc/samba/server-toolbox.conf）逐条 include 每个
+// 片段，主配置只 include 那个索引 —— 索引是程序自己的文件，主配置只加一行。
+// 实测过：[global] 段头后插 include = 索引，索引里两条 include 各指一个片段，
+// testparm 把两个共享段都读出来。include 放在文件末尾（没有 [global] 头时）
+// 同样生效，也是实测的。
+
+// 主配置全文里有没有 include 指向 indexPath 这一份。逐行看 include 关键字，
+// 值按空白分词（Samba 的 include 可以一次列好几个文件）。
+bool smbIncludePresent(const QString &smbConfText, const QString &indexPath);
+
+// 把 include 行插进主配置全文，返回**新的整份内容**。已经有那一行时原样返回。
+// 位置是实测的：**[global] 段尾**（下一个段头之前）。紧跟段头插会把 [global]
+// 的剩余参数灌进片段开的段里，testparm 每条都报"Global parameter X found in
+// service section!"；段尾插干净。没有 [global] 段头时添在文件末尾，实测也生效。
+QString insertSmbInclude(const QString &smbConfText, const QString &indexPath);
+
+// 索引文件的正文：每个片段一行 "include = <路径>"。任一路径不是绝对路径或
+// 含空白/换行时，*ok 置 false 并返回空串（整份索引作废，不"清洗后照写"）。
+// **空列表是合法的**：撤销掉最后一个共享就是要写一份空索引。调用方不能拿
+// "返回空串"当失败判据 —— 探针实测这一条把撤销整条链吃掉了（撤销最后一个共享
+// 生成 0 步，② 的撤销点了什么也不做）。用 ok 出参把"作废"和"没共享"分开。
+QString smbIndexContent(const QStringList &fragmentPaths, bool *ok = nullptr);
+
+// 映射用户到底能不能登录这个 Samba —— 解析 `pdbedit -L` 的输出。
+//
+// 为什么要有这一条：本机实测（Samba 4.22.5、tdbsam）非 root 读
+// /var/lib/samba/private/passdb.tdb 是 EACCES，`pdbedit -L` 打
+// "tdbsam_open: Failed to open/create TDB passwd" 却仍以 **退出码 0** 结束 ——
+// 所以既不能在界面层探测，也不能拿退出码当判据，只能读输出。② 那条链本来就
+// 有一次 root 授权，把这一步并进去，顺带查一次，不额外弹框。
+//
+// known=false：输出像错误（不是本地 tdbsam、读不到、ldap/winbind/AD 等），
+// 这时**不下结论** —— 域里的账号根本不在本地库里，说"没设过"是错的。
+struct SmbPassdbProbe
+{
+    bool known = true;     // 这份输出能用来判断"本机 tdbsam 里有没有这个账号"
+    bool hasUser = false;  // user 在输出里有一行（`user:uid:...`）
+};
+SmbPassdbProbe parsePdbeditList(const QString &output, const QString &user);
 
 // 由分区名/挂载点生成一个合法且可读的默认共享名，避免用户手输踩坑。
 // 例如挂载点 /mnt/d → "d"；分区 sda1 无挂载点 → "sda1"。结果会经过

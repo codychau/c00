@@ -38,6 +38,24 @@ public:
         // 要写进子进程 stdin 的行（targetcli 的命令序列走这里，
         // 避免拼 shell 字符串 —— 那是把注入口留在最需要 root 的地方）
         QStringList stdinLines;
+        // 这条命令需要 root，但程序名不是 pkexec（例如 systemctl）：
+        // 它会被合进同一次提权的脚本里，而不是单独跑一遍注定失败的命令。
+        // 实测：非 root 的 systemctl reload-or-restart 回
+        // "Interactive authentication required"（沙盒里跑出来的）。
+        bool needsRoot = false;
+        // 只查询、不改动的那类（例如 pdbedit -L）：失败不该中断整条链。
+        // 合成脚本时给它补 `|| true`，输出照旧留给页面解析。
+        bool optional = false;
+        // 一条提权脚本里装的几条子命令（见 bundlePrivSteps）。
+        // 空 = 这就是一条独立命令，确认框照 program/args 显示。
+        // 非空 = program/args 是那**一个**脚本，确认框逐条摊开这些子命令，
+        // 让用户看到的条数和真执行的条数一致。
+        struct Sub
+        {
+            QString describe;   // 给用户看的一句话
+            QString command;    // 脚本里真那一行的命令（正文不在这里）
+        };
+        QVector<Sub> subs;
     };
 
     // 一键安装的成品：页面只管展示 rows/commands、把 script 交给 sudo。
@@ -80,16 +98,35 @@ public:
 // SMB 相关：Samba 是可选功能，不能并进 RAID/iSCSI 那批缺失项里，
 // 否则没装 Samba 的用户连 RAID 都会被提示环境未就绪。
     bool smbd       = false;      // smbd 在不在
-bool testparm   = false;      // 能否离线校验 smb.conf
-bool smbService = false;      // systemd 是否有 smbd.service
+    bool testparm   = false;      // 能否离线校验 smb.conf
+    // 单元名随发行版变（smbd.service 只在 Debian/Ubuntu/Arch，RHEL/Fedora/
+    // openEuler/SUSE 叫 smb.service —— 本机实测）。空串 = 这一家找不到单元文件。
+    QString smbUnit;          // 不带 .service，直接喂给 systemctl
+    bool smbService = false;  // 找得到单元文件
+    // 主 smb.conf 有没有 include 本程序的索引文件（/etc/samba/server-toolbox.conf）。
+    // 没有的话片段写进去 Samba 读不到 —— 导出"成功"却什么也没发生。缺这一行
+    // **不挡导出**：② 的计划里带两步（备份主配置 + 把 include 加进 [global]），
+    // 逐条确认后才执行。见 Nas::smbIncludePresent 的注释（通配符那条是假的）。
+    bool smbIncludeOk = false;
+    // 主配置在不在、读不读得到。Samba 装好但没有 smb.conf（裸包装完没跑过
+    // 配置工具）时，"备份 + 加 include"这两步没有对象，必须先挡住。
+    bool smbConfPresent = false;
+    // SELinux 是不是 Enforcing。是的话 Samba 还要过一道标签检查：本机实测
+    // /mnt/vol1 是 unlabeled_t、mergerfs 挂载点是 fusefs_t，smbd_t 默认都读不了
+    // —— 客户端登进来能过认证，一进共享就"没有权限"。② 的计划里会带上把
+    // samba_export_all_rw / samba_share_fusefs 打开的步骤（同一批提权里做）。
+    bool selinuxEnforcing = false;
     // ── 一键安装（页顶那个通栏按钮）用 ──
     // 用哪家包管理器。None = 认不出 dnf/apt-get/pacman 里的任何一家，
     // 这时按钮点下去只会解释"为什么没法装"，不会去猜一个命令跑。
     Nas::Pkg pkg = Nas::Pkg::None;
     QStringList missingDeps;      // 缺的依赖，按探测用的可执行名（喂给包名表）
     QStringList missingDepLabels; // 同一批的人话名，界面直接显示
-        QStringList missing;          // 人类可读的缺失项
-        bool readyForSmb() const { return smbd && testparm && smbService; }
+    QStringList missing;          // 人类可读的缺失项
+    // SMB 就绪的四条：smbd、testparm、单元文件、主配置读得到。
+    // include 行不在这一条里 —— 它缺了由② 的计划补（用户逐条确认），不是挡门。
+    // 主配置读不到是硬挡：程序不知道往哪儿加那一行，加坏了是整机共享全停。
+    bool readyForSmb() const { return smbd && testparm && smbService && smbConfPresent; }
     // mergerfs 那条能不能跑：二进制 + /dev/fuse + fusermount3，三个都要。
     // 与 nasrs 无关（镜像路线不碰 FUSE，RAID0 那格也不碰 nasrs 了）。
     bool readyForMerger() const { return mergerfsBinary && fuseDevice && fuseMount; }
@@ -165,10 +202,13 @@ QVector<Step> planRaidfsUnmount(const QString &mountPoint) const;
     // 一轮同步。**故意不套 pkexec**：镜像写的就是用户自己的目录，
     // 用 root 跑会把副本里的文件全变成 root 所有，回头 Samba 写不进去，
     // 还得再补一轮 chown —— 为省事提权，最后往往更麻烦。
+    // volumeName 会作为 --volume 传给 nasrs：主副本是合并卷根目录这类
+    // "整个目录当主副本"时，nasrs 靠它才写得出 <卷名>.nas-mirror.meta.json。
     QVector<Step> planMirrorSync(const QString &primaryDir,
                                  const QString &secondaryDir,
                                  bool deleteExtras,
-                                 bool autoSync) const;
+                                 bool autoSync,
+                                 const QString &volumeName = QString()) const;
 
     // 状态查询（只读，与 probe() 同类：不提权、不改任何东西）。
     struct MirrorStatus
@@ -202,15 +242,26 @@ QVector<Step> planRaidfsUnmount(const QString &mountPoint) const;
     // 再过一遍包名白名单，任何不合规矩的名字都会让整批作废而不是"清洗后照跑"。
     InstallPlan planInstallDeps(const Env &env) const;
 
-// SMB：把单个分区路径作为共享导出。写入 /etc/samba/smb.d 下的独立片段，
-// 不直接改主 smb.conf（便于撤销、也避免和发行版自带配置打架）。
+// SMB：把单个分区路径作为共享导出。每个共享一个片段文件 /etc/samba/smb.d/<名>.conf，
+// 外加一份索引 /etc/samba/server-toolbox.conf 逐条 include 这些片段（Samba 的
+// include 不认通配符，实测）。主 smb.conf 只在缺 include 行时被动：先备份、
+// 把一行 include 加进 [global]，整条链在界面上逐条摊开确认（见 Nas::smbIncludePresent
+// 的注释，以及 planSmbExport 里那两步）。
 // shareSection 由 Nas::makeShareSection 生成（已做 ini 转义）。
 // 返回的命令**不含** smbpasswd：改用户密码永远是单独的手动步骤，
 // 不混进这条链，免得一次确认顺带把用户 Samba 密码改了。
 QVector<Step> planSmbExport(const QString &shareName,
                             const QString &shareSection) const;
-// 撤销：删掉该片段并 reload。文件名按共享名推导，可预测、好核对。
+// 撤销：删片段、重写索引、reload。索引重写是必须的 —— 删了片段而索引还
+// include 它，Samba 读一条指向不存在文件的 include（实测 testparm 不报错，
+// smbd 也只是忽略），留下的是"看着像坏了"的配置。
 QVector<Step> planSmbRemove(const QString &shareName) const;
+
+// 给映射用户设 Samba 密码（`smbpasswd -s -a <user>`）。
+// 密码只走 stdin：**不进 argv、不进日志**（run() 会把 program+args 记进 LogPage，
+// 而这里 args 里只有用户名）。-s 是 smbpasswd 的静默模式，从标准输入读两遍新密码。
+// 用户名校验不过、密码为空 → 返回空表（整条作废，不做"清洗后照跑"）。
+QVector<Step> planSambaPassword(const QString &user, const QString &password) const;
 
     // ── 执行 ──
     // 按序执行；任一步失败立即停止并把 stderr 交给 stepFailed。
@@ -230,6 +281,13 @@ private:
     void pumpQueue();
     // 工具名 → 绝对路径（PATH 缺 sbin 时的兜底，见 .cpp 的 findTool）
     QString resolvedProgram(const QString &name) const;
+    // 把一批需要 root 的命令合成**一个**提权脚本（一次授权）。
+    // 见 .cpp 里 bundlePrivSteps 的注释：polkit 授权按 pkexec 调用弹，逐条跑
+    // 就是逐次密码框。返回 1 条 Step（subs 里带着全部子命令），生成失败返回空。
+    QVector<Step> bundlePrivSteps(const QVector<Step> &steps, const QString &describe) const;
+    // 整条计划版的合成：**连续**的提权步并成一次授权，非提权步（nasrs 一类以
+    // 普通用户跑才有正确文件属主的）留在脚本外，原样保留顺序。
+    QVector<Step> bundlePrivRuns(const QVector<Step> &steps, const QString &title) const;
 
     QVector<Step> m_queue;
     int m_queueIndex = 0;

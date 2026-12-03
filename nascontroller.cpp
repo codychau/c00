@@ -16,6 +16,9 @@
 #include <algorithm>     // std::sort：探测结果排序，界面颜色才稳定
 #include <unistd.h>      // getuid/getgid：建副本目录时要按当前用户的属主建
 
+// 定义在 privPrefix 旁边；probe() 在文件更前面用到它，先声明。
+static bool selinuxEnforcingNow();
+
 // ─────────────────────────────────────────────────────────────
 //  已在本机实证的 LIO 事实（解析 /lib/modules/.../*.ko 的 modinfo 与
 //  Ubuntu 包内容得到，不是文档记忆）：
@@ -133,6 +136,50 @@ QString NasController::mergerfsBinaryPath()
     return QStandardPaths::findExecutable("mergerfs");
 }
 
+// systemd 的单元目录，多列几家不是图省事：多数发行版这几家是同一份（symlink），
+// 而 64 位的 Fedora/openEuler 把单元装在 /usr/lib64/systemd/system。本机
+// （openEuler 26.09）实测 smb.service 在 /usr/lib/systemd/system 与
+// /lib/systemd/system 两处都有，smbd.service 一处都没有。少列一家就是
+// "Samba 装了、程序说没装"。
+static QStringList smbUnitDirs()
+{
+    return { "/etc/systemd/system", "/usr/lib/systemd/system", "/lib/systemd/system",
+             "/usr/lib64/systemd/system", "/lib64/systemd/system" };
+}
+
+// 本机的 Samba 单元名（smbd / smb / 空）。候选与理由见 Nas::smbUnitName。
+static QString smbUnit()
+{
+    return Nas::smbUnitName(smbUnitDirs());
+}
+
+// SMB 的三份路径。索引文件放在主配置同一个目录里、但**不在片段目录内**：
+// 片段名由共享名推导（smbConfPath 只把非法字符换成下划线），共享名 "index"
+// 就会生成和索引同名的片段，两边互相覆盖。放在 smb.d 外面这层冲突不存在。
+static QString smbMainConf()    { return "/etc/samba/smb.conf"; }
+static QString smbFragmentDir() { return "/etc/samba/smb.d"; }
+static QString smbIndexPath()   { return "/etc/samba/server-toolbox.conf"; }
+
+// 主配置全文。读不到返回空串（界面把"读不到"当成没有主配置，不猜内容）。
+static QString readSmbMainConf()
+{
+    QFile f(smbMainConf());
+    if (!f.open(QIODevice::ReadOnly | QIODevice::Text)) return QString();
+    return QString::fromUtf8(f.readAll());
+}
+
+// 片段目录里现有的 .conf（不含索引）。目录不存在时是空表。
+// 以普通用户读：目录是 install -m 0755 建的，世界可读，不需要提权。
+static QStringList smbExistingFragments()
+{
+    QDir dir(smbFragmentDir());
+    if (!dir.exists()) return {};
+    const QStringList all = dir.entryList({"*.conf"}, QDir::Files, QDir::Name);
+    QStringList out;
+    for (const QString &f : all) out << dir.absoluteFilePath(f);
+    return out;
+}
+
 NasController::Env NasController::probe() const
 {
     Env e;
@@ -141,6 +188,8 @@ NasController::Env NasController::probe() const
     e.losetup     = !findTool("losetup").isEmpty();
     e.nasrsBinary = !nasrsBinaryPath().isEmpty();
     e.mergerfsBinary = !mergerfsBinaryPath().isEmpty();
+
+    e.selinuxEnforcing = selinuxEnforcingNow();
 
     // FUSE：raidfs 挂目录靠它，与 iSCSI 的依赖完全是两套。
     //   · /dev/fuse 是字符设备，不在就一律挂不了；
@@ -178,8 +227,20 @@ NasController::Env NasController::probe() const
 // SMB：smbd 多在 /usr/sbin，findTool 已覆盖该路径
 e.smbd     = !findTool("smbd").isEmpty();
 e.testparm = !findTool("testparm").isEmpty();
-e.smbService = QFileInfo::exists("/usr/lib/systemd/system/smbd.service")
-            || QFileInfo::exists("/lib/systemd/system/smbd.service");
+// 单元名随发行版变（本机 openEuler 是 smb.service，Debian/Ubuntu/Arch 是
+// smbd.service）。写死一个名字的后果实测过：Samba 装好了，界面报"服务单元缺"，
+// 导出被挡，reload 还会对着不存在的单元跑。
+e.smbUnit    = smbUnit();
+e.smbService = !e.smbUnit.isEmpty();
+    // 主配置是 world-readable（本机实测 644 root），读不到就当没有：读不到
+    // 就导不出 —— 程序不会去猜主配置长什么样，也不会往一个不存在的文件上
+    // 追加 include 行（那样"导出成功"是假的）。
+    const QString smbConfText = readSmbMainConf();
+    e.smbConfPresent = QFileInfo(smbMainConf()).isReadable();
+    // 只认"include 指向本程序的索引文件"这一种写法。界面原先认
+    // include = /etc/samba/smb.d/*.conf，实测那样 Samba 读不出片段 —— 认了
+    // 就是让用户看见"环境就绪"然后共享根本不存在。见 Nas::smbIncludePresent。
+    e.smbIncludeOk = Nas::smbIncludePresent(smbConfText, smbIndexPath());
 
     // configfs 是否挂载：LIO 的一切都建立在它上面
     QFile mounts("/proc/mounts");
@@ -270,7 +331,14 @@ NasController::existingArrays(const QStringList &localMountPoints) const
     // 读不到的卷退回"按目录名归组"（只认得出哪些挂载点上有镜像）。
     {
         QMap<QString, Nas::ExistingArray> byVol;      // 卷名 → 已认出的镜像
-        for (const QString &root : localMountPoints) {
+        // 主副本可能整个就是合并卷的挂载点（/mnt/vault-6585），它的 sidecar
+        // 在那个目录里；而它不是分区挂载点，不在 localMountPoints 里。
+        // 合并卷已经在上面的 ② 段认出来了，把它们的挂载点一并纳入扫描。
+        QStringList scanRoots = localMountPoints;
+        for (const Nas::ExistingArray &a : out)
+            if (a.engine == Nas::Engine::MergerFs && !a.name.isEmpty())
+                scanRoots << a.name;
+        for (const QString &root : scanRoots) {
             if (root.isEmpty()) continue;
 
             const QStringList metas = QDir(root).entryList(
@@ -383,6 +451,36 @@ static QStringList privPrefix()
     return (geteuid() == 0) ? QStringList{} : QStringList{ QStringLiteral("pkexec") };
 }
 
+// SELinux 现在是不是 Enforcing：/sys/fs/selinux/enforce 里 "1" 是，"0" 是
+// Permissive，文件不存在 = 没开。只认 Enforcing —— Permissive 下拦截只记
+// 日志、不挡路，没必要去改系统策略。
+static bool selinuxEnforcingNow()
+{
+    QFile f("/sys/fs/selinux/enforce");
+    if (!f.open(QIODevice::ReadOnly)) return false;
+    return f.readAll().trimmed() == "1";
+}
+
+// 这个路径是不是一个已经在用的 mergerfs 挂载点。
+// 镜像允许"整个合并目录"当主副本（用户要的是 A+B 的合并内容同步到 C），
+// 而那种路径不会是 <卷名>.nas-mirror 形状。只认 /proc/mounts 里真挂着的那一行，
+// 不凭"目录看起来像" —— 这条判据放在这里还负责挡"把随便一个目录当主副本"。
+static bool isMergerfsMountPoint(const QString &path)
+{
+    QFile f("/proc/mounts");
+    if (!f.open(QIODevice::ReadOnly)) return false;
+    const QString clean = QDir::cleanPath(path);
+    for (const QByteArray &line : f.readAll().split('\n')) {
+        const QList<QByteArray> parts = line.simplified().split(' ');
+        if (parts.size() < 3) continue;
+        if (parts.at(2) != "fuse.mergerfs") continue;
+        QString mp = QString::fromUtf8(parts.at(1));
+        mp.replace("\\040", " ");   // /proc/mounts 把空格转义成 \040
+        if (QDir::cleanPath(mp) == clean) return true;
+    }
+    return false;
+}
+
 QVector<NasController::Step>
 NasController::planMergerfsCreate(const Nas::Plan &plan, const QString &mountPoint) const
 {
@@ -434,28 +532,39 @@ NasController::planMergerfsMount(const Nas::Plan &plan, const QString &mountPoin
     QStringList srcs;
     for (const Nas::Member &m : plan.members) srcs << m.filePath;
 
-    Step mt;
-    // 挂载要 root，这一条不是随便选的：
-    //   · 用户挂的 FUSE 目录默认**只有挂载者能读**（allow_other 还要
-    //     /etc/fuse.conf 里的 user_allow_other），而 SMB 那出口是 smbd（root）
-    //     去读它 —— 挂上了却共享不出东西，是最难查的那种"界面说成功、别人读不到"。
-    //   · root 挂载 + allow_other 让 smbd 与访客都读得到。
-    // 前缀按 euid 走（privPrefix）：部署环境 start.sh 就是 root 跑的，容器里没有
-    // polkit 会话总线，pkexec 在那里只会回一句"Refusing to render service to
-    // dead parents"（实测退出码 127）。root 直接跑就够，授权对话框是给非 root
-    // 桌面会话的。
     const QStringList priv = privPrefix();
-    mt.program = priv.isEmpty() ? bin : QStringLiteral("pkexec");
+
+    // POSIX 单引号转义：'…' 里的 ' 换成 '\''，其余照原样。挂载点与 source 都过了
+    // validateMountPoint / validateMergerSource，这里只为把 token 原封不动喂给 shell。
+    auto shq = [](const QString &t) {
+        QString q = t;
+        q.replace(QLatin1Char('\''), QStringLiteral("'\\''"));
+        return QLatin1Char('\'') + q + QLatin1Char('\'');
+    };
+
+    // 建目录 + 挂载合成**一条** root 命令，经一次 pkexec：只弹一个授权对话框。
+    // 分两条时 lxpolkit 这类最小 agent 不复用 polkit 的 5 分钟授权时间戳，第二次
+    // pkexec 会再弹一次 —— 用户看到"同时两个框"。合成一条就把两次授权压成一次。
+    // 参数列表里 mergerfsArgs 已逐个转义，join 前先把每个 token 单引号包起来。
+    QStringList merged;
+    for (const QString &a : Nas::mergerfsArgs(srcs, mountPoint, plan.mergerPolicy))
+        merged << shq(a);
+
+    const QString scriptSafe = QStringLiteral("install -d -m 0755 %1 && %2 %3")
+                                   .arg(shq(mountPoint), shq(bin), merged.join(QStringLiteral(" ")));
+
+    Step mt;
+    mt.program = priv.isEmpty() ? QStringLiteral("bash") : QStringLiteral("pkexec");
     QStringList mtArgs = priv;
-    if (!priv.isEmpty()) mtArgs << bin;   // 同上：只有 pkexec 才把程序名当参数
-    mtArgs << Nas::mergerfsArgs(srcs, mountPoint, plan.mergerPolicy);
+    if (!priv.isEmpty()) mtArgs << QStringLiteral("bash");
+    mtArgs << QStringLiteral("-c") << scriptSafe;
     mt.args = mtArgs;
     mt.describe = QString("mergerfs：把 %1 个分区并成 %2（策略 %3，可用 = 各分区空闲之和）")
                       .arg(int(srcs.size())).arg(mountPoint).arg(Nas::mergerPolicyLabel(plan.mergerPolicy));
-    // 标 destructive：这一步会在挂载目录上盖一个文件系统。挂载可撤销（卸载就
-    // 恢复），但它让目录里原有的内容暂时看不见 —— 用户若以为文件丢了会慌，
-    // 所以要走确认，不能省。
-    mt.destructive = true;
+    // 不标 destructive：挂载可撤销（卸载即恢复），目录原有内容只是暂时被盖住。
+    // 破坏性标记会触发「手输卷名二次核对」这道闸，对 mergerfs 这种可撤销操作
+    // 是把人问懵的多余一步，所以这里只留「看命令 + Yes/No」这一道确认。
+    mt.destructive = false;
     steps.append(mt);
 
     return steps;
@@ -520,6 +629,10 @@ NasController::planIscsiExport(const QString &backingPath, const QString &iqn,
     modconf.args = { "tee", "/etc/modules-load.d/server-toolbox-iscsi.conf" };
     // 内容通过 describe 说明，实际由调用方以 heredoc 方式提供；
     // 这里不用 shell 重定向（拼字符串 = 注入口），改由 tee 读 stdin。
+    // 早先这里**没有** stdinLines：`pkexec tee <path>` 读的是应用的 stdin，
+    // 而 QProcess 只在 stdinLines 非空时才关闭写端 —— tee 就一直等输入，
+    // 界面卡在这一步。现在把内容写明白（三行模块名），heredoc 交付后关闭。
+    modconf.stdinLines = { "target_core_mod", "target_core_iblock", "iscsi_target_mod" };
     modconf.describe = "写入 /etc/modules-load.d/server-toolbox-iscsi.conf"
                        "（内容：target_core_mod / target_core_iblock / iscsi_target_mod）";
     modconf.destructive = false;
@@ -565,7 +678,8 @@ NasController::planIscsiExport(const QString &backingPath, const QString &iqn,
     tc.stdinLines = cmds;      // 见 Step 的新字段
     steps.append(tc);
 
-    return steps;
+    // 5 条命令一次授权（见 bundlePrivSteps 的实测说明：逐条 pkexec = 逐次密码框）
+    return bundlePrivRuns(steps, QString("导出 iSCSI %1").arg(iqn));
 }
 
 QVector<NasController::Step>
@@ -606,18 +720,139 @@ NasController::planIscsiTeardown(const QString &iqn, const QString &backingPath)
         l.destructive = false;
         steps.append(l);
     }
-    return steps;
+    // 一次授权。set -e 保证 targetcli 失败时不会跑到 losetup（EBUSY 那条路径
+    // 原本靠 steps 的顺序挡，现在靠脚本内的顺序挡，语义一样）。
+    return bundlePrivRuns(steps, QString("撤销 iSCSI 导出 %1").arg(iqn));
 }
 
 // SMB 片段文件：/etc/samba/smb.d/<name>.conf
-// 主 smb.conf 需 include /etc/samba/smb.d/*.conf；很多发行版默认没有这一行，
-// 这里不自动改主配置，交给 UI 提示（自动改主 smb.conf 风险太高）。
+// 片段靠索引文件被 Samba 读到（见 Nas::smbIncludePresent 上方的实测结论：
+// include 不认通配符、也不认目录）。撤销只删这一个文件，主配置的 include
+// 行指向的是索引，不是它，所以片段之间互不干扰。
 static QString smbConfPath(const QString &shareName)
 {
     QString n = shareName;
     n.replace(QRegularExpression("[^A-Za-z0-9._-]"), "_");
     if (n.isEmpty()) n = "share";
-    return "/etc/samba/smb.d/" + n + ".conf";
+    // 索引不在片段目录里，这里的名字不会撞上它（见 smbIndexPath 的注释）。
+    return smbFragmentDir() + "/" + n + ".conf";
+}
+
+// POSIX 单引号转义（同 planMergerfsMount 里的写法）：把要进脚本的 token 原样包起来。
+static QString shq(const QString &t)
+{
+    QString q = t;
+    q.replace(QLatin1Char('\''), QStringLiteral("'\\''"));
+    return QLatin1Char('\'') + q + QLatin1Char('\'');
+}
+
+// 把一批 root 命令合成**一次**提权脚本。
+//
+// 起因是真机上的现象：点② 之后密码框一个接一个，输对了也继续问。polkit 的授权是
+// 按 **每次 pkexec 调用** 要一次，本机
+// /usr/share/polkit-1/actions/org.freedesktop.policykit.policy 里
+// org.freedesktop.policykit.exec 是 auth_admin，全文件 auth_admin_keep 计数为 0
+// （实测 grep），也就是说没有"授权时间戳"可复用 —— 7 条 pkexec 就是 7 个密码框。
+// 本机的授权 agent 是 polkit 系最小的那一类，不复用时间戳（mergerfs 挂载那条链
+// 早就为此把建目录+挂载合成了一条，见 planMergerfsMount 的注释）。
+//
+// 合成一条 `pkexec bash -c <脚本>`，脚本里 set -e：任一条失败就停，不会把半套
+// 配置 reload 上线。子命令逐条留在 Step::subs 里给确认框摊开，用户看到的条数与
+// 真执行的条数一致。
+QVector<NasController::Step>
+NasController::bundlePrivSteps(const QVector<Step> &steps, const QString &describe) const
+{
+    if (steps.isEmpty()) return {};
+
+    // heredoc 的分隔符。配置内容由程序生成，真要在正文里出现这个串，heredoc
+    // 就在那一行被截断 —— 宁可整条链不生成，也不要写出一份被腰斩的 smb.conf。
+    static const QString kDelim = QStringLiteral("SERVER-TOOLBOX-EOF");
+
+    QString script = QStringLiteral("set -e\n");
+    QVector<Step::Sub> subs;
+    for (const Step &s : steps) {
+        // 脚本已经以 root 跑，pkexec 前缀在这里要去掉
+        const QString progName = (s.program == QLatin1String("pkexec"))
+                                     ? s.args.value(0) : s.program;
+        const QStringList rest = (s.program == QLatin1String("pkexec"))
+                                     ? s.args.mid(1) : s.args;
+        if (progName.isEmpty()) return {};   // pkexec 后没有命令：不生成半条脚本
+        const QString progPath = resolvedProgram(progName);
+
+        QStringList toks;
+        for (const QString &a : rest) toks << shq(a);
+        QString line = shq(progPath);
+        if (!rest.isEmpty()) line += QStringLiteral(" ") + toks.join(QStringLiteral(" "));
+
+        if (!s.stdinLines.isEmpty()) {
+            const QString body = s.stdinLines.join(QLatin1Char('\n'));
+            if (body.contains(kDelim)) return {};
+            // 引号包住的 delimiter 不做变量展开：正文里的 $ 与 ` 原样进文件。
+            // tee 把 stdin 回显到 stdout，丢掉 —— 整条脚本的输出要留在日志里能读。
+            // 非 tee 的（targetcli 一类）保留 stdout：它回显"建了什么"，那是
+            // 出问题时唯一能看到的东西，丢了就只剩退出码。
+            if (QFileInfo(progPath).baseName() == QLatin1String("tee"))
+                line += QStringLiteral(" > /dev/null");
+            line += QStringLiteral(" <<'") + kDelim + QLatin1Char('\'');
+            // 只读类命令（optional）：失败不许中断整条链。`|| true` 写在命令行的
+            // 末尾、heredoc 正文之前，bash 认这里是同一条命令的结尾。
+            if (s.optional) line += QStringLiteral(" || true");
+            script += line + QLatin1Char('\n') + body + QLatin1Char('\n') + kDelim + QLatin1Char('\n');
+        } else {
+            if (s.optional) line += QStringLiteral(" || true");
+            script += line + QLatin1Char('\n');
+        }
+
+        Step::Sub sub;
+        sub.describe = s.describe;
+        sub.command = progName + QStringLiteral(" ") + rest.join(QStringLiteral(" "));
+        if (!s.stdinLines.isEmpty())
+            sub.command += QString("  ←正文由程序写入");
+        subs.append(sub);
+    }
+
+    const auto priv = privPrefix();
+    Step out;
+    out.program = priv.isEmpty() ? QStringLiteral("bash") : QStringLiteral("pkexec");
+    out.args = priv;
+    if (!priv.isEmpty()) out.args << QStringLiteral("bash");
+    out.args << QStringLiteral("-c") << script;
+    out.describe = describe;
+    out.subs = subs;
+    // 子命令里有任何一条破坏性，整条链就按破坏性走强确认（闸在页面那边，
+    // 手输核对的名字由调用方提前摆进 m_pendingConfirmName）
+    for (const Step &s : steps)
+        if (s.destructive) out.destructive = true;
+    return { out };
+}
+
+// 整条计划：连续的需要 root 的步并成**一次**提权，其余步原样留在序列里。
+// "连续"这条要紧：镜像创建是 2 条 install（要 root）+ 1 条 nasrs（普通用户跑，
+// 目录才归当前用户）。把 nasrs 塞进 root 脚本，它建出来的 sidecar 全变 root
+// 所有，后续同步就写不进去 —— 那正是 install 里带 -o/-g 的原因。
+QVector<NasController::Step>
+NasController::bundlePrivRuns(const QVector<Step> &steps, const QString &title) const
+{
+    QVector<Step> out;
+    QVector<Step> run;
+    auto flush = [&]() {
+        if (run.isEmpty()) return;
+        const auto b = bundlePrivSteps(run, QString("%1（%2 条命令，一次提权）")
+                                          .arg(title).arg(run.size()));
+        if (b.isEmpty()) { out.clear(); return; }   // 生成失败：整批作废，不留半条链
+        out += b;
+        run.clear();
+    };
+    for (const Step &s : steps) {
+        if (s.program == QLatin1String("pkexec") || s.needsRoot) {
+            run.append(s);
+        } else {
+            flush();
+            out.append(s);
+        }
+    }
+    flush();
+    return out;
 }
 
 QVector<NasController::Step>
@@ -630,14 +865,14 @@ NasController::planSmbExport(const QString &shareName,
     if (shareSection.trimmed().isEmpty()) return steps;
     // 内容必须真含一个 path= 行，且该路径本身合法。这里从 [name] 段里
     // 抠出 path 值再交给模型层校验，防止调用方绕过 makeShareSection 拼串。
+    QString sharePath;
     {
-        QString pathVal;
         for (const QString &line : shareSection.split('\n')) {
             const QString t = line.trimmed();
-            if (t.startsWith("path =")) { pathVal = t.section('=', 1).trimmed(); break; }
+            if (t.startsWith("path =")) { sharePath = t.section('=', 1).trimmed(); break; }
         }
-        if (pathVal.isEmpty()) return steps;
-        if (!Nas::validateSharePath(pathVal).isEmpty()) return steps;
+        if (sharePath.isEmpty()) return steps;
+        if (!Nas::validateSharePath(sharePath).isEmpty()) return steps;
     }
 
     const QString confPath = smbConfPath(shareName);
@@ -645,8 +880,8 @@ NasController::planSmbExport(const QString &shareName,
     // 1) 建目录（drop-in 目录可能不存在）。非破坏。
     Step mkdir;
     mkdir.program = "pkexec";
-    mkdir.args = { "install", "-d", "-m", "0755", "/etc/samba/smb.d" };
-    mkdir.describe = "创建 SMB 片段目录 /etc/samba/smb.d";
+    mkdir.args = { "install", "-d", "-m", "0755", smbFragmentDir() };
+    mkdir.describe = QString("创建 SMB 片段目录 %1").arg(smbFragmentDir());
     mkdir.destructive = false;
     steps.append(mkdir);
 
@@ -660,23 +895,139 @@ NasController::planSmbExport(const QString &shareName,
     write.destructive = false;   // 覆盖的是我们自己的片段文件，非用户数据
     steps.append(write);
 
-    // 3) testparm 离线校验：内容不合法就别 reload，免得把整个 Samba 配崩
+    // 3) 重写索引。Samba 的 include 不认通配符（实测），所以"目录里有什么"
+    //    必须由索引逐条列出来。索引是程序全权拥有的文件：整份重写，不追加。
+    //    新片段还没落盘，列表里没有它，得手动排进去（sort 后位置固定，
+    //    确认框里看到的条数与真写下去的条数一致）。
+    QStringList frags = smbExistingFragments();
+    if (!frags.contains(confPath)) frags << confPath;
+    frags.sort();
+    bool idxOk = true;
+    const QString index = Nas::smbIndexContent(frags, &idxOk);
+    if (!idxOk) return {};   // 有片段名不合规矩：不生成半条链
+    Step widx;
+    widx.program = "pkexec";
+    widx.args = { "tee", smbIndexPath() };
+    widx.describe = QString("重写片段索引 %1（%2 条 include，含本次的 %3）")
+                        .arg(smbIndexPath()).arg(frags.size()).arg(confPath);
+    widx.stdinLines = { index.trimmed() };   // 经 stdin 传入，不进 argv
+    widx.destructive = false;   // 覆盖的是程序自己的索引
+    steps.append(widx);
+
+    // 4) 主配置缺 include 时补上。这一行缺着，上面三步等于写了一堆没人读的文件。
+    //    计划里带备份：主配置是整机共享的唯一入口，改坏了是全部共享一起停。
+    //    整份重写（读到的原文 + 一行 include），不是 sed 就地改：sed 改 ini
+    //    要看上下文，程序不猜；重写的输入是刚读到的那一份，逐条确认摊开。
+    const QString mainText = readSmbMainConf();
+    if (!Nas::smbIncludePresent(mainText, smbIndexPath())) {
+        if (mainText.isEmpty()) return {};   // 读不到主配置：不猜内容，不追加
+        Step bak;
+        bak.program = "pkexec";
+        bak.args = { "cp", "-a", smbMainConf(), smbMainConf() + ".server-toolbox.bak" };
+        bak.describe = QString("备份主配置到 %1.server-toolbox.bak").arg(smbMainConf());
+        bak.destructive = false;   // 只写一个备份文件，原文件不动
+        steps.append(bak);
+
+        Step mod;
+        mod.program = "pkexec";
+        mod.args = { "tee", smbMainConf() };
+        mod.describe = QString("把 include = %1 加进主 smb.conf 的 [global] 段"
+                               "（其余内容照原样重写）").arg(smbIndexPath());
+        mod.stdinLines = { Nas::insertSmbInclude(mainText, smbIndexPath()).trimmed() };
+        // 这一条改的是**别人的**配置（这台机器上所有共享都归它管），标破坏性：
+        // 界面会为它弹强确认，并要手输共享名核对（见 NasPage::exportSmb）。
+        mod.destructive = true;
+        steps.append(mod);
+    }
+
+    // 5) testparm 离线校验：内容不合法就别 reload，免得把整个 Samba 配崩。
+    //    顺序要紧：include 行加好了、索引也重写了，这里才测得到新片段。
     Step check;
     check.program = "pkexec";
-    check.args = { "testparm", "-s", "/etc/samba/smb.conf" };
+    check.args = { "testparm", "-s", smbMainConf() };
     check.describe = "testparm 校验 smb.conf（片段有语法错误会在这里暴露）";
     check.destructive = false;
     steps.append(check);
 
-    // 4) 让 smbd 重载（不 restart，避免中断已有连接）
+    // 5.5) SELinux：Enforcing 时 smbd 除了文件权限还要过标签检查。本机实测：
+    //      /mnt/vol1 是 unlabeled_t、mergerfs 的挂载点是 fusefs_t —— 客户端
+    //      认证能过，一进共享就"没有权限"（而 cody 自己在桌面上访问是好的，
+    //      很容易误判成 Samba 配错了）。分两种情形修：
+    //      · FUSE（mergerfs）挂载点：打不了 samba_share_t 标签，SELinux 专设了
+    //        samba_share_fusefs 布尔值，打开它；
+    //      · 普通分区：给这个路径登记 fcontext 并 restorecon（标签持久、只放行
+    //        这一条路径，比"全局允许 Samba 导出任意文件"窄得多）。
+    //      工具缺失时退回 samba_export_all_rw。整步 optional：修不了也不许
+    //      把导出拖垮（导出本身还是对的）。
+    if (selinuxEnforcingNow()) {
+        const QString statB = resolvedProgram("stat");
+        const QString grepB = resolvedProgram("grep");
+        const QString setse = resolvedProgram("setsebool");
+        const QString seman = resolvedProgram("semanage");
+        const QString restc = resolvedProgram("restorecon");
+        QString script = QStringLiteral("p=%1\n"
+            "if %2 -f -c %T \"$p\" 2>/dev/null | %3 -q fuse; then\n"
+            "  %4 -P samba_share_fusefs on >/dev/null 2>&1 || true\n"
+            "elif [ -x %5 ] && [ -x %6 ]; then\n"
+            "  %5 fcontext -a -t samba_share_t \"$p(/.*)?\" >/dev/null 2>&1 \\\n"
+            "    || %5 fcontext -m -t samba_share_t \"$p(/.*)?\" >/dev/null 2>&1 || true\n"
+            "  %6 -RF \"$p\" >/dev/null 2>&1 || true\n"
+            "else\n"
+            "  %4 -P samba_export_all_rw on >/dev/null 2>&1 || true\n"
+            "fi\n")
+            .arg(shq(sharePath), shq(statB), shq(grepB), shq(setse), shq(seman), shq(restc));
+        Step sel;
+        sel.program = "sh";
+        sel.args = { "-c", script };
+        sel.describe = QString("让 Samba 能读 %1（SELinux 默认只放行带 samba_share_t 标签的路径）")
+                           .arg(sharePath);
+        sel.needsRoot = true;   // 并进 ② 的那一次提权
+        sel.optional = true;
+        steps.append(sel);
+    }
+
+    // 6) 让 Samba 重载（不 restart，避免中断已有连接）。单元名按本机实测定，
+    //    Debian/Ubuntu/Arch 是 smbd，RHEL/Fedora/openEuler/SUSE 是 smb。
+    const QString unit = smbUnit();
+    // 整条链合成**一次**提权：逐条 pkexec 在这台机器上就是 7 个密码框（见
+    // bundlePrivSteps 的实测说明）。子命令逐条留在 subs 里给确认框摊开。
+    const QString bundleTitle = QString("导出 SMB 共享 %1").arg(shareName);
+    if (unit.isEmpty()) return bundlePrivRuns(steps, bundleTitle);   // 没有单元文件就别生成一条注定失败的命令
     Step reload;
     reload.program = "systemctl";
-    reload.args = { "reload-or-restart", "smbd" };
-    reload.describe = "重载 smbd 使新共享生效";
+    reload.args = { "reload-or-restart", unit };
+    reload.describe = QString("重载 %1.service 使新共享生效").arg(unit);
     reload.destructive = false;
+    reload.needsRoot = true;   // 非 root 的 systemctl 会回"Interactive authentication required"（沙盒实测）
     steps.append(reload);
 
-    return steps;
+    // 7) 查映射用户在 Samba 的本地密码库里有没有账号。
+    //    「导出了却连不上」最常就是这个原因：系统里有 cody，Samba 的密码库是
+    //    另一套（tdbsam），smbpasswd -a 之前 pdbedit 查不到，登录直接回
+    //    NT_STATUS_LOGON_FAILURE —— 用户看到的只是"密码错误"。只读、并进同一次
+    //    提权（不额外弹框），失败也不许中断（optional）。页面拿这段输出把红字
+    //    换成一句实话，见 NasPage::onAllFinished 的 SmbExport 分支。
+    {
+        // valid users 才是认证名单；页面写的就是单个用户名。
+        // %S、@group、多用户列表这一类不猜（正则不过就跳过检查）。
+        QString shareUser;
+        for (const QString &line : shareSection.split('\n')) {
+            const QString t = line.trimmed();
+            if (t.startsWith("valid users =")) { shareUser = t.section('=', 1).trimmed(); break; }
+        }
+        static const QRegularExpression userRe("^[A-Za-z_][A-Za-z0-9_.-]{0,31}$");
+        if (userRe.match(shareUser).hasMatch()) {
+            Step who;
+            who.program = "pkexec";
+            who.args = { "pdbedit", "-L" };
+            who.describe = QString("查映射用户 %1 在 Samba 本地密码库里有没有账号（只读，不影响导出）")
+                               .arg(shareUser);
+            who.optional = true;
+            steps.append(who);
+        }
+    }
+
+    return bundlePrivRuns(steps, bundleTitle);
 }
 
 QVector<NasController::Step>
@@ -694,12 +1045,88 @@ NasController::planSmbRemove(const QString &shareName) const
     del.destructive = true;   // 删除配置文件，虽可恢复，仍标记为破坏性以走强确认
     steps.append(del);
 
+    // 索引里那条 include 得跟着删。Samba 对指向不存在文件的 include 是
+    // 静默忽略（实测 testparm 退出码 0、只把这一行留在段里），所以留着不会
+    // 报错，但那是"配置里写着读不到的东西"——下次导出的索引由列表生成，
+    // 列表里没有它，这行就再也不会出现。这里当场重写，不留悬空引用。
+    QStringList frags = smbExistingFragments();
+    frags.removeAll(confPath);
+    frags.sort();
+    bool idxOk = true;
+    const QString index = Nas::smbIndexContent(frags, &idxOk);
+    if (!idxOk) return {};   // 列表里有名字不合规矩：不生成半条链
+    // 空索引是**正常结果**（撤销最后一个共享）。探针实测：把"正文为空"当失败
+    // 判据时，撤销最后一个共享生成 0 步，点了撤销什么也不做，共享留在局域网里。
+    Step widx;
+    widx.program = "pkexec";
+    widx.args = { "tee", smbIndexPath() };
+    widx.describe = frags.isEmpty()
+        ? QString("清空片段索引 %1（目录里已无共享）").arg(smbIndexPath())
+        : QString("重写片段索引 %1（%2 条 include）").arg(smbIndexPath()).arg(frags.size());
+    widx.stdinLines = { index.trimmed() };
+    widx.destructive = false;
+    steps.append(widx);
+
+    const QString unit = smbUnit();
+    const QString bundleTitle = QString("撤销 SMB 共享 %1").arg(shareName);
+    if (unit.isEmpty()) return bundlePrivRuns(steps, bundleTitle);
     Step reload;
     reload.program = "systemctl";
-    reload.args = { "reload-or-restart", "smbd" };
-    reload.describe = "重载 smbd 移除共享";
+    reload.args = { "reload-or-restart", unit };
+    reload.describe = QString("重载 %1.service 移除共享").arg(unit);
     reload.destructive = false;
+    reload.needsRoot = true;   // 同上：非 root 的 systemctl 注定失败
     steps.append(reload);
+
+    return bundlePrivRuns(steps, bundleTitle);
+}
+
+QVector<NasController::Step>
+NasController::planSambaPassword(const QString &user, const QString &password) const
+{
+    // 用户名会进 argv（root 脚本里的参数）→ 只放行 Linux 用户名的字符集。
+    static const QRegularExpression userRe("^[A-Za-z_][A-Za-z0-9_.-]{0,31}$");
+    if (!userRe.match(user).hasMatch()) return {};
+    // smbpasswd 不接受空密码（会把它当成"没输入"），这里先拒，别到 pkexec
+    // 授权之后才失败 —— 那时用户已经输过 root 密码了。
+    if (password.isEmpty()) return {};
+    // 换行会把 stdin 的两行协议打乱（第二行被当成密码重敲），拒绝而不是截断。
+    if (password.contains(QLatin1Char('\n')) || password.contains(QLatin1Char('\r')))
+        return {};
+
+    Step s;
+    s.program = "pkexec";
+    s.args = { "smbpasswd", "-s", "-a", user };
+    s.describe = QString("给 %1 设 Samba 密码（局域网连接共享时输入它）").arg(user);
+    s.destructive = false;   // 改的是 Samba 密码库里的一个账号，不碰文件
+    s.stdinLines = { password, password };   // 只走 stdin，不进 argv / 日志
+    QVector<Step> steps{ s };
+
+    // 立刻用同一个密码在本机登录一次：设没设上、Samba 认不认，当场见分晓。
+    // 「设了密码但客户端说密码错误」最难查的就是这一步没人验 —— 现在验了，
+    // 失败时的输出是 smbclient 的原话（NT_STATUS_LOGON_FAILURE 之类），
+    // 比客户端一句"密码错误"有用得多。
+    //
+    // 密码同样不进 argv：这条 sh 脚本从 stdin 收凭据、自己写进 0600 的临时
+    // 文件（smbclient 的 -A 会读它），用完删掉。临时文件用 mktemp 建，
+    // 不抢固定名字 —— /tmp 里放着一份固定名字的凭据文件是白送人。
+    const QString smbclient = resolvedProgram("smbclient");
+    if (smbclient.isEmpty()) return steps;   // 没装 smbclient：只设密码，不验
+    const QString script = QStringLiteral(
+        "umask 077\n"
+        "f=$(mktemp /tmp/stbox-smb-auth.XXXXXX) || exit 1\n"
+        "cat > \"$f\" || { rm -f \"$f\"; exit 1; }\n"
+        "\"%1\" -L 127.0.0.1 -A \"$f\" -m SMB3\n"
+        "rc=$?\n"
+        "rm -f \"$f\"\n"
+        "exit $rc\n").arg(smbclient);
+    Step v;
+    v.program = "sh";
+    v.args = { "-c", script };
+    v.describe = QString("用刚设的密码在本机登录一次，确认 Samba 接受它");
+    v.destructive = false;
+    v.stdinLines = { QStringLiteral("username = %1\npassword = %2").arg(user, password) };
+    steps.append(v);
 
     return steps;
 }
@@ -860,10 +1287,16 @@ NasController::planMirrorCreate(const Nas::Plan &plan, bool autoSync) const
     // 写成不带点又会放行 /mnt/d1/xnas.nas-mirror 这种粘在前缀上的名字。
     const QString leafWant = plan.volumeName + ".nas-mirror";
     QStringList dirs;
-    for (const Nas::Member &m : plan.members) {
-        if (Nas::validateMirrorDir(m.filePath).isEmpty() == false) return steps;
-        if (m.filePath.section('/', -1) != leafWant) return steps;
-        dirs << m.filePath;
+    bool wholeMerge = false;
+    for (int i = 0; i < plan.members.size(); ++i) {
+        const QString p = plan.members.at(i).filePath;
+        if (Nas::validateMirrorDir(p).isEmpty() == false) return steps;
+        // 主副本可以就是合并卷的挂载点本身（"A+B 的合并内容同步到 C"）。
+        // 那是用户点名的用法，形状检查对它不适用；只放行真挂着 mergerfs 的路径。
+        const bool isMergeRoot = (i == 0) && isMergerfsMountPoint(p);
+        if (!isMergeRoot && p.section('/', -1) != leafWant) return steps;
+        if (isMergeRoot) wholeMerge = true;
+        dirs << p;
     }
     // 两个目录重了必须拒：nasrs 自己也会拒，但那要等到用户点下确认之后。
     if (dirs.at(0) == dirs.at(1)) return steps;
@@ -872,6 +1305,8 @@ NasController::planMirrorCreate(const Nas::Plan &plan, bool autoSync) const
     const QString gid = QString::number(::getgid());
 
     for (int i = 0; i < dirs.size(); ++i) {
+        // 合并卷根目录本来就是挂载点、也已经是那个属主：不去 chmod/chown 它。
+        if (wholeMerge && i == 0) continue;
         Step s;
         s.program = "pkexec";
         // -o/-g 给当前用户：挂载点十有八九是 root:root 0755，
@@ -892,19 +1327,23 @@ NasController::planMirrorCreate(const Nas::Plan &plan, bool autoSync) const
     if (!bin.isEmpty()) {
         Step w;
         w.program = bin;
-        w.args = { "mirror", "--primary", dirs.at(0), "--secondary", dirs.at(1), "--write-meta" };
+        w.args = { "mirror", "--primary", dirs.at(0), "--secondary", dirs.at(1),
+                   "--write-meta", "--volume", plan.volumeName };
         if (autoSync) w.args << "--auto-sync";
         w.describe = QString::fromUtf8("登记镜像元数据（主 %1 / 副 %2），界面重开据此自动回填与画彩线")
                         .arg(dirs.at(0), dirs.at(1));
         w.destructive = false;
         steps.append(w);
     }
-    return steps;
+    // 两条 install 合成一次授权；nasrs 那条留在脚本外（普通用户跑，sidecar
+    // 才归当前用户 —— install 带 -o/-g 就是为了这个）。见 bundlePrivRuns 注释。
+    return bundlePrivRuns(steps, QString("创建镜像卷 %1").arg(plan.volumeName));
 }
 
 QVector<NasController::Step>
 NasController::planMirrorSync(const QString &primaryDir, const QString &secondaryDir,
-                              bool deleteExtras, bool autoSync) const
+                              bool deleteExtras, bool autoSync,
+                              const QString &volumeName) const
 {
     QVector<Step> steps;
     if (!Nas::validateMirrorDir(primaryDir).isEmpty()) return steps;
@@ -919,6 +1358,10 @@ NasController::planMirrorSync(const QString &primaryDir, const QString &secondar
                "--secondary", secondaryDir, "--once" };
     if (deleteExtras) s.args << "--delete-extras";
     if (autoSync) s.args << "--auto-sync";   // 只写进元数据；定时是 Qt 的 QTimer，不是 nasrs
+    // 主副本不是 <卷名>.nas-mirror 形状（合并卷根目录）时必须给名字，
+    // 否则这一轮同步成功也不会更新 sidecar。
+    if (!volumeName.isEmpty() && safeVolumeName(volumeName))
+        s.args << "--volume" << volumeName;
     s.describe = deleteExtras
         ? QString::fromUtf8("同步到副本 %1，并删除副本上主网没有的文件").arg(secondaryDir)
         : QString::fromUtf8("同步到副本 %1（只增不删）").arg(secondaryDir);

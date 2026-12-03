@@ -74,6 +74,26 @@ pub fn sidecar_path(primary_dir: &Path) -> Option<std::path::PathBuf> {
 pub fn write_sidecar(primary_dir: &Path, m: &MirrorMeta) -> Result<(), String> {
     let target = sidecar_path(primary_dir)
         .ok_or_else(|| "主网目录不是 <卷名>.nas-mirror 形状，写不了元数据".to_string())?;
+    write_sidecar_at(&target, m)
+}
+
+/// 元数据的落点，两种形态：
+///   · 主目录叫 `<卷名>.nas-mirror` → 放在它**旁边**（`<挂载点>/<卷名>.nas-mirror.meta.json`），
+///     不进同步内容；
+///   · 其它（合并卷根目录这类"整个目录就是主副本"）→ 放在它**里面**
+///     （`<主目录>/<卷名>.nas-mirror.meta.json`）。这一份会跟着同步到副本 ——
+///     那正是想要的：副本那边也认得出这份镜像是什么、主副本在哪。
+pub fn sidecar_path_for(primary_dir: &Path, volume: &str) -> Option<std::path::PathBuf> {
+    let leaf = primary_dir.file_name()?.to_str()?;
+    let shaped = format!("{volume}.nas-mirror");
+    if leaf == shaped {
+        return Some(primary_dir.parent()?.join(format!("{leaf}.meta.json")));
+    }
+    Some(primary_dir.join(format!("{shaped}.meta.json")))
+}
+
+/// 写 sidecar 到指定路径（临时文件 + rename）。
+pub fn write_sidecar_at(target: &Path, m: &MirrorMeta) -> Result<(), String> {
     let parent = target.parent().ok_or_else(|| "元数据没有父目录".to_string())?;
     let file_name = target.file_name()
         .ok_or_else(|| "元数据没有文件名".to_string())?
@@ -85,7 +105,7 @@ pub fn write_sidecar(primary_dir: &Path, m: &MirrorMeta) -> Result<(), String> {
     }
     fs::write(&tmp, serialize(m))
         .map_err(|e| format!("写元数据临时文件 {} 失败：{e}", tmp.display()))?;
-    fs::rename(&tmp, &target)
+    fs::rename(&tmp, target)
         .map_err(|e| format!("元数据改名 {} -> {} 失败：{e}", tmp.display(), target.display()))?;
     Ok(())
 }
