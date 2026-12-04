@@ -94,6 +94,19 @@ static QString cardUrlHost(const QString &url)
     return u.host().toLower();
 }
 
+// 给卡片地址补上协议。Ports::urlFor() 对端口表里没有的口只给 "host:port"
+// （没协议），网页版又把它原样塞进 href —— 浏览器会把没协议的值当**相对路径**，
+// 拼到门户自己的地址后面，变成 http://<门户>/10.0.0.5:5666 这种鬼东西。
+// 所以凡是会给「打开 / 复制」的卡片，地址一律补成 http://。
+// 已经写了协议（http:// / https:// …）的、以 / 开头的（有意指门户自己的路径）不动。
+static QString absoluteUrl(const QString &url)
+{
+    const QString t = url.trimmed();
+    if (t.isEmpty() || t.contains(QLatin1String("://")) || t.startsWith(QLatin1Char('/')))
+        return t;
+    return QStringLiteral("http://") + t;
+}
+
 QVector<Ports::PortNote> PortalData::notes()
 {
     QVector<Ports::PortNote> out = Ports::portNotes();
@@ -270,6 +283,13 @@ void PortalData::refresh(bool includeUdp)
         c.url = e.url.isEmpty() ? QString("http://%1:%2").arg(host).arg(int(e.port)) : e.url;
         m_cards << c;
     }
+
+    // 有「打开」按钮的卡片（web / 手动）地址必须是绝对地址：扫描出来、端口表里
+    // 又没有的口，urlFor() 只给 "host:port"，不补协议的话网页版会把它当相对路径
+    // （见 absoluteUrl）。桌面页与网页版共用这一层，两边的「打开 / 复制」拿到的是
+    // 同一个能直接用的地址。
+    for (PortalCard &c : m_cards)
+        if (!c.isSpecial() && (c.web || c.manual)) c.url = absoluteUrl(c.url);
 
     // 默认顺序：在跑的排前面，然后按协议、端口号。
     auto defaultLess = [](const PortalCard &a, const PortalCard &b) {
