@@ -2,6 +2,7 @@
 #define NASMODEL_H
 
 #include <QVector>
+#include <QPair>
 #include <QString>
 #include <QStringList>
 
@@ -610,6 +611,50 @@ QString mountPointBusy(const QString &path, const QStringList &existingEntries);
 
 QString mountPointConflict(const QString &path, const QStringList &systemMounts);
 
+
+// ── SMB 已注册共享（按共享名这一个维度）────────────────────
+//
+// "已注册"的真定义只有 Samba 自己说了算：testparm -s 打印的是**合并后**的视图
+// （主 smb.conf + 索引 + 片段）。主配置里手写的段（发行版自带的 [homes] [printers]
+// [print$]）与本工具登记的片段在同一台机器上真实并存 —— 只读片段目录看不到前者，
+// 而它们正在被 smbd 对外提供。以普通用户跑就够：主配置与片段目录都是世界可读，
+// 这一段不需要提权，也不需要任何 Samba 写操作。
+struct SmbShareInfo
+{
+    QString name;
+    QString path;            // [homes] 这类没有 path（家目录是动态的）→ 空串
+    QString comment;
+    bool    readOnly   = true;   // Samba 的默认是 read only = yes
+    bool    guestOk    = false;
+    bool    browsable  = true;
+    QStringList validUsers;       // 空 = 不限定（谁都能连，含匿名）。宏（%S 这类）原样
+                                  // 留着：它是运行期展开的，不能当字面用户去比对
+    QString forceUser;
+    bool    printable  = false;   // [printers] 那类
+    bool    fromFragment = false; // 本工具片段目录登记的（名字就是 <共享名>.conf）
+};
+
+// 改主 smb.conf 里的一个段：**只动那一段**，其余逐行原样保留（包括注释与空行，
+// 那是别人写的东西，重写整份配置等于把别人的意图抹掉）。keyValues 是要设成什么的
+// 键值对，段里没有的键追加在段尾。返回新全文；段不存在时返回空串（不猜、不新建
+// —— 段不存在意味着解析到的共享与文件里的内容对不上，那是要人看一眼的状态）。
+// [global] 拒绝：它是参数容器不是共享，改/删它等于改整台机器的共享入口。
+QString patchMainSection(const QString &confText, const QString &shareName,
+                         const QVector<QPair<QString, QString>> &keyValues);
+
+// 删主 smb.conf 里的一个段（[name] 到下一个 [ 之前的全部行）。[global] 拒绝。
+// 返回新全文；段不存在时返回空串。
+QString removeMainSection(const QString &confText, const QString &shareName);
+
+// Samba 映射用户的合法性。它会进 argv（chown）也会进 smb.conf 的 valid users，
+// 而宏（%S、@group）与多用户列表在这里不能当字面用户用：查密码库、改属主、界面
+// 那一格三处问的都是同一份，判据不能各写一遍。返回空串 = 合法。
+QString validateSmbUser(const QString &user);
+
+// 把 testparm -s 的输出解析成共享列表。[global] 不是共享。
+// fragmentNames 是 /etc/samba/smb.d 里的文件名（"fnos.conf"），只用来标来源。
+QVector<SmbShareInfo> parseTestparmShares(const QString &out,
+                                           const QStringList &fragmentNames);
 
 // 单分区 SMB 的默认导出路径：就是该分区的挂载点。
 // 返回空串表示未挂载，UI 应提示"先挂载才能共享"。

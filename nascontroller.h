@@ -322,6 +322,27 @@ QVector<Step> planRaidfsUnmount(const QString &mountPoint) const;
 // 不混进这条链，免得一次确认顺带把用户 Samba 密码改了。
 QVector<Step> planSmbExport(const QString &shareName,
                             const QString &shareSection) const;
+// 整份重写主 smb.conf（改/删主配置里的段用）。新内容由 Nas::patchMainSection /
+// Nas::removeMainSection 生成，这一层只做三条闸：新内容里有 [global]（没有就是段
+// 定位算错了，写出去是一份没有全局参数的配置）、testparm 在、主配置读得到。
+// 链：备份 → tee 整份写 → testparm（不过就不 reload）→ reload。整份重写标
+// destructive=true：它改的是整机共享的唯一入口，界面要为它强确认并要手输共享名。
+// 本工具片段目录里的文件名（fnos.conf 这类）。以普通用户读：目录是 install -m 0755
+// 建的，世界可读。文件挂载页用它标"这一行的定义在片段目录里"（来源判据的源头在这里，
+// 页面不自己拼 /etc/samba/smb.d）。
+QStringList smbFragmentNames() const;
+// 主 smb.conf 全文（读不到返回空串，页面把"读不到"当成没有主配置，不猜内容）。
+QString mainConfText() const;
+
+QVector<Step> planMainConfRewrite(const QString &newText, const QString &describe) const;
+
+// 调整共享目录的赋权：属主给映射用户（smbd 用 force user 落文件，属主不对时写入
+// 报 EACCES，日志里看不出根因）、SELinux 标签（Enforcing 时）。这两样改的是**目录
+// 本身**，不是共享配置 —— 与「只读↔读写」是两套东西，界面分开勾。
+// -R 改整棵树的属主，标破坏性。用户名不合规矩就返回空表：不猜属主该是谁。
+QVector<Step> planSmbShareAccess(const QString &path, const QString &user,
+                                 bool chownToUser, bool selinuxLabel) const;
+
 // 撤销：删片段、重写索引、reload。索引重写是必须的 —— 删了片段而索引还
 // include 它，Samba 读一条指向不存在文件的 include（实测 testparm 不报错，
 // smbd 也只是忽略），留下的是"看着像坏了"的配置。
@@ -345,6 +366,13 @@ QVector<Step> planSambaPassword(const QString &user, const QString &password) co
     void cancel();
     bool busy() const { return m_queueRunning; }
 
+    // 这一批里有没有提权步（program == sudo）。页面的"要不要问密码"问这一条：
+    // nasrs 那几条以普通用户跑才有正确的文件属主，问密码是白问。
+    static bool needsPriv(const QVector<Step> &steps);
+    // 把一批计划压成一行"将要跑什么"，写进密码框：用户得先看见要跑什么，再决定
+    // 给不给密码。合成条的 subs 要摊开 —— 只说"一条提权脚本"读不出里面有什么。
+    static QString privLabel(const QVector<Step> &steps);
+
 signals:
     void stepStarted(int index, const QString &describe);
     void stepFinished(int index, bool ok, const QString &output);
@@ -356,6 +384,10 @@ private:
     void pumpQueue();
     // 工具名 → 绝对路径（PATH 缺 sbin 时的兜底，见 .cpp 的 findTool）
     QString resolvedProgram(const QString &name) const;
+    // SELinux Enforcing 时让 smbd 读得到一条路径（FUSE 走 samba_share_fusefs，
+    // 普通分区走 fcontext + restorecon）。导出与文件挂载页的「赋权」共用这一份。
+    QString selinuxSmbScript(const QString &path) const;
+
     // 把一批需要 root 的命令合成**一个**提权脚本（一次授权）。
     // 见 .cpp 里 bundlePrivSteps 的注释：polkit 授权按 pkexec 调用弹，逐条跑
     // 就是逐次密码框。返回 1 条 Step（subs 里带着全部子命令），生成失败返回空。

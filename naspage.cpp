@@ -3568,49 +3568,30 @@ void NasPage::applyMirrorStatus(const NasController::MirrorStatus &st)
 // 提权前缀为空，整段跳过：不弹框、不碰授权。
 bool NasPage::askSudoPassword(const QString &title, QString *pw)
 {
-    // 免密（sudo -n 直接过）就不问 —— 已经能免密的人还弹框，那一格是白填的。
-    if (AdminHelper::passwordlessSudoAvailable()) { *pw = QString(); return true; }
-    bool ok = false;
-    const QString text = QInputDialog::getText(this, QString::fromUtf8("提权密码"),
-        // \n\n 在 C++ 里是字符串里的换行（密码框里想让"将要跑什么"和"要密码"分行，
-        // 只能靠转义，不能靠源码里的换行 —— 那会把字面量截断）。
-        QString::fromUtf8("%1\n\n需要 root 权限（sudo，密码是你自己的）。"
-                          "这一条不靠桌面的授权 agent：机器上没有 polkit 的 agent 时，"
-                          "pkexec 会直接失败在 /dev/tty 上。").arg(title),
-        QLineEdit::Password, QString(), &ok);
-    if (!ok) return false;          // 取消：不跑，也不猜
-    if (text.isEmpty()) {
-        // 空密码不喂：sudo 读不到密码会自己报，程序不替它编一句"密码为空"的失败。
+    // 判据在 AdminHelper（文件挂载页共用同一条）。这一格只负责把"取消"与"格子空着"
+    // 翻成页面里的说法。空密码不喂：sudo 读不到密码会自己报，程序不替它编失败。
+    switch (AdminHelper::promptSudoPassword(this, title, pw)) {
+    case AdminHelper::PrivPrompt::Proceed:       return true;
+    case AdminHelper::PrivPrompt::Cancelled:      return false;
+    case AdminHelper::PrivPrompt::EmptyPassword:
         setStatus(QString::fromUtf8("提权密码为空 —— 免密的机器不会走到这一格，"
                                     "所以这一格不能空着。"), true);
         return false;
     }
-    *pw = text;
-    return true;
+    return false;
 }
 
 QString NasPage::privLabel(const QVector<NasController::Step> &steps) const
 {
-    // 合成条要把 subs 摊开：只写"一条提权脚本"，读的人不知道里面有什么。
-    QStringList lines;
-    for (const NasController::Step &s : steps) {
-        if (s.subs.isEmpty()) { lines << s.describe; continue; }
-        QStringList subs;
-        for (const NasController::Step::Sub &sb : s.subs) subs << sb.describe;
-        lines << QString::fromUtf8("%1（里面 %2 条：%3）")
-                      .arg(s.describe).arg(s.subs.size()).arg(subs.join(QStringLiteral(" | ")));
-    }
-    return lines.join(QStringLiteral(" ; "));
+    return NasController::privLabel(steps);   // 判据在控制器（文件挂载页共用同一条）
 }
 
 void NasPage::runPrivPlan(const QVector<NasController::Step> &steps, const QString &title)
 {
     // 只问有提权步的批：nasrs 那几条以普通用户跑才有正确的文件属主，问密码是白问。
-    bool priv = false;
-    for (const NasController::Step &s : steps)
-        if (s.program == QLatin1String("sudo")) { priv = true; break; }
+    // 这一条判据在控制器（文件挂载页共用），页面只负责把自己的措辞写在状态栏。
     QString pw;
-    if (priv && !askSudoPassword(title, &pw)) return;   // 取消
+    if (NasController::needsPriv(steps) && !askSudoPassword(title, &pw)) return;   // 取消
     m_ctl.setSudoPassword(pw);
     m_ctl.run(steps);
 }

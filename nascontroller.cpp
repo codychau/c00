@@ -299,6 +299,38 @@ static QStringList smbExistingFragments()
     return out;
 }
 
+QStringList NasController::smbFragmentNames() const
+{
+    QDir dir(smbFragmentDir());
+    if (!dir.exists()) return {};
+    return dir.entryList({"*.conf"}, QDir::Files, QDir::Name);
+}
+
+QString NasController::mainConfText() const
+{
+    return readSmbMainConf();
+}
+
+bool NasController::needsPriv(const QVector<Step> &steps)
+{
+    for (const Step &s : steps)
+        if (s.program == QLatin1String("sudo")) return true;
+    return false;
+}
+
+QString NasController::privLabel(const QVector<Step> &steps)
+{
+    QStringList lines;
+    for (const Step &s : steps) {
+        if (s.subs.isEmpty()) { lines << s.describe; continue; }
+        QStringList subs;
+        for (const Step::Sub &sb : s.subs) subs << sb.describe;
+        lines << QString::fromUtf8("%1（里面 %2 条：%3）")
+                      .arg(s.describe).arg(s.subs.size()).arg(subs.join(QStringLiteral(" | ")));
+    }
+    return lines.join(QStringLiteral(" ; "));
+}
+
 NasController::Env NasController::probe() const
 {
     Env e;
@@ -1223,6 +1255,122 @@ NasController::bundlePrivRuns(const QVector<Step> &steps, const QString &title) 
     return out;
 }
 
+// SELinux Enforcing 时让 smbd 读得到这个路径。两条路按路径性质分：
+//   · FUSE（mergerfs）挂载点打不了 samba_share_t 标签 —— SELinux 专设了
+//     samba_share_fusefs 布尔值，打开它；
+//   · 普通分区给这条路径登记 fcontext 再 restorecon：标签持久、只放行这一条
+//     路径，比"全局允许 Samba 导出任意文件"（samba_export_all_rw）窄得多。
+// 工具缺失时退回全局布尔值。整步是 optional：修不了也不许把主操作拖垮。
+// 这一份被两处共用（导出、以及文件挂载页的「赋权」）—— 同一台机器上两条路
+// 写出来的 SELinux 状态必须一样。
+QString NasController::selinuxSmbScript(const QString &path) const
+{
+    auto shq = [](const QString &t) {
+        QString q = t;
+        q.replace(QLatin1Char('\''), QStringLiteral("'\\''"));
+        return QLatin1Char('\'') + q + QLatin1Char('\'');
+    };
+    const QString statB = resolvedProgram("stat");
+    const QString grepB = resolvedProgram("grep");
+    const QString setse = resolvedProgram("setsebool");
+    const QString seman = resolvedProgram("semanage");
+    const QString restc = resolvedProgram("restorecon");
+    return QStringLiteral("p=%1\n"
+        "if %2 -f -c %T \"$p\" 2>/dev/null | %3 -q fuse; then\n"
+        "  %4 -P samba_share_fusefs on >/dev/null 2>&1 || true\n"
+        "elif [ -x %5 ] && [ -x %6 ]; then\n"
+        "  %5 fcontext -a -t samba_share_t \"$p(/.*)?\" >/dev/null 2>&1 \\\n"
+        "    || %5 fcontext -m -t samba_share_t \"$p(/.*)?\" >/dev/null 2>&1 || true\n"
+        "  %6 -RF \"$p\" >/dev/null 2>&1 || true\n"
+        "else\n"
+        "  %4 -P samba_export_all_rw on >/dev/null 2>&1 || true\n"
+        "fi\n")
+        .arg(shq(path), shq(statB), shq(grepB), shq(setse), shq(seman), shq(restc));
+}
+
+QVector<NasController::Step>
+NasController::planMainConfRewrite(const QString &newText, const QString &describe) const
+{
+    QVector<Step> steps;
+    if (newText.isEmpty()) return steps;
+    // 新内容里必须还有 [global]：段定位算错时会写出一份没有全局参数的配置，
+    // 那台机器上所有共享一起变（workgroup、security、passdb backend 全丢）。
+    if (!newText.contains("[global]", Qt::CaseInsensitive)) return steps;
+    if (findTool("testparm").isEmpty()) return steps;   // 校验不在就别生成一条注定失败的链
+    const QString main = smbMainConf();
+    if (main.isEmpty() || !QFileInfo::exists(main)) return steps;
+
+    const QStringList priv = privPrefix();
+    Step bak;
+    bak.program = privProgram(priv, "cp");
+    bak.args = privArgs(priv, "cp", { "-a", main, main + ".server-toolbox.bak" });
+    bak.describe = QString("备份主配置到 %1.server-toolbox.bak").arg(main);
+    bak.destructive = false;   // 只写一个备份文件，原文件在写之前不动
+    steps.append(bak);
+
+    Step out;
+    out.program = privProgram(priv, "tee");
+    out.args = privArgs(priv, "tee", { main });
+    out.describe = describe;
+    out.stdinLines = { newText.trimmed() };   // 内容经 stdin 交付，不进 argv（拼字符串 = 注入口）
+    out.destructive = true;   // 整份重写：改的是整机共享的唯一入口
+    steps.append(out);
+
+    Step check;
+    check.program = privProgram(priv, "testparm");
+    check.args = privArgs(priv, "testparm", { "-s", main });
+    check.describe = "testparm 校验 smb.conf（语法错误在这里暴露，set -e 保证不 reload）";
+    check.destructive = false;
+    steps.append(check);
+
+    const QString unit = smbUnit();
+    if (unit.isEmpty()) return bundlePrivRuns(steps, QString("改写主 smb.conf：%1").arg(describe));
+    Step reload;
+    reload.program = "systemctl";
+    reload.args = { "reload-or-restart", unit };
+    reload.describe = QString("重载 %1.service 使改动生效").arg(unit);
+    reload.destructive = false;
+    reload.needsRoot = true;   // 非 root 的 systemctl 会回"Interactive authentication required"
+    steps.append(reload);
+
+    return bundlePrivRuns(steps, QString("改写主 smb.conf：%1").arg(describe));
+}
+
+QVector<NasController::Step>
+NasController::planSmbShareAccess(const QString &path, const QString &user,
+                                  bool chownToUser, bool selinuxLabel) const
+{
+    QVector<Step> steps;
+    if (!Nas::validateSharePath(path).isEmpty()) return steps;
+    const QStringList priv = privPrefix();
+
+    if (chownToUser) {
+        // 与 planSmbExport 里查密码库那一条用同一份用户名校验（那里是"只读检查"，
+        // 这里是"把整棵树的属主交出去"，判据不能各写一遍）
+        if (!Nas::validateSmbUser(user).isEmpty()) return steps;   // 不猜属主该是谁
+        Step ch;
+        ch.program = privProgram(priv, "chown");
+        ch.args = privArgs(priv, "chown", { "-R", user, path });
+        ch.describe = QString("把 %1 整棵树的属主改成 %2（smbd 以 force user=%2 落文件，"
+                              "属主不对时写入报 EACCES，日志里看不出根因在目录属主上）")
+                        .arg(path).arg(user);
+        ch.destructive = true;   // -R 动整棵树
+        steps.append(ch);
+    }
+    if (selinuxLabel && selinuxEnforcingNow()) {
+        Step sel;
+        sel.program = "sh";
+        sel.args = QStringList{ QStringLiteral("-c"), selinuxSmbScript(path) };
+        sel.describe = QString("让 Samba 能读 %1（SELinux 默认只放行带 samba_share_t 标签的路径）")
+                           .arg(path);
+        sel.needsRoot = true;
+        sel.optional = true;   // 修不了也不许把整条链拖垮
+        steps.append(sel);
+    }
+    if (steps.isEmpty()) return steps;
+    return bundlePrivRuns(steps, QString("调整 %1 的目录赋权").arg(path));
+}
+
 QVector<NasController::Step>
 NasController::planSmbExport(const QString &shareName,
                              const QString &shareSection) const
@@ -1328,25 +1476,9 @@ NasController::planSmbExport(const QString &shareName,
     //      工具缺失时退回 samba_export_all_rw。整步 optional：修不了也不许
     //      把导出拖垮（导出本身还是对的）。
     if (selinuxEnforcingNow()) {
-        const QString statB = resolvedProgram("stat");
-        const QString grepB = resolvedProgram("grep");
-        const QString setse = resolvedProgram("setsebool");
-        const QString seman = resolvedProgram("semanage");
-        const QString restc = resolvedProgram("restorecon");
-        QString script = QStringLiteral("p=%1\n"
-            "if %2 -f -c %T \"$p\" 2>/dev/null | %3 -q fuse; then\n"
-            "  %4 -P samba_share_fusefs on >/dev/null 2>&1 || true\n"
-            "elif [ -x %5 ] && [ -x %6 ]; then\n"
-            "  %5 fcontext -a -t samba_share_t \"$p(/.*)?\" >/dev/null 2>&1 \\\n"
-            "    || %5 fcontext -m -t samba_share_t \"$p(/.*)?\" >/dev/null 2>&1 || true\n"
-            "  %6 -RF \"$p\" >/dev/null 2>&1 || true\n"
-            "else\n"
-            "  %4 -P samba_export_all_rw on >/dev/null 2>&1 || true\n"
-            "fi\n")
-            .arg(shq(sharePath), shq(statB), shq(grepB), shq(setse), shq(seman), shq(restc));
         Step sel;
         sel.program = "sh";
-        sel.args = { "-c", script };
+        sel.args = QStringList{ QStringLiteral("-c"), selinuxSmbScript(sharePath) };
         sel.describe = QString("让 Samba 能读 %1（SELinux 默认只放行带 samba_share_t 标签的路径）")
                            .arg(sharePath);
         sel.needsRoot = true;   // 并进 ② 的那一次提权
@@ -1383,8 +1515,8 @@ NasController::planSmbExport(const QString &shareName,
             const QString t = line.trimmed();
             if (t.startsWith("valid users =")) { shareUser = t.section('=', 1).trimmed(); break; }
         }
-        static const QRegularExpression userRe("^[A-Za-z_][A-Za-z0-9_.-]{0,31}$");
-        if (userRe.match(shareUser).hasMatch()) {
+        // 判据在 Nas::validateSmbUser（改属主那一条与文件挂载页共用同一份）
+        if (Nas::validateSmbUser(shareUser).isEmpty()) {
             Step who;
             who.program = privProgram(privPrefix(), "pdbedit");
             who.args = privArgs(privPrefix(), "pdbedit", { "-L" });

@@ -1709,6 +1709,151 @@ QString validateRecordedMountPoint(const QString &path)
     return QString();
 }
 
+// 段定位：[name] 行到下一个 [ 行之前。smb.conf 是 ini，段边界只看行首的 [，
+// 键值行在段内可以缩进（实测发行版的段是 tab 缩进，本工具的片段是空格缩进）。
+// 名字比对不区分大小写：Samba 的段名大小写不敏感，实测 [Global] 也认。
+static int sectionStart(const QStringList &lines, const QString &name)
+{
+    for (int i = 0; i < lines.size(); ++i) {
+        const QString t = lines.at(i).trimmed();
+        if (t.startsWith('[') && t.endsWith(']')) {
+            if (t.mid(1, t.length() - 2).trimmed().compare(name, Qt::CaseInsensitive) == 0)
+                return i;
+        }
+    }
+    return -1;
+}
+
+static int sectionEnd(const QStringList &lines, int start)
+{
+    for (int i = start + 1; i < lines.size(); ++i)
+        if (lines.at(i).trimmed().startsWith('[')) return i;
+    return lines.size();
+}
+
+QString patchMainSection(const QString &confText, const QString &shareName,
+                         const QVector<QPair<QString, QString>> &keyValues)
+{
+    if (shareName.compare("global", Qt::CaseInsensitive) == 0) return QString();
+    QStringList lines = confText.split('\n');
+    const int s = sectionStart(lines, shareName);
+    if (s < 0) return QString();     // 段不存在：不新建，不猜
+    const int e = sectionEnd(lines, s);
+
+    // 已存在的键就地改值（保留原行的位置，注释与相邻键不动）；没有的键追加。
+    // 键名比对：smb.conf 的键大小写不敏感，实测 `Read only = No` 与 `read only = No` 同义。
+    QVector<QPair<QString, QString>> pending = keyValues;
+    for (int i = s + 1; i < e; ++i) {
+        const QString t = lines.at(i).trimmed();
+        const int eq = t.indexOf('=');
+        if (eq < 0) continue;        // 注释与空行不参与
+        const QString key = t.left(eq).trimmed().toLower();
+        for (int k = 0; k < pending.size(); ++k) {
+            if (pending.at(k).first.toLower() == key) {
+                lines[i] = "   " + pending.at(k).first + " = " + pending.at(k).second;
+                pending.remove(k);   // 一个键只改一次，不留下"同一键两次"
+                break;
+            }
+        }
+    }
+    // QList 的 insert 只能插一个值，这里逐条插到段尾（顺序按传入的 keyValues）
+    for (int k = 0; k < pending.size(); ++k)
+        lines.insert(e + k, "   " + pending.at(k).first + " = " + pending.at(k).second);
+    return lines.join('\n');
+}
+
+QString removeMainSection(const QString &confText, const QString &shareName)
+{
+    if (shareName.compare("global", Qt::CaseInsensitive) == 0) return QString();
+    QStringList lines = confText.split('\n');
+    const int s = sectionStart(lines, shareName);
+    if (s < 0) return QString();
+    const int e = sectionEnd(lines, s);
+    lines.remove(s, e - s);
+    return lines.join('\n');
+}
+
+QString validateSmbUser(const QString &user)
+{
+    static const QRegularExpression re("^[A-Za-z_][A-Za-z0-9_.-]{0,31}$");
+    if (re.match(user).hasMatch()) return QString();
+    return QString::fromUtf8("用户名只能是字母/数字/下划线/点/短横，以字母或下划线开头，"
+                             "最长 32：") + user;
+}
+
+QVector<SmbShareInfo> parseTestparmShares(const QString &out,
+                                          const QStringList &fragmentNames)
+{
+    QVector<SmbShareInfo> shares;
+    SmbShareInfo cur;
+    bool inSection = false;
+
+    auto flush = [&]() {
+        if (!inSection) return;
+        // [global] 是参数容器，不是共享：把它当共享会多出一行"global，路径空，只读"，
+        // 那一行没有任何动作能对它做，点删除等于删 [global] —— 整台机器的共享配置。
+        if (cur.name.compare("global", Qt::CaseInsensitive) != 0) shares << cur;
+        inSection = false;
+    };
+
+    for (const QString &raw : out.split('\n')) {
+        const QString line = raw.trimmed();
+        if (line.isEmpty()) continue;
+        if (line.startsWith('#')) continue;   // testparm 自己的注释（"# Global parameters"）
+        if (line.startsWith('[') && line.endsWith(']')) {
+            flush();
+            cur = SmbShareInfo();
+            cur.name = line.mid(1, line.length() - 2);
+            inSection = true;
+            continue;
+        }
+        if (!inSection) continue;   // 头部（"Load smb config files…"/"Server role…"）不是配置
+        const int eq = line.indexOf('=');
+        if (eq < 0) continue;
+        const QString key = line.left(eq).trimmed().toLower();
+        const QString val = line.mid(eq + 1).trimmed();
+
+        // include 行是**合并链的产物**，不是共享自己的设置：主配置 [global] 里 include
+        // 索引、索引逐条 include 片段，testparm 把片段打出来的段跟着 include 行一起打印
+        // （本机实测：[fnos] 这一节里带着 include = /etc/samba/smb.d/mfs.conf）。
+        // 把 include 当成共享参数，读出来的是"别人的文件路径"，不是这个共享的设置。
+        if (key == QLatin1String("include")) continue;
+
+        auto yesno = [&](bool def) {
+            if (val.compare("yes", Qt::CaseInsensitive) == 0) return true;
+            if (val.compare("no", Qt::CaseInsensitive) == 0) return false;
+            if (val.compare("true", Qt::CaseInsensitive) == 0) return true;
+            if (val.compare("false", Qt::CaseInsensitive) == 0) return false;
+            return def;   // 认不出的值不猜：留 Samba 的默认
+        };
+        if (key == QLatin1String("path")) cur.path = val;
+        else if (key == QLatin1String("comment")) cur.comment = val;
+        // writable 是 read only 的反义别名（同一个参数，写法相反）。合并视图里两个都出现
+        // 时按后写的算 —— 与 testparm 打印的顺序一致（本机实测的片段只有 writable，
+        // 合并后归一成 read only = No）。
+        else if (key == QLatin1String("read only")) cur.readOnly = yesno(true);
+        else if (key == QLatin1String("writable")) cur.readOnly = !yesno(true);
+        else if (key == QLatin1String("guest ok")) cur.guestOk = yesno(false);
+        else if (key == QLatin1String("browseable")) cur.browsable = yesno(true);
+        else if (key == QLatin1String("printable")) cur.printable = yesno(false);
+        else if (key == QLatin1String("valid users")) {
+            for (const QString &u : val.split(',')) {
+                const QString t = u.trimmed();
+                if (!t.isEmpty()) cur.validUsers << t;
+            }
+        }
+        else if (key == QLatin1String("force user")) cur.forceUser = val;
+    }
+    flush();
+
+    // 来源判据：本工具的片段名就是 <共享名>.conf（planSmbExport 命名的，见 smbConfPath）。
+    // 名字撞上就是"这个共享的定义在片段目录里"，删除/改写走片段那条路；撞不上就在主配置
+    // 里，改/删要动整机共享的入口（强确认，见文件挂载页）。
+    for (SmbShareInfo &s : shares)
+        s.fromFragment = fragmentNames.contains(s.name + ".conf", Qt::CaseInsensitive);
+    return shares;
+}
+
 QString defaultMountPoint(const QString &volumeName)
 {
     // 卷名先洗一遍再拼，避免把怪字符带进路径。清洗后为空就不猜，
