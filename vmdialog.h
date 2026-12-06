@@ -29,6 +29,9 @@ public:
     void setVMConfig(const VMConfig &vm);
     VMConfig vmConfig() const;
 
+protected:
+    void showEvent(QShowEvent *event) override;   // 第一次显示时按内容定初始尺寸
+
 private:
     // 左列基本参数
     QLineEdit      *m_nameEdit;
@@ -132,6 +135,12 @@ private:
     QSpinBox       *m_vboxRdpPortSpin;
 
     void updateVmTypeUI();  // 按虚拟机类型显示/隐藏对应控件
+
+    // 滚动区里的三列主体 / 按钮盒（fitToScreen 要用它们的 sizeHint）
+    QWidget *m_body = nullptr;
+    QWidget *m_btns = nullptr;
+    bool     m_fitPending = true;   // 还没按内容定过初始尺寸
+    void fitToScreen();     // 初始尺寸：宽度最多 1240，高度按内容需要，屏幕不够就封顶
 
     // 额外参数
     QPlainTextEdit *m_extraEdit;

@@ -23,6 +23,9 @@
 #include <QRadioButton>
 #include <QRegularExpression>
 #include <QSignalBlocker>
+#include <QScrollArea>
+#include <QScreen>
+#include <QShowEvent>
 
 // ═══════════════════════════════════════════════════════════════════
 //  端口转发编辑对话框
@@ -548,11 +551,43 @@ void VMDialog::updateVmTypeUI()
             && m_vboxNicTypeCombo->currentData().toString() == "bridged");
 }
 
+//  初始尺寸：宽度最多 1240（再宽只是把输入框拉长），高度按「刚好一屏放下全部
+//  内容」开 —— 三列自然高度 + 按钮行 + 边距。屏幕放不下就封顶到可用区域（留出
+//  标题栏的位置），放不下的部分交给滚动区。
+//  由 showEvent 在第一次显示时调用：show 之前读 sizeHint 不可靠 —— 实测编辑一台
+//  VirtualBox 虚机时，setVMConfig 之后读到的还是 QEMU 那份 974，ensurePolished +
+//  activate 之后也还差 24px（有些控件的 sizeHint 要真显示出来才定）。
+void VMDialog::fitToScreen()
+{
+    if (!m_body || !m_btns || !layout()) return;
+
+    // 优先跟着父控件所在的屏幕（多屏时别按主屏算）
+    QScreen *scr = parentWidget() ? parentWidget()->screen() : screen();
+    const QRect avail = scr ? scr->availableGeometry() : QRect(0, 0, 1240, 940);
+
+    const QMargins m = layout()->contentsMargins();
+    const int wantW = qMax(1240, m_body->sizeHint().width() + m.left() + m.right());
+    const int wantH = m_body->sizeHint().height() + m_btns->sizeHint().height()
+                    + m.top() + m.bottom() + layout()->spacing();
+    resize(qMin(wantW, avail.width() - 20), qMin(wantH, avail.height() - 24));
+}
+
+void VMDialog::showEvent(QShowEvent *event)
+{
+    QDialog::showEvent(event);
+    // 只在第一次显示时定一次，之后用户自己拖的大小不再被改回去
+    if (m_fitPending) {
+        m_fitPending = false;
+        fitToScreen();
+    }
+}
+
 VMDialog::VMDialog(QWidget *parent)
     : QDialog(parent)
 {
     setWindowTitle("编辑虚机配置");
-    resize(1240, 940);
+    // 初始尺寸不在这里定：三列建完、显隐也同步好之后，由 fitToScreen() 按
+    // 「宽度最多 1240、高度按内容需要、屏幕不够就封顶」来定（见那个函数的说明）。
 
     auto *outer = new QVBoxLayout(this);
 
@@ -1210,10 +1245,27 @@ VMDialog::VMDialog(QWidget *parent)
     cols->addLayout(leftCol, 1);
     cols->addLayout(midCol, 1);
     cols->addLayout(rightCol, 1);
-    outer->addLayout(cols);
+
+    // 三列主体套一层滚动区：内容比窗口高（低分辨率屏）、或比窗口宽时出滚动条，
+    // 而不是把下面几组静默裁掉。确认/取消留在滚动区外面，永远看得见。
+    auto *body = new QWidget();
+    auto *bodyLay = new QVBoxLayout(body);
+    bodyLay->setContentsMargins(0, 0, 0, 0);
+    bodyLay->addLayout(cols);
+
+    auto *scroll = new QScrollArea(this);
+    scroll->setWidgetResizable(true);
+    scroll->setFrameShape(QFrame::NoFrame);
+    // 必须显式开横向滚动条：widgetResizable(true) 下默认策略是 Ignored，
+    // 横向溢出既不滚动也不提示（与状态页同一个坑）。
+    scroll->setHorizontalScrollBarPolicy(Qt::ScrollBarAsNeeded);
+    scroll->setWidget(body);
+    outer->addWidget(scroll, 1);
+    m_body = body;   // fitToScreen() 要拿它的 sizeHint
 
     // ── 确认/取消 ──
     auto *btns = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel);
+    m_btns = btns;   // fitToScreen() 要拿它的 sizeHint
     connect(btns, &QDialogButtonBox::accepted, this, [this]() {
         if (m_nameEdit->text().trimmed().isEmpty()) {
             QMessageBox::warning(this, "提示", "请输入虚机名称");
