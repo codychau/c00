@@ -146,6 +146,10 @@ function makeWin(title, body, w0, h0) {
   };
   const el = document.createElement('div');
   el.className = 'win';
+  // w.el 在第一次 place() 之前就要挂上：place 读的是 w.el，不是这个局部的 el。
+  // 顺序反了的表现是"点了图标窗口不出来"—— place 在 undefined 上读 style，
+  // 整条 openBrowser 链在这里断掉（真浏览器里是 Uncaught TypeError）。
+  w.el = el;
   const bar = document.createElement('div'); bar.className = 'wbar';
   const nm = document.createElement('span'); nm.className = 'wname'; nm.textContent = title;
   const btns = document.createElement('div'); btns.className = 'wbtns';
@@ -156,6 +160,10 @@ function makeWin(title, body, w0, h0) {
   btns.appendChild(wbtn('✕', '关闭', function () { closeWin(w); }));
   bar.appendChild(nm); bar.appendChild(btns);
   el.appendChild(bar); el.appendChild(body);
+  // 窗口要挂进窗口层（壁纸层之上、任务栏之下）。只在 S.wins 里记着、不挂 DOM 的
+  // 表现是：任务栏有条目、窗口区一片空白 —— 窗口"存在"但看不见，最小化/还原
+  // 也全都作用在一个不存在的元素上。
+  a.appendChild(el);
   place(w);
 
   el.addEventListener('pointerdown', function () { focusWin(w); });   // 点窗口任意处 = 置顶
@@ -176,7 +184,7 @@ function makeWin(title, body, w0, h0) {
   });
   $('tasks').appendChild(tab);
 
-  w.el = el; w.tab = tab;
+  w.tab = tab;   // el 已经在上面挂过（place 要用）
   S.wins.push(w);
   focusWin(w);
   return w;

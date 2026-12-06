@@ -2192,6 +2192,20 @@ NasController::planDocsInstall(const QString &root, int port, const QString &aut
     en.destructive = false;
     steps.append(en);
 
+    // restart 单独一条：`enable --now` 对**已经在跑**的服务是空操作 —— 单元与配置
+    // 是写进文件的，引擎是拷进 /usr/local/bin 的，服务进程还在用装之前那份。
+    // 再点一次「安装并启动」（换端口、换壁纸、装了新引擎）表现是"计划跑完了、
+    // 界面显示安装成功"，服务行为一点没变。restart 把这一条补上。
+    Step rs;
+    rs.program = "systemctl";
+    rs.args = { "restart", QString::fromUtf8(Nas::kDocsUnitName) };
+    rs.needsRoot = true;
+    rs.describe = QString::fromUtf8("重启 %1（刚写进去的配置与拷过去的引擎要重启才生效；"
+                                    "enable --now 对已在跑的服务不重启）")
+                      .arg(QString::fromUtf8(Nas::kDocsUnitName));
+    rs.destructive = false;
+    steps.append(rs);
+
     // 放开端口排在服务起来之后、确认起来之前：端口这条是"人能不能连上"，
     // 服务那条是"服务在不在"。放起不来之后，起不来时脚本已经在端口之前停下，
     // 不会留下"端口开了、服务没有"这种更难解释的状态。

@@ -257,6 +257,8 @@ QVector<Step> planRaidfsUnmount(const QString &mountPoint) const;
     // 与镜像服务同一套形状（见 planMirrorService 的注释：单元要一个稳定、能被
     // systemd 执行的引擎路径）。auth 由页面传：这一版只有 "none" 真被实现，
     // 传别的值服务会如实打印"未实现"，不假装生效。
+    // 计划里有 restart：enable --now 对已在跑的服务不重启，再点一次安装时
+    // 新引擎/新配置要 restart 才生效（真犯过：计划跑完、显示安装成功、行为没变）。
     // 顺带放开端口：端口是这台机器上的公共资源，开与收都走同一个公共组件
     // （见 Nas::firewallOpenRule 的注释）。防火墙种类与持久化位置由界面探测后
     // 传进来 —— 计划自己不读机器状态，这样"没有防火墙"这种情形能被单测摆出来。
