@@ -56,13 +56,16 @@ static constexpr int kTopbarInset = 52;   // 与 MainWindow 顶栏一致，正�
 // 页顶通栏按钮的文案。抽成常量是因为装完/失败/取消都要把文案**还原**成
 // 一模一样的一句，散在三处的字面串迟早会写成三个不同的版本。
 static const QString kInstallBtnText = QString::fromUtf8("点击此按钮一键安装依赖的组件");
+// Jellyfin 那一格的安装按钮文案。同样抽成常量：装完/失败/取消都要**还原**成
+// 一模一样的一句（与上面那条同一个理由）。
+static const QString kJellyfinInstallBtnText =
+    QString::fromUtf8("安装 Jellyfin（官方 tarball + ffmpeg，一次授权）");
 // 装包的兜底超时。取 20 分钟：镜像慢时 apt 装 samba 能到十几分钟，
 // 再长就属于"网络或仓库出问题了"，继续挂着只会让人以为程序死了。
 static constexpr int kInstallTimeoutMs = 20 * 60 * 1000;
 
-// 镜像的定时同步节拍。5 分钟是权衡后的值：再短就会和用户正在做的拷贝抢盘，
-// 再长就失去"副本基本是新的"这个意义。写死不做参数：可调就多一个要解释的东西。
-static constexpr int kMirrorAutoMs = 5 * 60 * 1000;
+// 镜像的常驻同步间隔。写进 systemd 单元（nasrs --watch --interval），
+// 界面不再自己排定时器 —— 创建阵列时生成 nasrs-mirror-<卷名>.service。
 
 // 下拉框下标 → 引擎。三处要用（判定分区可选性、组 Plan、算"还缺什么"），
 // 抽成函数而不是每处各写一个三元：漏一处就会出现"分区按镜像的规则挑好了、
@@ -437,9 +440,8 @@ NasPage::NasPage(QWidget *parent)
     // 同一个东西，比不显示更糟。（镜像页探针抓的就是它）
     connect(m_volName, &QLineEdit::textChanged, this, [this]() {
         refreshMirrorBox();
-        // mergerfs 的合并挂载点与 SMB 共享路径同样由卷名推出来，少了这条，
-        // "先点分区、后填名字"这个顺序会让两条路径标签一直停在占位文案，
-        // 页面显示的路径和真去挂的那个不是同一个东西。
+        // mergerfs 的 SMB 共享路径跟着①「并成一个目录」那一格走，这里重画一次让
+        // 标签动（名称改动时那一格只在空着时预填，不覆盖用户打过的字）。
         refreshMergerBox();
     });
 
@@ -574,19 +576,23 @@ NasPage::NasPage(QWidget *parent)
     sform->addRow("可写", m_smbWrite);
     outer->addWidget(m_smbBox);
 
+    // mergerfs（第三方 FUSE 合并目录）的参数：哪几个分区的挂载点被并起来、
+    // 并成哪个目录。写入策略那一行在阵列表单里（与条带粒度同层、按引擎显隐）。
+    //
+    // 必须排在 buildRaidFsBox 之前：合并目录那一格（m_mountPoint）在①这一框里，
+    // 而 buildRaidFsBox 结尾会调 refreshRaidFsStatus，它读的就是这一格 —— 先建③
+    // 等于让刷新去读一个还不存在的输入框。
+    m_mergerBox = buildMergerBox();
+    m_mergerBox->setSizePolicy(QSizePolicy::Preferred, QSizePolicy::Fixed);
+    arrayV->insertWidget(0, m_mergerBox);   // ① 选分区在最上，② 名称/策略其次，③ 挂载在 fsBox
+    m_mergerBox->setVisible(false);
+
     // mergerfs 的挂载目录（合并出来的 /mnt 目录）也归「RAID 带区卷」标签：
     // 它说的是"几个分区怎么并成一个目录"，不是"卷怎么交出去"。
     // 只给一组控件做显隐的容器，策略要 Fixed，否则吸收页面富余高度。
     m_fsBox = buildRaidFsBox();
     m_fsBox->setSizePolicy(QSizePolicy::Preferred, QSizePolicy::Fixed);
     m_fsBox->setVisible(false);   // 默认 iSCSI，挂载框先藏起来
-
-    // mergerfs（第三方 FUSE 合并目录）的参数：哪几个分区的挂载点被并起来、
-    // 并成哪个目录。写入策略那一行在阵列表单里（与条带粒度同层、按引擎显隐）。
-    m_mergerBox = buildMergerBox();
-    m_mergerBox->setSizePolicy(QSizePolicy::Preferred, QSizePolicy::Fixed);
-    arrayV->insertWidget(0, m_mergerBox);   // ① 选分区在最上，② 名称/策略其次，③ 挂载在 fsBox
-    m_mergerBox->setVisible(false);
 
     // 软件镜像（自研 RAID1）的参数：两份目录、读哪一份、同步状态、定时器。
     // 这些全是"盘怎么拼"的事，归「RAID 带区卷」标签，不进导出页 ——
@@ -679,9 +685,12 @@ NasPage::NasPage(QWidget *parent)
     // ① 被藏掉，用户在这一页找不到创建阵列的地方，而② 一直亮着 —— 两页的动作
     // 互相牵制。QTabWidget 自己会藏掉非当前页，按钮放进各自页之后，那段按页
     // 显隐的逻辑整段就不需要了（原来的 syncCreateBtnForTab 已删）。
+    // mergerfs 下这一条整条收起来（updateSummary 按引擎隐，不是按页隐）：它那一
+    // 条只建空目录、不挂载，而「创建并挂载」把两件事合成一条命令、只弹一次授权。
     m_createBtn = new QPushButton("① 创建阵列");
-    // 这句话按引擎不同该不一样：mdadm 会格式化成员分区，mergerfs/镜像只建目录。
-    // 统一成中性的一句，具体后果在点下去之后的确认框里逐条写。
+    // 这句话按引擎不同该不一样：mdadm 会格式化成员分区，镜像只建两份目录
+    // （mergerfs 没有这一条按钮了）。统一成中性的一句，具体后果在点下去之后的
+    // 确认框里逐条写。
     m_createBtn->setToolTip("按当前引擎创建；点下去会先列出要执行的步骤，确认后才动手");
     connect(m_createBtn, &QPushButton::clicked, this, &NasPage::createArray);
     auto *raidBtnRow = new QHBoxLayout();
@@ -889,6 +898,9 @@ void NasPage::syncEnvAndInstallUi()
             m_installAllBtn->setToolTip(tip);
         }
     }
+    // Jellyfin 那一格跟着同一份 Env 重画：判据只有 refreshJellyfinBox 一处，
+    // 页顶通栏、setEnvForTest（离线探针）与刷新按钮都从这里过，三处不会各说一套。
+    refreshJellyfinBox();
 }
 
 // 仅供离线探针：塞进一个假的环境结果，然后走**与线上完全相同**的那段同步
@@ -901,6 +913,10 @@ void NasPage::setEnvForTest(const NasController::Env &env)
 
 // 仅供离线探针：见 naspage.h 上的说明。这里不调 refresh()，因为 refresh 会
 // 重跑 lsblk 把灌进去的盘覆盖掉；要重算的只有画板与出口区这两件事。
+//
+// 尾部与 refresh() 里 setDisks 之后那一段保持一致（彩线 → 汇总 → 出口 → 回填），
+// 并且重开两个"只回填一次"的标志：构造时的 refresh() 已经拿真盘回填过一轮，
+// 标志不重开的话，灌假盘永远回填不了，测到的只是构造那轮的残留。
 void NasPage::setDisksForTest(const QVector<NasBoardWidget::Disk> &disks)
 {
     m_disks = disks;
@@ -908,8 +924,15 @@ void NasPage::setDisksForTest(const QVector<NasBoardWidget::Disk> &disks)
     for (const NasBoardWidget::Disk &d : disks)
         if (!d.mountpoint.isEmpty()) m_sysMounts << d.mountpoint;
     m_board->setDisks(m_disks);
+    m_mergerRestoredDone = false;
+    m_mirrorRestoredDone = false;
+    m_mergerTookView = false;
+    m_board->setMembers({});
+    refreshArrayMarks();
     updateSummary();
     syncExportMode(m_board->members().size());
+    restoreMergerFromMeta();
+    restoreMirrorFromMeta();
 }
 
 void NasPage::refresh()
@@ -943,6 +966,13 @@ void NasPage::refresh()
     const QSet<QString> sysParts = systemPartitionDevices(Container::hostMountsText());
 
     for (const Nas::Block &b : all) {
+        // NBD（网络块设备）不是本机磁盘，整条不摆出来。内核 nbd 模块一加载就凭空
+        // 多出 16 个设备节点（nbd0..nbd15）：没连上的那些是 0 字节的空槽，占着盘位
+        // 又永远选不了；连上的也多是 nasrs 早先那条已撤掉的 RAID0 路线（nbd.rs +
+        // serve 子命令）留下的残骸 —— 只读、客户端进程早就没了，分区大小还和设备
+        // 对不上（nbd0 40G，nbd0p1 却报 3.5T）。本工具现在没有任何功能用到 NBD。
+        if (b.name.startsWith(QLatin1String("nbd"))) continue;
+
         if (sysParts.contains(b.path)) continue;   // 根分区 / 启动分区
         // 裸机上 mountpoint 直接就是 "/boot"，这条兜住 systemPartitionDevices
         // 认不出的边角（比如 bind 挂载到 /boot 的整盘）。
@@ -991,6 +1021,9 @@ void NasPage::refresh()
 
     // 元数据回填放在最后：它要的是已经建好的 m_disks（挂载点→盘位映射）与
     // 刚摆好的盘位，早于 setDisks 就选不到成员。只在启动后第一次刷新生效。
+    // 先 merger 后 mirror：镜像的主副本可以是"整个合并卷"，它要把合并卷的成员并进
+    // 自己的成员列表，所以合并卷那套先落位（引擎、挂载点、策略），镜像再覆盖引擎。
+    restoreMergerFromMeta();
     restoreMirrorFromMeta();
 }
 
@@ -1061,10 +1094,18 @@ void NasPage::refreshArrayMarks()
 // 目录名只能说出"哪些挂载点有镜像"，主/副顺序与定时要靠 sidecar 的元数据，
 // 所以这里读 existingArrays（③ 段已解析元数据），按主→副自动选中关联分区。
 // 只做一次：之后用户手动改成员、改勾选，不该被一份上次保存的元数据悄悄覆盖。
+//
+// 底部 RAID 页是**单份视图**。未挂载的合并卷占了这一格时这里要让位：重挂 mergerfs
+// 只有这一格那两条按钮（「重新挂载」挂回记录里的目录、「创建并挂载」挂①那一格填的
+// 目录），镜像的同步在共享页有按钮，点它的盘位也会整组选上。
+// 谁后跑谁赢是实测现象：机器上同时有镜像与合并卷时，镜像回填盖掉合并卷的回填，
+// 界面显示成镜像（主/副选上、引擎 nasrs），未挂载的池没有入口，用户对着那两块盘
+// 只能重新点一遍 —— 正是这次要修的"看不到已建立的关系"。
 void NasPage::restoreMirrorFromMeta()
 {
     if (m_mirrorRestoredDone) return;
     m_mirrorRestoredDone = true;
+    if (m_mergerTookView) return;
 
     QStringList mountPoints;
     for (const NasBoardWidget::Disk &d : m_disks)
@@ -1099,10 +1140,8 @@ void NasPage::restoreMirrorFromMeta()
 
         m_engine->setCurrentIndex(2);   // nasrs 镜像 RAID1
         m_volName->setText(a.name);
-        // 先恢复"删除多余"，再恢复"定时"：勾了删除会顺手关掉定时（见 buildMirrorBox
-        // 的联动），顺序反过来会让定时盖掉删除那一步。
+        // 常驻同步由 systemd 服务负责，界面不再恢复"每 5 分钟"那个开关。
         m_mirrorDeleteExtras->setChecked(a.deleteExtras);
-        m_mirrorAuto->setChecked(a.autoSync);
 
         QVector<QString> members = mergeDevs;           // 主 → 副，顺序即成员序号
         if (members.isEmpty()) members << pdev;
@@ -1115,6 +1154,102 @@ void NasPage::restoreMirrorFromMeta()
             mergeDevs.isEmpty() ? pdev : QString::fromUtf8("%1（合并卷）").arg(a.primaryMount),
             sdev));
         return;   // 底部 RAID 页是单份视图，一次只回填一份
+    }
+}
+
+// 启动后第一次刷新，把"已经建立过的 mergerfs 卷"回填进底部 RAID 页。
+//
+// 这一条是未挂载的卷唯一的重启入口。重启后进程与挂载表都没了（程序挂载走 pkexec，
+// 从不写 fstab），面板上画得出彩线（检测读 xattr / fstab / sidecar），界面上却没有
+// "接着用这一套"的地方：用户得自己一块块点盘位、自己找引擎、自己敲挂载点。而①
+// 「并成一个目录」那一格必须是**真挂载点** —— 「创建并挂载」对着随机 vault-xxxx
+// 推出来的空目录跑，卸载按钮也对着那个空目录，真挂载点从界面上碰不到。
+// 「重新挂载」补上那一格装不下的那半边：它照记录挂，挂载点不是 /mnt 直接子目录
+// （/data/merged 那种）时，①那一格填不出它，那一套卷挂回原处只有这一条路。
+//
+// 只回填一次（同 restoreMirrorFromMeta）：之后用户手动改成员与勾选，不该被启动时
+// 读到的记录悄悄覆盖。引擎下拉的 setCurrentIndex 会触发 refresh() → refreshArrayMarks()，
+// 它整份重写 m_arrays —— 所以先拷一份再用（同 selectExistingArrayFor 里那条）。
+void NasPage::restoreMergerFromMeta()
+{
+    if (m_mergerRestoredDone) return;
+    m_mergerRestoredDone = true;
+
+    for (const Nas::ExistingArray &ref : m_arrays) {
+        if (ref.engine != Nas::Engine::MergerFs) continue;
+        const Nas::ExistingArray a = ref;          // 下面 setCurrentIndex 会重写 m_arrays
+        if (a.members.size() < Nas::kMergerMinMembers) continue;
+
+        // 全部 source 都要在面板上有盘位：只认到一半的话，挂上去的卷缺一支 source，
+        // 界面却显示成"这套齐了" —— 那是骗人，不如不回填。挂载点要按宿主视角比
+        // （容器里 lsblk 的挂载点带 /host 前缀，mergerfs 记录的宿主路径没有，
+        // 同 adoptedMergerMount 那段）。
+        QVector<QString> devs;
+        for (const QString &mp : a.members) {
+            const QString d = deviceForMountPoint(Container::hostViewPath(mp));
+            if (d.isEmpty()) { devs.clear(); break; }
+            devs << d;
+        }
+        if (devs.isEmpty()) continue;
+
+        // ①「并成一个目录」这一格只收 /mnt 的直接子目录（validateMountPoint）。别人挂在
+        // /data/merged 那种装不进来的形状：那格对着一个非法路径，「创建并挂载」会
+        // 一路报"挂载目录不合法"。这一形状要挂回原处走「重新挂载」（照记录，不读
+        // 那一格）。成员照回填（彩线与"整套选中"仍然成立），话要说清。
+        const bool usable = Nas::validateMountPoint(a.name).isEmpty();
+
+        // 策略按记录值选。记录值不在界面那三条里（pfrd/ep/xhtml…）就不动下拉：
+        // 那三条都是实测过的，把"没得选"写成"选了 mfs"是说谎。
+        for (int i = 0; i < m_policy->count(); ++i) {
+            if (Nas::mergerPolicyOption(policyFromIndex(i)) == a.policyOption) {
+                m_policy->setCurrentIndex(i);
+                break;
+            }
+        }
+
+        // ①「并成一个目录」（合并目录）与卷名由 updateSummary 里那条既有规则填：成员正好是
+        // 某个 mergerfs 卷的全部 source 时，这一格沿用它的真挂载点（那条覆盖是有意
+        // 的，它决定「卸载该目录」umount 谁）。这里不重复写一遍，只补 updateSummary
+        // 给不了的两件事：引擎与策略（它只看成员，不看记录的策略值）。
+        //
+        // 占位标记必须**先于** setCurrentIndex：引擎一切换会走 onEngineChanged → refresh()，
+        // refresh() 结尾跑镜像回填。镜像后跑会把这一格抢走（实测：机器上有镜像时，界面
+        // 显示成镜像的主/副，未挂载的池又没有入口了 —— 正是这次要修的现象）。
+        m_mergerTookView = true;
+        m_board->setMembers(devs);
+        m_engine->setCurrentIndex(1);   // mergerfs（下标口径见 engineFromIndex）
+        updateSummary();
+        syncExportMode(devs.size());
+        // 挂载点装不进这一格时不能说"点「创建并挂载」重挂回它"：那格填的是别的目录，
+        // 点下去挂的是**新**挂载点，不是它原来那个。这一句要点名「重新挂载」（它照
+        // 记录挂回原处），话必须说清，否则用户以为两条都会回到原样，实际只有一条
+        // 回得到，另一条是同一批分区多出一个入口。
+        // 同一台机器上往往还有一份自研镜像（盘位共用是允许的）。这一格只有一份视图，
+        // 占了它的必须是"没有别的入口"的那套：未挂载的合并卷只有这里能重挂，镜像的
+        // 同步按钮在共享页，点它的盘位也会整组选上（selectExistingArrayFor）。所以
+        // 这里不抢镜像，只把镜像的存在说出来，让它留在彩线与图例里。
+        QString otherMirror;
+        for (const Nas::ExistingArray &b : m_arrays)
+            if (b.engine == Nas::Engine::MirrorRs) { otherMirror = b.note; break; }
+        const QString leaf = a.name.section(QLatin1Char('/'), -1);
+        // 两条重挂路都点名说：「重新挂载」挂回它记录的那个目录（策略照记录），
+        // 「创建并挂载」挂①那一格现在填的目录（①已填成它时两条是同一个目录；
+        // 装不进那一格的形状，只有「重新挂载」挂得了原处）。只说一条会让人以为
+        // 另一条也能挂回原处。
+        setStatus(QString::fromUtf8(usable
+            ? "已认出合并卷 %1（%2 个成员）：%3。已按记录选上这批分区，①「并成一个目录」"
+              "已填成它（名称用它的目录名 %4）—— 点「重新挂载」按它记录的挂载点与策略挂回去，"
+              "这一格已填成它，点「创建并挂载」也是同一个目录。"
+              "这批分区别拿去建 mdadm，它会抹掉分区"
+            : "已认出合并卷 %1（%2 个成员）：%3。它的挂载点不是 /mnt 的直接子目录，"
+              "这一格挂不了它；已按记录选上，要挂回它自己那个目录点「重新挂载」（照记录，"
+              "①那一格不参与）。「创建并挂载」会挂到你现在填的目录（新目录，不动数据）。"
+              "这批分区别拿去建 mdadm，它会抹掉分区")
+                              .arg(a.name).arg(a.members.size()).arg(a.note, leaf)
+            + (otherMirror.isEmpty() ? QString()
+               : QString::fromUtf8("。同一批盘位上还有%1（图例里的另一条色线），"
+                                   "点它的盘位会整组选上").arg(otherMirror)));
+        return;   // 底部 RAID 页是单份视图，一次只回填一套
     }
 }
 
@@ -1457,20 +1592,20 @@ void NasPage::syncExportMode(int memberCount)
             break;
         }
     }
-    // merger 且选了两块盘时，若名字还空着就预填一个随机卷名：省得每次现编，
-    // 挂载点随后由 defaultMountPoint(卷名) 推出，两者不会各说各话。
+    // merger 且选了两块盘时，若名字还空着就预填一个卷名（已有卷的叶子，没有就随机）：
+    // 卷名只用来命名 SMB 共享，挂载路径归①「并成一个目录」那一格，两者不再互相推导。
     // 只在空时填、只在 merger 下填 —— 不覆盖用户输入、不干扰 mdadm/镜像。
     //
     // **已挂载的卷优先于随机名**：这批分区正好是某个 mergerfs 卷的全部成员时，
-    // 沿用那个真挂载点，卷名用它的叶子，于是 defaultMountPoint(卷名) 就等于真
-    // 挂载点，两个页面算出同一个路径。随机名是"还没挂的目录名"，它回答不了
+    // 沿用那个真挂载点，卷名用它的叶子，于是共享名与目录名对得上（共享页探针抓过
+    // "共享名与目录名不是同一个"）。随机名是"还没挂的目录名"，它回答不了
     // "这台机器上 mergerfs 挂在哪"—— 重启后卷每轮换一个名，共享页的共享路径
     // 指向一个不存在的目录，点② 只会报"不存在"（本机实测）。
     m_adoptedMount = (merger && memberCount >= 2) ? adoptedMergerMount() : QString();
     if (merger && memberCount >= 2) {
         // 这一格只收 /mnt 的直接子目录，所以"能沿用"要求真挂载点是那个形状。
         // /data/merged 这种（别人挂的）装不进来：那时装载/卸载都谈不上，只把
-        // 真路径喂给共享页，挂载点照旧按卷名推。
+        // 真路径喂给共享页，挂载格保持用户填的那个。
         const bool adoptUsable = adoptedMountUsable();
         if (m_volName->text().trimmed().isEmpty()) {
             const QString leaf = m_adoptedMount.section(QLatin1Char('/'), -1);
@@ -1484,11 +1619,17 @@ void NasPage::syncExportMode(int memberCount)
         // 挂载点这一格跟着真挂载点走（这里覆盖用户输入是有意的）：它决定
         // 「卸载该目录」umount 谁。指向凭空推的 /mnt/<随机名>，卸载按钮对着一个
         // 没挂过的空目录，真挂载点从界面上卸不掉。
+        // 没有可沿用的挂载点时，只在**这一格空着**时预填一次：不覆盖用户打过的字
+        // （自定义的合并目录名就是这一格，被名称盖掉等于把自定义抹掉）。
+        // 预填的是写死的 /mnt/mfs（Nas::kMergerDefaultMount），不是 "/mnt/" + 卷名：
+        // 卷名默认是随机 vault-xxxx，推出来的目录每启动一次换一个名字，而这一格是
+        // 卸载目标与共享路径的唯一来源 —— 跟着随机名走，界面上摆的就是一个这轮
+        // 不存在的空目录。固定名对用户是零代价（名字他自己填），对界面是让三条链
+        // 落在一个说得出的地方。
         if (adoptUsable) {
             if (m_mountPoint->text() != m_adoptedMount) m_mountPoint->setText(m_adoptedMount);
         } else if (m_mountPoint->text().isEmpty()) {
-            const QString suggest = Nas::defaultMountPoint(m_volName->text().trimmed());
-            if (!suggest.isEmpty()) m_mountPoint->setText(suggest);
+            m_mountPoint->setText(QString::fromUtf8(Nas::kMergerDefaultMount));
         }
     }
     refreshSmbWarning();
@@ -1578,6 +1719,13 @@ void NasPage::updateSummary()
     if (plan.engine == Nas::Engine::MergerFs)
         canCreate = info.members >= Nas::kMergerMinMembers && !plan.volumeName.isEmpty();
     m_createBtn->setEnabled(canCreate);
+    // mergerfs 下把「① 创建阵列」整条收起来：它这一条只建那个空目录，不挂任何东西，
+    // 而「创建并挂载」那一条把建目录与挂载合成一次授权、一次点完。留着它，用户在
+    // mergerfs 页上会看到两个动作，第一个点完只多一个空目录（还得再点第二个才有
+    // 东西），第二个又已经把第一件事一并做掉了 —— 一条"半个动作"的按钮摆在这儿
+    // 只会让人点完发现没挂上。mdadm 与镜像各自还需要它（建阵列 / 建两份目录），
+    // 所以按引擎藏、不删：QTabWidget 之外没有按页显隐的坑，这一条只跟引擎走。
+    m_createBtn->setVisible(plan.engine != Nas::Engine::MergerFs);
 
     // 选择里带上合并卷的成员时，mdadm 那一项禁掉（理由见 mdadmAllowedForSelection）。
     // 引擎正好停在 mdadm 就先切到 mergerfs —— 不能让界面停在一个已经禁用的
@@ -1692,14 +1840,11 @@ void NasPage::createArray()
         return;
     }
 
-    // mergerfs 要的是**第三方二进制 + FUSE**，与 nasrs 无关（nasrs 只服务镜像）。
-    // 这里只报"缺什么"，不猜命令：mergerfs 在 openEuler / Fedora 的仓库里没有
-    // （实测 dnf 报 No matching Packages），页顶的一键安装会老实说这家装不了。
-    if (plan.engine == Nas::Engine::MergerFs) {
-        QStringList srcs;
-        QString why;
-        if (!mergerDirs(&srcs, mergerMountPoint(), &why)) { setStatus(why, true); return; }
-    }
+    // mergerfs 到不了这里：「① 创建阵列」这一条在 mergerfs 下是藏起来的
+    // （updateSummary 按引擎隐），它原来在这儿做的事（建那个合并目录）现在在
+    // 「创建并挂载」那一条命令里一次做完（建目录 + 挂载合成一条、一次授权），
+    // mergerDirs 那套守卫跟着搬去 onMountFsClicked，这里不再守第二遍。
+    // 留着这条守卫等于把同一套判据写在两个入口，两处迟早对"缺什么"给出不同答案。
 
     m_pendingConfirmName  = plan.volumeName;
     m_pendingConfirmLabel = QString::fromUtf8("卷名");   // 显式写：不让上一次 SMB 导出的"共享名"留在这儿
@@ -1711,7 +1856,7 @@ void NasPage::createArray()
         // 守卫用的是 mirrorDirs —— 和「同步」「查询」同一套，三处不会各说各话。
         QString p, s, why;
         if (!mirrorDirs(&p, &s, &why)) { setStatus(why, true); return; }
-        steps = m_ctl.planMirrorCreate(plan, m_mirrorAuto->isChecked());
+        steps = m_ctl.planMirrorCreate(plan, true);   // 服务总是自动同步；meta 里记 auto_sync=true
         if (steps.isEmpty()) {
             setStatus("生成建目录命令失败（卷名或路径不合法）", true);
             return;
@@ -1720,25 +1865,7 @@ void NasPage::createArray()
             confirmSteps(steps, QString::fromUtf8("创建镜像阵列（建两个副本目录）"));
         if (go.isEmpty()) return;
         m_pendingRun = RunKind::MirrorCreate;   // 建目录 + 登记元数据，完成时给一条点名卷的说明
-        m_ctl.run(go);
-        return;
-    }
-
-    if (plan.engine == Nas::Engine::MergerFs) {
-        // ① 在这里只做一件事：建那个挂载目录。不挂任何东西、不碰分区，
-        // 所以可撤销，也不需要"手输核对"（confirmSteps 里非破坏性那条只问一次）。
-        const QString mp = mergerMountPoint();
-        steps = m_ctl.planMergerfsCreate(plan, mp);
-        if (steps.isEmpty()) {
-            setStatus("生成建目录命令失败（名称或 source 路径不合法）", true);
-            return;
-        }
-        const QVector<NasController::Step> go =
-            confirmSteps(steps, QString::fromUtf8("创建 mergerfs 卷（建挂载目录 %1）").arg(mp));
-        if (go.isEmpty()) return;
-        m_pendingRun = RunKind::MergerCreate;   // 建目录是异步的，成功/失败在 onAllFinished 点名说
-        m_pendingMergerMount = mp;
-        m_ctl.run(go);
+        runPrivPlan(go, privLabel(go));
         return;
     }
 
@@ -1747,7 +1874,7 @@ void NasPage::createArray()
 
     const QVector<NasController::Step> go = confirmSteps(steps, "创建阵列");
     if (go.isEmpty()) return;
-    m_ctl.run(go);
+    runPrivPlan(go, privLabel(go));
 }
 
 // 导出按钮一个就够：按当前模式分派，避免并排两个按钮让用户猜哪个有效。
@@ -1852,7 +1979,7 @@ void NasPage::exportSmb()
     m_pendingSmbPath  = path;
     m_pendingSmbUser  = user;   // pdbedit 的结果按这个账号核对
     m_pendingRun = RunKind::SmbExport;   // 完成时点名共享，失败时弹诊断框
-    m_ctl.run(go);
+    runPrivPlan(go, privLabel(go));
 }
 
 void NasPage::removeSmb()
@@ -1872,7 +1999,7 @@ void NasPage::removeSmb()
                      QString("撤销 SMB 共享 %1").arg(m_currentSmbShare));
     if (go.isEmpty()) return;
     m_pendingRun = RunKind::SmbRemove;
-    m_ctl.run(go);
+    runPrivPlan(go, privLabel(go));
 }
 
 // 缺 Samba 密码时就地问、当场设。密码进子进程 stdin，不进 argv / 日志。
@@ -1904,7 +2031,7 @@ void NasPage::askSambaPassword(const QString &user)
     // "将依次执行 1 条命令" 的确认框，只会把人训练成闭眼点"是"。
     m_pendingSmbUser = user;
     m_pendingRun = RunKind::SmbPasswd;
-    m_ctl.run(steps);
+    runPrivPlan(steps, privLabel(steps));
 }
 
 void NasPage::exportIscsi()
@@ -1968,7 +2095,7 @@ void NasPage::exportIscsi()
     if (go.isEmpty()) return;
     m_currentIqn = iqn;
     m_currentBlockDev = blockDev;
-    m_ctl.run(go);
+    runPrivPlan(go, privLabel(go));
 }
 
 // 撤销按钮的入口：按最近导出的类型分派到 SMB 或 iSCSI。
@@ -1990,7 +2117,7 @@ void NasPage::teardownIscsiInternal()
     if (steps.isEmpty()) { setStatus("IQN 或设备路径异常", true); return; }
     const auto go = confirmSteps(steps, "撤销 iSCSI 导出");
     if (go.isEmpty()) return;
-    m_ctl.run(go);
+    runPrivPlan(go, privLabel(go));
 }
 
 void NasPage::showStepLog(int index, bool ok, const QString &output)
@@ -2006,11 +2133,21 @@ void NasPage::showStepLog(int index, bool ok, const QString &output)
 // 分开写必漂（本文件已因"两处各说各话"吃过几次亏）。
 QString NasPage::failureDiagnosis(const QString &out) const
 {
-    if (out.contains("authentication agent") || out.contains("controlling terminal")
-        || out.contains("polkit"))
-        return QString::fromUtf8("怀疑是提权授权（pkexec/polkit）连不上桌面会话的授权 agent —— "
-                                 "本程序多半不是在桌面会话里启动（D-Bus 会话总线不是 xfce 那条），"
-                                 "pkexec 找不到授权 agent 就弹不了密码框，那一步直接失败。");
+    // 提权走 sudo，所以这一格只说 sudo 会说的话。**不要再写 pkexec 的分支**：本程序
+    // 已经不调 pkexec（它自己起文本 agent 要 /dev/tty，非桌面会话里必挂，见
+    // nascontroller.cpp privPrefix 的注释），留一条永远不触发、还把人的注意力引向
+    // 一个用不到的工具，比不写更糟。
+    if (out.contains(QString::fromUtf8("未提供密码"))
+        || out.contains(QString::fromUtf8("错误密码尝试"))
+        || out.contains("no password was provided") || out.contains("incorrect password"))
+        return QString::fromUtf8("sudo 说密码没被接受 —— 界面那一格问的密码就是 sudo 用的"
+                                 "那一个。程序只喂一次（不循环问），所以这句基本等于"
+                                 "密码打错了。以 root 起程序（部署的 start.sh 那套）就没有"
+                                 "这一层授权，那条路是现成的。");
+    if (out.contains("sudoers") || out.contains("not authorized")
+        || out.contains("not permitted"))
+        return QString::fromUtf8("sudo 说这个账号没有提权权限（不在 sudoers）。"
+                                 "这一条提权要求账号在 sudoers 里，密码是它自己的密码。");
     if (out.contains("NT_STATUS_LOGON_FAILURE") || out.contains("session setup failed"))
         return QString::fromUtf8("Samba 拒绝了这次登录：密码对不上（或者这个账号在密码库里"
                                  "是禁用状态）。set -e 之外的检查都过了 —— 问题在凭据本身。");
@@ -2018,7 +2155,7 @@ QString NasPage::failureDiagnosis(const QString &out) const
         return QString::fromUtf8("怀疑是当前用户没有提权授权（不在 sudoers / 被 polkit 拒绝）。");
     if (out.contains("Failed to start") || out.contains("No such file")
         || out.contains("not found"))
-        return QString::fromUtf8("怀疑是命令找不到（pkexec 或 mergerfs / nasrs 引擎不在程序旁边）。");
+        return QString::fromUtf8("怀疑是命令找不到（sudo 或 mergerfs / nasrs 引擎不在程序旁边）。");
     if (out.contains("EACCES") || out.contains("Permission denied"))
         return QString::fromUtf8("怀疑是目录属主/权限：挂载点不可写，建不了目录。");
     if (out.contains("fuse") || out.contains("FUSE"))
@@ -2092,21 +2229,9 @@ void NasPage::onAllFinished(bool success)
         }
     }
 
-    if (kind == RunKind::MergerCreate) {
-        const QString mp = m_pendingMergerMount;
-        if (success)
-            setStatus(QString::fromUtf8("✅ 已建好合并目录 %1。下一步点「挂载合并目录」才真把"
-                                        "几个分区并成它 —— 挂载会在它上面盖一层，原有内容暂时看不见，"
-                                        "卸载后回来。").arg(mp));
-        else {
-            setStatus(QString::fromUtf8("❌ 建合并目录 %1 没成功").arg(mp), true);
-            const QString out = m_lastStepFail;
-            const QString box = QString::fromUtf8(
-                "建 mergerfs 合并目录 %1 没有成功。\n\n%2\n\n失败命令输出：\n%3")
-                .arg(mp, failureDiagnosis(out), out.isEmpty() ? "（无输出）" : out);
-            QMessageBox::warning(this, QString::fromUtf8("mergerfs 建目录失败"), box);
-        }
-    }
+    // MergerCreate 那一段已删：mergerfs 没有"只建目录、不挂载"这一步了。建目录在
+    // 「创建并挂载」那条命令里跟挂载一起做完（一次授权），所以「建好目录了，下一步
+    // 去挂载」这句说明在原处是一句误导 —— 点完那条命令，目录和挂载一起成了。
 
     // ② 导出 SMB：一条提权脚本里 7 条命令，一次授权。失败要说清"到哪一步"，
     // 因为 set -e 的语义是"任一条断，后面的不跑" —— 主配置/片段可能只改到一半，
@@ -2192,6 +2317,68 @@ void NasPage::onAllFinished(bool success)
         }
     }
 
+    // Jellyfin 起停：这一条只有一条 systemctl，成功与失败都说点名的事。
+    // 停止那条要说"开机自启还开着"—— 只说"已停止"会让人以为重启后它也停了。
+    if (kind == RunKind::JellyfinStart || kind == RunKind::JellyfinStop) {
+        const bool start = (kind == RunKind::JellyfinStart);
+        const QString verb = start ? QString::fromUtf8("启动") : QString::fromUtf8("停止");
+        if (success) {
+            setStatus(start ? QString::fromUtf8("✅ Jellyfin 已启动。局域网里 http://本机:8096；"
+                                                 "第一次用要在浏览器里跑它自己的初始化向导（建管理员、建库）。")
+                            : QString::fromUtf8("✅ Jellyfin 已停止。开机自启仍然开着，重启会自己起来；"
+                                                 "要连自启一起关掉就手动 systemctl disable jellyfin。"),
+                      false);
+        } else {
+            const QString out = m_lastStepFail;
+            setStatus(QString::fromUtf8("❌ %1 Jellyfin 没有成功").arg(verb), true);
+            QMessageBox::warning(this, QString::fromUtf8("Jellyfin 起停失败"),
+                QString::fromUtf8("%1 Jellyfin 没有成功。\n\n%2\n\n失败输出：\n%3\n\n"
+                                  "服务起不来先看 journalctl -u jellyfin。SELinux Enforcing 的机器上，"
+                                  "根因多半是 /etc/jellyfin 与 /var/cache/jellyfin 的标签 —— 本工具"
+                                  "「安装 Jellyfin」那一步会给它们打 init_var_lib_t。")
+                    .arg(verb, failureDiagnosis(out),
+                         out.isEmpty() ? QString::fromUtf8("（无输出）") : out));
+        }
+    }
+
+    // jellyfin 能不能读这个目录。答话的是 jellyfin 自己的身份（su + test -r），
+    // 不是从权限模式推的 —— jellyfin 属于哪些组不是能从模式算出来的（见
+    // planJellyfinReadCheck 的注释：本机 vol3 的媒体文件正是这种）。
+    if (kind == RunKind::JellyfinCheck) {
+        const QString path = m_pendingJellyfinPath;
+        const QString out = success ? m_lastStepOut : m_lastStepFail;
+        const bool canRead = out.contains("CANREAD") && !out.contains("CANNOTREAD");
+        // ls -ld 那行是"读不到"时唯一能看懂的一行（属主/组/模式都在里面）。
+        QString modeLine;
+        const QStringList outs = out.split(QChar('\n'), Qt::SkipEmptyParts);
+        for (const QString &l : outs)
+            if (l.contains(path)) { modeLine = l; break; }
+
+        if (!success) {
+            setStatus(QString::fromUtf8("❌ 检查 %1 没跑完（授权被拒？jellyfin 用户不存在？）")
+                      .arg(path), true);
+        } else if (out.contains("MISSING")) {
+            // 目录还没有。这不是"读不到"：建目录是安装那一步的事，读检只负责说
+            // 现状。把两句分开，用户才不会以为权限有问题。
+            setStatus(QString::fromUtf8("%1 还不存在。装 Jellyfin 那一步会把它建出来"
+                                        "（属组 jellyfin，750）；建完再检查一次。").arg(path), false);
+        } else if (canRead) {
+            setStatus(QString::fromUtf8("✅ jellyfin 能读 %1。在 Jellyfin 里建库就填这个路径。")
+                      .arg(path), false);
+        } else {
+            setStatus(QString::fromUtf8("❌ jellyfin 读不到 %1（下面那行是它的属主与权限）")
+                      .arg(path), true);
+            QMessageBox::warning(this, QString::fromUtf8("jellyfin 读不到这个目录"),
+                QString::fromUtf8("Jellyfin 以系统用户 **jellyfin** 的身份跑，它读不到 %1。\n\n"
+                                  "这个目录的属主与权限：\n%2\n\n"
+                                  "两条路：把目录的所属组改成 jellyfin 所在的组，或把 jellyfin 加进"
+                                  "目录所属组（`usermod -aG <组名> jellyfin`，改完要重启 jellyfin 才生效）。\n\n"
+                                  "**本工具不会自动改媒体目录的权限** —— 那是你的文件，改属主影响的不"
+                                  "止 Jellyfin 一家（SMB 映射用户、其他服务都跟着变）。")
+                    .arg(path, modeLine.isEmpty() ? QString::fromUtf8("（没读到 ls -ld 的输出）") : modeLine));
+        }
+    }
+
     // 通用"完成/中途失败"只给没有被上面任一条点名处理的动作兜底，否则会把
     // 镜像与 mergerfs 那句"点名了什么"的具体说明盖掉（曾经就是被它盖掉的）。
     if (kind == RunKind::None)
@@ -2235,6 +2422,21 @@ bool NasPage::eventFilter(QObject *watched, QEvent *e)
     return QWidget::eventFilter(watched, e);
 }
 
+// 说明标签的宽度上限。**这页没有横滚动条**（构造里刻意关掉的），所以标签的整句
+// 宽度会顶成整页的最小宽：带 wordWrap 的 QLabel，sizeHint 在第一次布局时按
+// "未折行的整句话"算（那一刻它还没有宽度），QTabWidget 的 sizeHint 取各页最大值，
+// 布局再把这条 sizeHint 当成最小宽钉住 —— 顶过视口之后右边就是被**裁掉**，不是
+// 省略号。实测过：mergerfs 页的说明行（①选分区 / 限定 / 合并卷那三条 / ③ 的说明与
+// 依赖）整句宽 897 / 1700 / 2130px，视口只有 969（mainCol 1000 − 竖条 11 −
+// 内容内缩 20），所以那一页的按钮排（靠右）被切掉一截。
+// 上限压在 940：留 29px 余量给竖条与内缩，量出来整页最小宽 964 ≤ 969。折行照旧
+// 由 wordWrap 按实际宽度做 —— 这一条只挡住"整句话把页顶宽"，不改变文字本身。
+static void capNoteLabel(QLabel *l)
+{
+    l->setWordWrap(true);
+    l->setMaximumWidth(940);
+}
+
 // ── mergerfs 挂载目录 ──────────────────────────────────────
 //
 // 用户要的出口：把几个分区并成一个 /mnt 下的目录，让影视服务直接扫。
@@ -2253,28 +2455,20 @@ QWidget *NasPage::buildRaidFsBox()
     auto *v = new QVBoxLayout(box);
     v->setContentsMargins(0, 8, 0, 0);
 
-    auto *step3 = new QLabel(QString::fromUtf8("③ 挂载点与挂载：填一个 /mnt 子目录，再点「挂载合并目录」（建目录+挂载合成一条命令、只弹一次授权）"));
-    step3->setWordWrap(true);
+    auto *step3 = new QLabel(QString::fromUtf8("③ 创建并挂载：把①里填的那个目录建出来，再把选中的分区并成它（建目录+挂载合成一条命令、只弹一次授权）"));
+    capNoteLabel(step3);
     step3->setStyleSheet("font-weight:bold;");
     v->addWidget(step3);
 
-    m_mountPoint = new QLineEdit();
-    m_mountPoint->setPlaceholderText("/mnt/raid");
-    m_mountPoint->setToolTip("只接受 /mnt 的直接子目录。挂到会遮内容：原目录里的东西在挂载期间看不见，卸载后回来。");
-
-    auto *scope = new QLabel("限定在 /mnt 的直接子目录：这一层不会盖住系统运行需要的目录，也不会挂到已有分区的挂载点里面去（那样分区一旦没挂，数据会写进根盘的同名目录，极难发现）。");
-    scope->setWordWrap(true);
-    scope->setProperty("role", "mute");
-
+    // 合并目录那一格在①（「并成一个目录」），这里不再重复一遍：两处各有一个挂载点
+    // 输入，就会各算一套路径 —— 挂载挂这一格的、共享共享那一格的、卸载卸第三个。
     auto *form = new QFormLayout();
     form->setContentsMargins(0, 0, 0, 0);
-    form->addRow("挂载到", m_mountPoint);
-    form->addRow("", scope);
 
     m_fsPill = new QLabel("检查中…");
     m_fsPill->setProperty("role", "pill-warn");
     m_fsDeps = new QLabel();
-    m_fsDeps->setWordWrap(true);
+    capNoteLabel(m_fsDeps);
     m_fsDeps->setTextFormat(Qt::RichText);
     m_fsDeps->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
     auto *pillRow = new QHBoxLayout();
@@ -2293,7 +2487,9 @@ QWidget *NasPage::buildRaidFsBox()
     v->addLayout(form);
 
     m_fsNote = new QLabel();
-    m_fsNote->setWordWrap(true);
+    // 这一格是整页最宽的那一条：说明随机器变（缺件那一段是整段话），文字越写越长，
+    // 整句宽度就顶过视口 —— 上限见 capNoteLabel。
+    capNoteLabel(m_fsNote);
     m_fsNote->setProperty("role", "note");
     v->addWidget(m_fsNote);
 
@@ -2305,7 +2501,8 @@ QWidget *NasPage::buildRaidFsBox()
     row->setContentsMargins(0, 0, 0, 0);
     row->addStretch(1);
     m_mountBtn = new QPushButton("创建并挂载");
-    m_mountBtn->setToolTip("建挂载目录 + mergerfs 挂载合成一条命令（只弹一次授权）。把选中的几个分区并成上面这个 /mnt 目录。不碰分区数据。");
+    m_mountBtn->setObjectName("mountBtn");   // 按名字定位：按钮的启禁用是这条链的结论
+    m_mountBtn->setToolTip("建挂载目录 + mergerfs 挂载合成一条命令（只弹一次授权）。把选中的几个分区并成①「并成一个目录」里填的那个。不碰分区数据。");
     // 禁用的原因有好几种（缺依赖 / 已挂载），tooltip 要跟着换。基准文案存下来，
     // 换完之后能还原 —— 这里刻意用属性而不是把整句在 refreshRaidFsStatus 里
     // 重抄一遍：两处文案迟早会写成两个版本，而 hover 时用户看到的是同一行。
@@ -2313,7 +2510,22 @@ QWidget *NasPage::buildRaidFsBox()
     m_mountBtn->setEnabled(false);    // 由 refreshRaidFsStatus 跟着真实状态开
     connect(m_mountBtn, &QPushButton::clicked, this, &NasPage::onMountFsClicked);
     row->addWidget(m_mountBtn);
+    // 「重新挂载」紧跟在「创建并挂载」旁边：两条是同一片参数上的两个动作，摆远了
+    // 就会让人以为它们属于不同的地方。两条的分别必须写进 tooltip，不能靠用户猜：
+    // 「创建并挂载」挂①那一格填的目录、用②选的那条策略；这一条挂元数据里记着的
+    // 挂载点、用记录里那条策略，①那一格和②那三条都不参与。记录里的挂载点不是
+    // /mnt 直接子目录时（/data/merged 那种）①那一格装不下它，这一条是那种形状
+    // 唯一能挂回原处的路 —— 那一格空着、写着别的目录，都不能挂回它自己那个目录。
+    m_remountBtn = new QPushButton("重新挂载");
+    m_remountBtn->setObjectName("remountBtn");   // 按名字定位：启禁用与 tooltip 同一条链
+    m_remountBtn->setToolTip("按元数据里记着的那套挂回去：挂载点、成员、策略三样照记录，"
+                             "①那一格填的目录和②选的策略都不参与。要记录里那批分区此刻都已挂载。");
+    m_remountBtn->setProperty("baseTip", m_remountBtn->toolTip());
+    m_remountBtn->setEnabled(false);   // 由 refreshRaidFsStatus 跟着真实状态开
+    connect(m_remountBtn, &QPushButton::clicked, this, &NasPage::onRemountFsClicked);
+    row->addWidget(m_remountBtn);
     m_umountBtn = new QPushButton("卸载该目录");
+    m_umountBtn->setObjectName("umountBtn");   // 按名字定位
     m_umountBtn->setToolTip("umount 挂载点。目录里原有的内容会重新显现。");
     m_umountBtn->setEnabled(false);   // 由 refreshRaidFsStatus 跟着真实状态开
     connect(m_umountBtn, &QPushButton::clicked, this, &NasPage::onUmountFsClicked);
@@ -2399,8 +2611,14 @@ void NasPage::refreshRaidFsStatus()
             "/dev/fuse 不在：那属内核 fuse 模块，装包补不了，"
             "需要先加载 fuse 模块（modprobe fuse）。");
     notes << QString::fromUtf8(
-        "挂载目录现在就能填：路径是否合法、会不会遮住现有内容，这些与 mergerfs 无关，"
-        "现在就校验并报错。挂载会在目录上盖一层，原有内容暂时看不见，卸载后回来。");
+        "①「并成一个目录」那一格就是合并目录本身，随你起（只收 /mnt 的直接子目录）。"
+        "路径是否合法、会不会遮住现有内容，这些与 mergerfs 无关，现在就校验并报错。"
+        "挂载会在目录上盖一层，原有内容暂时看不见，卸载后回来。");
+    notes << QString::fromUtf8(
+        "「重新挂载」照元数据里那份记录挂：挂载点、成员、策略三样都取记录里的值，"
+        "①那一格填的目录和②选的策略都不参与。重启后 fuse 没起来、卷只在记录里的"
+        "时候，这一条把它挂回它自己那个目录；记录里的挂载点不是 /mnt 直接子目录"
+        "（/data/merged 那种）时，①那一格装不下它，这一条是唯一能挂回原处的路。");
     m_fsNote->setText(notes.join(QString::fromUtf8(" ｜ ")));
 
     // 卸载按钮跟着"这一格在不在、挂载点合不合法"走。它以前在构造时置灰之后
@@ -2416,18 +2634,41 @@ void NasPage::refreshRaidFsStatus()
         const bool ready = m_env.readyForMerger()
             && Nas::validateMountPoint(m_mountPoint->text().trimmed()).isEmpty()
             && m_board->members().size() >= Nas::kMergerMinMembers;
-        // 沿用已有卷时禁用：这批分区已经挂在检测出来的那个目录上。技术上
-        // mergerfs 能把同一批 source 再挂一处，但那等于同一份数据有两个入口，
-        // "写哪份"要看挂载顺序 —— 不是这一格该替用户做的决定，所以禁掉，
-        // 并说明先卸载才能挂到别处。禁用而不解释，用户只会以为按钮坏了。
-        // （沿用一个不在 /mnt 下的卷时不禁用：那一格指向的是它自己的挂载目录，
-        // 挂的是新目录，与检测到的那个卷无关，禁用会把正常用法也封死。）
-        m_mountBtn->setEnabled(ready && !adoptedMountUsable());
-        m_mountBtn->setToolTip(adoptedMountUsable()
+        // 沿用已有卷时禁用，但**只禁挂载着的那套**：挂着的卷，mergerfs 技术上能把
+        // 同一批 source 再挂一处，那等于同一份数据两个入口，"写哪份"要看挂载顺序 ——
+        // 不是这一格该替用户做的决定，所以禁掉并说明先卸载才能挂到别处。禁用而不
+        // 解释，用户只会以为按钮坏了。
+        // 没挂着的卷（重启后 fuse 没起来）不禁：这一格是它唯一的重挂入口，禁掉等于
+        // 把路封死 —— 那正是本次要修的"看不见已建立的卷、没法重新启动它"。
+        // 沿用一个不在 /mnt 下的卷时也不禁用：这一格挂的是新目录，与那个卷无关。
+        const bool mountedAdopt = adoptedMountUsable() && adoptedArrayMounted();
+        m_mountBtn->setEnabled(ready && !mountedAdopt);
+        m_mountBtn->setToolTip(mountedAdopt
             ? QString::fromUtf8("这批分区已经挂在 %1。要挂到别的目录，先「卸载该目录」再挂。")
                   .arg(m_adoptedMount)
             : m_mountBtn->property("baseTip").toString());
     }
+
+    // 「重新挂载」：元数据里记着、此刻没挂着的那套，挂回它自己记的挂载点。
+    // 判据只在 remountBlock 里写一份：这里算启禁用（连 tooltip），点击时算同一句
+    // 守卫，两处不会各说各话（同 mergerDirs / mirrorDirs 那两条的写法）。按钮
+    // 亮了点下去哑掉，是这一格最不能接受的事 —— 重启后最需要它的正是这一格。
+    if (m_remountBtn) {
+        Nas::ExistingArray rec;
+        const bool have = recordedMergerRecord(&rec);
+        const QString why = have ? remountBlock(rec)
+            : QString::fromUtf8("这一格选中的分区对不上任何合并卷记录：没有可重挂的那套");
+        m_remountBtn->setEnabled(have && why.isEmpty());
+        m_remountBtn->setToolTip(why.isEmpty()
+            ? m_remountBtn->property("baseTip").toString() : why);
+    }
+
+    // SMB 共享路径跟着「并成一个目录」那一格走。这里只**重算**、不覆盖：m_mountPoint
+    // 是唯一的来源，从它自己触发的刷新里回写自己会吃掉用户正在打的字（textChanged
+    // 套 textChanged）。沿用到真挂载点时那条覆盖在 updateSummary 里做（有意覆盖）。
+    const QString merged = m_mountPoint->text().trimmed();
+    if (m_modeSmb->isChecked() && !merged.isEmpty() && m_smbPath->text() != merged)
+        m_smbPath->setText(merged);
 }
 
 void NasPage::onMountFsClicked()
@@ -2436,9 +2677,11 @@ void NasPage::onMountFsClicked()
 
     // 沿用已有卷时这一格指向的就是真挂载点，挂上去等于把同一批分区挂两遍。
     // 按钮已经禁用，这里再守一道：探针或以后别的入口直接调它，也要说出同一句话。
+    // 只拦**挂着的**那套。没挂着的那套（重启后 fuse 没起来），这一格是它唯一的
+    // 重挂入口：拦住就是把"看不见已建立的卷、没法重新启动它"写进代码里。
     // （沿用的卷不在 /mnt 下时不拦：那一格此时指向的是它自己推出来的新目录，
     // 挂的是另一份视图，与检测到的那个卷无关，拦下来会把正常用法封死。）
-    if (adoptedMountUsable() && mp == m_adoptedMount) {
+    if (adoptedMountUsable() && adoptedArrayMounted() && mp == m_adoptedMount) {
         setStatus(QString::fromUtf8("这批分区已经挂在 %1，先卸载才能挂到别处")
                       .arg(m_adoptedMount), true);
         return;
@@ -2472,8 +2715,9 @@ void NasPage::onMountFsClicked()
     }
 
     // 4) mergerfs 的守卫：source 列表、确认闸（同盘要显式接受）、写入策略、
-    //    mergerfs 二进制、/dev/fuse、fusermount3。与 ① 创建共用 mergerDirs，
-    //    两处不会各说各话。
+    //    mergerfs 二进制、/dev/fuse、fusermount3。「① 创建阵列」在 mergerfs 下
+    //    整条收掉了（它只建空目录，那条按钮点完只多一个目录、没挂上），所以这一
+    //    套守卫现在只有这一个入口读它 —— 重挂不读：重挂照记录，不读①那一格与②。
     const Nas::Plan plan = currentPlan();
     if (plan.engine != Nas::Engine::MergerFs) {
         setStatus("这一格是 mergerfs 的：换到 mergerfs 引擎再挂。"
@@ -2500,7 +2744,43 @@ void NasPage::onMountFsClicked()
     // 改成把挂载点交给 onAllFinished 点名，成功/失败都有实测后的说法。
     m_pendingRun = RunKind::MergerMount;
     m_pendingMergerMount = mp;
-    m_ctl.run(go);
+    runPrivPlan(go, privLabel(go));
+}
+
+// 「重新挂载」：照元数据里那份记录挂回去 —— 挂载点、成员、策略三样都取记录里的值。
+//
+// 与「创建并挂载」的分别必须说清，不能让用户猜：那条挂①那一格填的目录、用②选的
+// 策略、用面板上此刻选中的分区；这一条三样全照记录，①那一格和②那三条都不参与。
+// 这一格只收 /mnt 的直接子目录，记录里的挂载点是别人挂的形状（/data/merged）时
+// 装不进来，「创建并挂载」只能挂到用户现在填的那个新目录 —— 那一套卷挂回原处的
+// 路只有这一条。重启后 fuse 没起来（卷只在 sidecar / fstab 里记着）也一样靠它。
+//
+// 守卫复用 remountBlock 那一份，不在这儿重写：按钮的启禁用与点击守卫两处各写一套
+// 判据，迟早对"能不能挂"给出不同答案（这一页漂出来过一次：按钮亮了，点下去才说缺）。
+void NasPage::onRemountFsClicked()
+{
+    Nas::ExistingArray rec;
+    if (!recordedMergerRecord(&rec)) {
+        setStatus("这一格选中的分区对不上任何合并卷记录：没有可重挂的那套", true);
+        return;
+    }
+    const QString why = remountBlock(rec);
+    if (!why.isEmpty()) { setStatus(why, true); return; }
+
+    const auto steps = m_ctl.planMergerfsRemount(rec);
+    if (steps.isEmpty()) {
+        setStatus("重挂命令生成失败：记录里的挂载点、source 或策略不合法", true);
+        return;
+    }
+    const QVector<NasController::Step> go = confirmSteps(
+        steps, QString::fromUtf8("重新挂载 mergerfs 卷 %1（挂回它记录的那个目录，策略照记录）")
+                   .arg(rec.name));
+    if (go.isEmpty()) return;
+    // 复用 MergerMount 这一条收尾：成功/失败都点名挂载点说，重挂与首挂要说的
+    // 是同一句话（"挂上了没有"），不需要为它写第二套说法。
+    m_pendingRun = RunKind::MergerMount;
+    m_pendingMergerMount = rec.name;
+    runPrivPlan(go, privLabel(go));
 }
 
 
@@ -2516,7 +2796,7 @@ void NasPage::onUmountFsClicked()
     if (steps.isEmpty()) { setStatus("卸载目标不合法", true); return; }
     const auto toRun = confirmSteps(steps, "卸载挂载目录");
     if (toRun.isEmpty()) return;
-    m_ctl.run(toRun);
+    runPrivPlan(toRun, privLabel(toRun));
 }
 
 // 一键装 fuse。这里再判一次 canInstallFuse 不是冗余：按钮虽然只在为真时才
@@ -2531,7 +2811,7 @@ void NasPage::onInstallFuseClicked()
     const auto steps = m_ctl.planInstallFuse();
     const auto go = confirmSteps(steps, "安装 fuse3");
     if (go.isEmpty()) return;
-    m_ctl.run(go);
+    runPrivPlan(go, privLabel(go));
 }
 
 // ── 软件镜像（nasrs RAID1）──────────────────────────────────
@@ -2558,19 +2838,45 @@ QWidget *NasPage::buildMergerBox()
     form->setContentsMargins(0, 0, 0, 0);
 
     auto *step1 = new QLabel(QString::fromUtf8("① 选分区：在上方盘位图点选 ≥2 个已挂载分区（mergerfs 合并的是它们的挂载点，不碰分区数据）"));
-    step1->setWordWrap(true);
+    capNoteLabel(step1);
     step1->setStyleSheet("font-weight:bold;");
     v->addWidget(step1);
 
     m_mergerSources = new QLabel();
     m_mergerSources->setObjectName("mergerSources");
     m_mergerSources->setTextInteractionFlags(Qt::TextSelectableByMouse);
-    m_mergerSources->setWordWrap(true);
-    m_mergerMount = new QLabel();
-    m_mergerMount->setObjectName("mergerMount");
-    m_mergerMount->setTextInteractionFlags(Qt::TextSelectableByMouse);
+    // 成员列表随机器变长（挂载点越多这行越长，实测 12 支 source 时整句 1100px），
+    // 所以这一条也带上限：上限见 capNoteLabel。
+    capNoteLabel(m_mergerSources);
+
+    // 「并成一个目录」这一格是**输入框**：它填什么，mergerfs 就并成什么，那里就是
+    // 挂载点。它同时是挂载目标、SMB 共享路径、卸载目标的唯一来源，不能换成由别处
+    // 推出来的展示值（实测踩过：换成纯展示后，整页唯一能输入的名字格只剩共享页那格，
+    // 这一格的名字只能从检测到的挂载叶子推，用户没法自定义，卷名一路是 fnos）。
+    m_mountPoint = new QLineEdit();
+    m_mountPoint->setObjectName("mountPoint");   // 按名字定位：三条链的同一个来源
+    // 占位写默认值本身（Nas::kMergerDefaultMount），不另编一个名字：这一格的默认值
+    // 就是它，占位写第二套名字会让人以为有一个"/mnt/raid"是推荐去处，而代码里
+    // 没有任何地方会填它。
+    m_mountPoint->setPlaceholderText(QString::fromUtf8(Nas::kMergerDefaultMount));
+    m_mountPoint->setToolTip("只接受 /mnt 的直接子目录。这一格就是合并目录本身："
+                             "mergerfs 把选中的分区并成它。挂到会遮内容：原目录里的东西"
+                             "在挂载期间看不见，卸载后回来。");
+    // 用户边打字边要看到结论：共享路径、两个按钮的启禁用都跟着它。少这条，按钮的
+    // 可用性停在旧路径上 —— 格子清空了「创建并挂载」还亮着，点下去才报
+    // "挂载目录不合法"（同类问题抓过：格子清空后创建按钮仍可用）。
+    connect(m_mountPoint, &QLineEdit::textChanged, this, [this](const QString &){
+        updateSummary();
+        syncExportMode(m_board->members().size());
+    });
+
+    auto *scope = new QLabel("限定在 /mnt 的直接子目录：这一层不会盖住系统运行需要的目录，也不会挂到已有分区的挂载点里面去（那样分区一旦没挂，数据会写进根盘的同名目录，极难发现）。");
+    capNoteLabel(scope);
+    scope->setProperty("role", "mute");
+
     form->addRow(QString::fromUtf8("合并哪些分区"), m_mergerSources);
-    form->addRow(QString::fromUtf8("并成一个目录"), m_mergerMount);
+    form->addRow(QString::fromUtf8("并成一个目录"), m_mountPoint);
+    form->addRow("", scope);
 
     // 沿用已有卷时的那一句：路径从哪儿来、为什么「创建并挂载」点不动。只在这里
     // 说，共享页不重复 —— 共享页显示的就是这条算出来的路径。
@@ -2578,7 +2884,10 @@ QWidget *NasPage::buildMergerBox()
     // 标签的 minimumSizeHint 按最小宽度排文档，会凭空多占一行，整页高度取各标签页
     // 最大值，于是共享页底下多一片空白。
     m_mergerAdopt = new QLabel();
-    m_mergerAdopt->setWordWrap(true);
+    m_mergerAdopt->setObjectName("mergerAdopt");   // 探针按名字找它
+    // 沿用那一段是整页最长的文字（挂载点、成员数、策略、两条重挂路的分别都要说），
+    // 整句实测 2130px —— 这一条是这一页溢出最厉害的一处，上限见 capNoteLabel。
+    capNoteLabel(m_mergerAdopt);
     m_mergerAdopt->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
     m_mergerAdopt->setProperty("role", "note");
     m_mergerAdopt->setVisible(false);
@@ -2590,19 +2899,12 @@ QWidget *NasPage::buildMergerBox()
     auto *note = new QLabel(QString::fromUtf8(
         "mergerfs 不是 RAID0：一个文件整个落在一个分区上，没有条带；"
         "坏一块盘，丢的是那块盘上的文件，不是整卷。可用容量 = 各分区空闲之和。"));
-    note->setWordWrap(true);
+    capNoteLabel(note);
     note->setObjectName("mergerNote");
     note->setProperty("role", "mute");
     v->addLayout(form);
     v->addWidget(note);
     return box;
-}
-
-QString NasPage::mergerMountPoint() const
-{
-    // 只走 defaultMountPoint：它保证返回空串或必然合法的路径，
-    // 预填一个非法挂载点等于把雷埋进 argv。
-    return Nas::defaultMountPoint(m_volName->text().trimmed());
 }
 
 // 所选分区如果**正好**是某个已挂载 mergerfs 卷的全部成员，返回那个真挂载点。
@@ -2638,8 +2940,92 @@ bool NasPage::adoptedMountUsable() const
     return !m_adoptedMount.isEmpty() && Nas::validateMountPoint(m_adoptedMount).isEmpty();
 }
 
+// 沿用的那一套**此刻挂在不在**。这条决定两条重挂路该不该禁：挂着的卷不能
+// 把同一批分区再挂一遍（同一份数据两个入口，"写哪份"要看挂载顺序）；没挂着的
+// 卷，「创建并挂载」（挂①那一格填的目录）与「重新挂载」（挂记录里的目录）是
+// 它仅有的两条重挂路，禁掉等于把路封死 —— 重启后 fuse 没起来正是这种状态
+// （检测读得到 sidecar，进程与挂载表都没有）。
+bool NasPage::adoptedArrayMounted() const
+{
+    if (m_adoptedMount.isEmpty()) return false;
+    for (const Nas::ExistingArray &a : m_arrays)
+        if (a.engine == Nas::Engine::MergerFs && a.name == m_adoptedMount)
+            return a.mounted;
+    return false;
+}
+
+// 元数据记着、且与当前选中成员**正对上**（m_adoptedMount 就是它）的那套 mergerfs 卷。
+// 拷一份出来，不返回引用：m_arrays 每次刷新整份重写，攥着它的引用会悬空
+// （selectExistingArrayFor 里那条实测崩溃就是它，QVector 重写在 QString::arg 上炸）。
+bool NasPage::recordedMergerRecord(Nas::ExistingArray *out) const
+{
+    if (!out || m_adoptedMount.isEmpty()) return false;
+    for (const Nas::ExistingArray &a : m_arrays)
+        if (a.engine == Nas::Engine::MergerFs && a.name == m_adoptedMount) {
+            *out = a;
+            return true;
+        }
+    return false;
+}
+
+// 「重新挂载」的判据，只写在这一处：refreshRaidFsStatus 用它算按钮的启禁用与
+// tooltip，onRemountFsClicked 用同一句做点击守卫（同 mergerDirs / mirrorDirs 的
+// 约定：返回空 = 可以，非空时它一定是要显示给用户看的那句话）。
+//
+// 这一条不读①那一格填的目录、也不读②选的策略 —— 重挂用的是记录里那三样。所以
+// 判据只有两类：记录本身合不合用，以及那批盘此刻在不在。
+QString NasPage::remountBlock(const Nas::ExistingArray &rec) const
+{
+    if (!m_env.readyForMerger())
+        return QString::fromUtf8("mergerfs 环境还没齐（二进制、/dev/fuse、fusermount3 —— "
+                                 "缺哪样看上面那一行）");
+    if (rec.mounted)
+        return QString::fromUtf8("%1 已经挂在 %2：先「卸载该目录」才谈得上重挂")
+                    .arg(rec.note, rec.name);
+    if (rec.members.size() < Nas::kMergerMinMembers)
+        return QString::fromUtf8("记录里只有 %1 支 source：mergerfs 要至少 %2 支才有"
+                                 "「合并」这件事").arg(rec.members.size())
+                                              .arg(Nas::kMergerMinMembers);
+
+    // 记录里每一支 source 都必须此刻挂在盘上：缺一支就不能说"挂上去"——那会挂出
+    // 一个少一支 source 的卷，界面上看是挂好了，里面少一个盘的内容，比不挂更糟。
+    // 挂载点按宿主视角比：容器里 lsblk 给的是 /host/mnt/vol1，记录里是宿主路径
+    // （同 adoptedMergerMount 里那段，宿主直跑时 hostViewPath 是恒等的）。
+    for (const QString &mp : rec.members) {
+        if (deviceForMountPoint(Container::hostViewPath(mp)).isEmpty())
+            return QString::fromUtf8("记录里的 %1 现在没挂载（盘位上没有它）："
+                                     "先把那块盘挂上再重挂").arg(mp);
+    }
+
+    const QString clean = QDir::cleanPath(rec.name);
+    const QString mpErr = Nas::validateRecordedMountPoint(clean);
+    if (!mpErr.isEmpty())
+        return mpErr + QString::fromUtf8(" —— 要挂到别的目录，就在①那一格填一个，"
+                                         "用「创建并挂载」");
+
+    // 挂载点落在任何 source 里面（含正好等于一支 source）不能挂：mergerfs 会把刚
+    // 挂出来的那支读进 srcmounts，union 自己套自己，读一次目录就递归爆开。
+    // 控制器里同样守这一条（planMergerfsRemount），这里先把它说出来。
+    for (const QString &s : rec.members) {
+        const QString p = QDir::cleanPath(s);
+        if (clean == p || clean.startsWith(p + "/"))
+            return QString::fromUtf8("记录里的挂载点 %1 在 source %2 里面：那会让 mergerfs "
+                                     "自己套自己，不挂").arg(rec.name, s);
+    }
+
+    // 策略照记录。记录里没写策略时给 mergerfs 的默认（mfs，由 safeMergerPolicyOption
+    // 兜）；形状不对（别人手写的怪值）不挂也不猜：把一条 ep 的重挂改成 mfs，等于
+    // 改掉"当初新文件落哪"，用户看到的现象是"重挂完写入行为变了"。
+    if (Nas::safeMergerPolicyOption(rec.policyOption).isEmpty())
+        return QString::fromUtf8("记录里的策略值「%1」不是 mergerfs 认的形状，不猜 —— "
+                                 "要挂就在②里选一条策略，用「创建并挂载」")
+                    .arg(rec.policyOption);
+    return QString();
+}
+
 // mergerfs 的 source 列表与合并挂载点，带全部守卫。与 mirrorDirs 同一套形状：
-// 返回 false 时 *why 一定是要显示给用户看的那句话（① 创建、② 挂载两处共用）。
+// 返回 false 时 *why 一定是要显示给用户看的那句话。「创建并挂载」是现在唯一的
+// 入口（「① 创建阵列」在 mergerfs 下整条收掉）；重挂不走这里，它照记录。
 bool NasPage::mergerDirs(QStringList *sources, const QString &mountIn, QString *why) const
 {
     const Nas::Plan plan = currentPlan();
@@ -2716,10 +3102,11 @@ void NasPage::refreshMergerBox()
         ? QString::fromUtf8("（先在上方点选分区，顺序就是 mergerfs 的 source 顺序）")
         : lines.join("\n"));
 
-    // 沿用已有卷时这一格说真挂载点，不是按卷名推的那个目录。
-    const QString mp = m_adoptedMount.isEmpty() ? mergerMountPoint() : m_adoptedMount;
-    m_mergerMount->setText(mp.isEmpty()
-        ? QString::fromUtf8("（填名称后自动出现 /mnt/<名称>）") : mp);
+    // 「并成一个目录」那一格（用户自定义的输入框）是挂载点、共享路径、卸载目标的
+    // 唯一来源。沿用到真挂载点时它已被填成那个真挂载点，所以三条说的都是同一个目录；
+    // 名称（卷名）只用来命名 SMB 共享，不再另推一个路径出来。这里不重算它：格子自己
+    // 就是显示，从它触发的刷新里回写会吃掉用户正在打的字。
+    const QString mp = m_mountPoint->text().trimmed();
 
     if (m_mergerAdopt) {
         const bool show = !m_adoptedMount.isEmpty();
@@ -2731,16 +3118,36 @@ void NasPage::refreshMergerBox()
             for (const Nas::ExistingArray &a : m_arrays)
                 if (a.engine == Nas::Engine::MergerFs && a.name == m_adoptedMount)
                     srcs = a.members;
-            const QString who = QString::fromUtf8("沿用检测到的挂载 %1（mergerfs 进程认出的成员：%2）")
+            const QString who = QString::fromUtf8("沿用检测到的挂载 %1（mergerfs 认出的成员：%2）")
                                     .arg(m_adoptedMount, srcs.join(QString::fromUtf8("、")));
+            const bool mounted = adoptedArrayMounted();
+            // "这一格"指的是①「并成一个目录」那个输入框。沿用时它已被填成真挂载点，
+            // 所以话要说"这一格就是它"，不能写成"按名称推 /mnt/<名称>"：名称与这一格
+            // 现在是两样东西，写错方向会让人以为改名称能换挂载点。
+            // 三条话各说一件事，都得说：挂着的（两条重挂路都禁，先卸载）、
+            // 没挂着且形状合用的（①已填成它，两条挂的是同一个目录）、
+            // 没挂着且形状装不进①那一格的（只有「重新挂载」挂得了原处）。
             m_mergerAdopt->setText(adoptedMountUsable()
-                ? QString::fromUtf8("%1。共享路径与「卸载该目录」都跟着这一条走。"
-                                    "「创建并挂载」已禁用：这批分区已经挂在上面那个目录上，"
-                                    "要先卸载才能挂到别处。").arg(who)
-                : QString::fromUtf8("%1。它不是 /mnt 的直接子目录，这一格的挂载目录装不下它，"
-                                    "所以「创建并挂载 / 卸载该目录」说的是别的目录：这一卷要卸载，"
-                                    "请自己 umount %2。共享页的共享路径用的是真挂载点。")
-                      .arg(who, m_adoptedMount));
+                ? (mounted
+                    ? QString::fromUtf8("%1。①「并成一个目录」已填成它，共享路径与"
+                                        "「卸载该目录」也跟着这一格。「创建并挂载」与"
+                                        "「重新挂载」都已禁用：这批分区已经挂在这个目录上，"
+                                        "要先卸载才能挂到别处。")
+                          .arg(who)
+                    : QString::fromUtf8("%1，现在没挂着。①「并成一个目录」已填成它，"
+                                        "共享路径与「卸载该目录」都指这里。点「重新挂载」按"
+                                        "它记录的挂载点与策略挂回来（这一格已填成它，点"
+                                        "「创建并挂载」也是同一个目录，策略用②选的那条）。")
+                      .arg(who))
+                : QString::fromUtf8("%1%2。它不是 /mnt 的直接子目录，①那一格装不下它："
+                                    "「创建并挂载 / 卸载该目录」说的是①那一格现在填的目录。"
+                                    "要挂回它自己那个目录点「重新挂载」（挂载点、成员、策略"
+                                    "照记录，①那一格与②那条策略都不参与）。这一卷要卸载的"
+                                    "话请自己 umount %3。共享页的共享路径跟着①那一格走。")
+                      .arg(who,
+                           mounted ? QString::fromUtf8("（挂载中）")
+                                   : QString::fromUtf8("（现在没挂着）"),
+                           m_adoptedMount));
         }
     }
 
@@ -2750,8 +3157,9 @@ void NasPage::refreshMergerBox()
     m_smbPath->setReadOnly(true);
     m_smbPath->setToolTip(m_adoptedMount.isEmpty()
         ? m_smbPath->property("baseTip").toString()
-        : QString::fromUtf8("沿用检测到的 mergerfs 挂载 %1：这一格只读，路径由程序按真实挂载点填，"
-                            "不是按卷名推出来的目录。要改共享别的目录，换 mdadm 或单分区。")
+        : QString::fromUtf8("这一格只读：共享的就是①「并成一个目录」那一格填的目录，跟着"
+                            "那一格走，不跟着名称走。检测到已有挂载 %1 时那一格填的就是它，"
+                            "所以两边是同一个目录。要改共享别的目录，换 mdadm 或单分区。")
               .arg(m_adoptedMount));
     if (smb && !mp.isEmpty() && m_smbPath->text() != mp) m_smbPath->setText(mp);
     // 共享名跟卷名走：mergerfs 的共享就是那个合并目录，名字用第一个分区的
@@ -2908,24 +3316,20 @@ QWidget *NasPage::buildMirrorBox()
         QString::fromUtf8("同步时删掉副本上「主网没有」的文件（默认不删）"));
     m_mirrorDeleteExtras->setToolTip(QString::fromUtf8(
         "默认关：主网误删的东西一旦同步过去，两份就都没了。\n"
-        "保持关闭，多出来的旧文件只占空间，不伤人。"));
-    // 勾了删除就顺手关掉定时：没人盯着的时候让机器自动删文件，
-    // 出事的时候你不会知道，等知道的时候已经找不回来了。
-    connect(m_mirrorDeleteExtras, &QCheckBox::toggled, this, [this](bool on) {
-        if (on && m_mirrorAuto && m_mirrorAuto->isChecked()) {
-            m_mirrorAuto->setChecked(false);
-            setStatus("已关掉每 5 分钟自动同步：定时同步不做删除", true);
-        }
-    });
-
-    m_mirrorAuto = new QCheckBox(QString::fromUtf8("每 5 分钟自动同步一次（只增不删）"));
-    m_mirrorAuto->setToolTip(QString::fromUtf8(
-        "到点就跑一轮同步，只拷新增与改过的文件，绝不删副本上的东西。\n"
-        "上一轮没跑完会跳过本次，不会排第二个进程。"));
-    connect(m_mirrorAuto, &QCheckBox::toggled, this, &NasPage::onMirrorAutoToggled);
-
+        "保持关闭，多出来的旧文件只占空间，不伤人。\n"
+        "常驻服务永远只增不删；勾了这项只影响手动点「同步到副本」这一轮。"));
     form->addRow(QString(), m_mirrorDeleteExtras);
-    form->addRow(QString(), m_mirrorAuto);
+
+    // 常驻同步不再由界面的 QTimer 负责：创建阵列时生成
+    // nasrs-mirror-<卷名>.service，systemd 拉起 `nasrs mirror --watch`。
+    // 两个调度器同时写同一份副本会互相踩固定的临时文件名，所以这里只显示、不给开关。
+    auto *svcNote = new QLabel(QString::fromUtf8(
+        "常驻同步：由 systemd 服务负责（创建阵列时生成 nasrs-mirror-<卷名>.service，"
+        "每 5 分钟一轮，只增不删；开机自启，崩了自动拉起）"));
+    svcNote->setObjectName("mirrorServiceNote");
+    svcNote->setWordWrap(true);
+    svcNote->setTextInteractionFlags(Qt::TextSelectableByMouse);
+    form->addRow(QString(), svcNote);
     v->addLayout(form);
 
     // 成员组合的告警行（红字 +「知道了」）不在这里 —— 它挂在阵列区，镜像与
@@ -2940,51 +3344,11 @@ QWidget *NasPage::buildMirrorBox()
     m_mirrorSyncBtn = new QPushButton(QString::fromUtf8("同步到副本"));
     m_mirrorSyncBtn->setObjectName("mirrorSyncBtn");
     m_mirrorSyncBtn->setToolTip(QString::fromUtf8(
-        "把主副本完整拷到副本目录（只增不删，除非勾了上面那项）。\n"
-        "普通用户权限就够，不要 root。"));
+        "让常驻服务立刻跑一轮（systemctl start + SIGUSR1），不等下一个间隔。\n"
+        "常驻服务由 systemd 管，root 跑、--preserve 保留源属主。"));
     connect(m_mirrorSyncBtn, &QPushButton::clicked, this, &NasPage::onMirrorSyncClicked);
     row->addWidget(m_mirrorSyncBtn);
     v->addLayout(row);
-
-    m_mirrorTimer = new QTimer(this);
-    m_mirrorTimer->setInterval(kMirrorAutoMs);
-    connect(m_mirrorTimer, &QTimer::timeout, this, [this]() {
-        // 上一轮还在跑就跳过这一次，而不是再排一个进程：两个 nasrs 同时往
-        // 同一个副本目录写，会互相把对方正在写的临时文件当成陌生文件。
-        if (m_ctl.busy()) return;
-        // 定时这条也要过同一道闸。只查按钮可用性不够：定时器是"没人盯着"
-        // 时跑的，那时用户不会看到红字 —— 换分区把确认失效之后，让一个
-        // 看不见的进程继续往零冗余的副本写，是这一页最不该出现的事。
-        const Nas::Plan gatePlan = currentPlan();
-        QVector<QString> devs;
-        for (const Nas::Member &m : gatePlan.members) devs << m.device;
-        if (!membersGateOpen(Nas::Engine::MirrorRs, devs)) {
-            m_mirrorTimer->stop();
-            // 用模型层那句话，不在这里另写一套：同盘的情况它带着「点右边的
-            // 知道了」，数量的情况它说的是"要正好 2 个" —— 在这儿硬写一句
-            // 关于确认的话，遇到数量问题就是答非所问（定时器在 3 个成员时
-            // 停，用户看到的却是"确认已失效"）。
-            setStatus(QString::fromUtf8("定时同步已停：")
-                      + Nas::mirrorMembersWarning(devs), true);
-            return;
-        }
-        QString p, s, why;
-        if (!mirrorDirs(&p, &s, &why)) {
-            m_mirrorTimer->stop();
-            setStatus("定时同步已停：" + why, true);
-            return;
-        }
-        const auto steps = m_ctl.planMirrorSync(p, s, false, true,
-                                                m_volName->text().trimmed());   // 定时：永远只增不删
-        if (steps.isEmpty()) {
-            m_mirrorTimer->stop();
-            setStatus("定时同步已停：生成命令失败（目录或引擎路径不合法）", true);
-            return;
-        }
-        setMirrorPill(QString::fromUtf8("同步中…"), "pill-warn");
-        m_pendingRun = RunKind::MirrorSync;
-        m_ctl.run(steps);
-    });
 
     refreshMirrorBox();
     return box;
@@ -3054,9 +3418,8 @@ void NasPage::refreshMirrorBox()
     if (!m_mirrorPrimary) return;
     const bool mirror = engineFromIndex(m_engine->currentIndex()) == Nas::Engine::MirrorRs;
     if (!mirror) {
-        // 换走引擎就把定时器关掉：一个看不见的进程还在往目录里写东西，
-        // 是这一页最不该出现的事。
-        if (m_mirrorAuto && m_mirrorAuto->isChecked()) m_mirrorAuto->setChecked(false);
+        // 换走引擎就不再显示"常驻同步"那行提示文字；服务本身归 systemd 管，
+        // 这里不碰它（拆服务是单独的入口）。
         m_smbPath->setReadOnly(false);
         m_smbPath->setToolTip(m_smbPath->property("baseTip").toString());
         m_smbWrite->setEnabled(true);
@@ -3121,32 +3484,13 @@ void NasPage::onMirrorAccessChanged(int idx)
     setStatus(Nas::mirrorRoleNote(m_mirrorAccess->currentIndex() == 0));
 }
 
-void NasPage::onMirrorAutoToggled(bool on)
-{
-    if (!m_mirrorTimer) return;
-    if (on) {
-        if (m_mirrorDeleteExtras->isChecked()) {
-            // 这里拒绝而不是默默改成"不删"：勾了删除又开定时，说明用户想要的
-            // 是"自动镜像站"，而那个组合本页面不提供给任何人自动执行。
-            setStatus("定时同步不做删除。要用定时同步请先取消上面那个删除选项", true);
-            m_mirrorAuto->setChecked(false);
-            return;
-        }
-        m_mirrorTimer->start();
-        setStatus(QString::fromUtf8("每 5 分钟自动同步一次（只增不删）已开启"));
-    } else {
-        m_mirrorTimer->stop();
-        setStatus("定时同步已关闭");
-    }
-}
-
 void NasPage::onMirrorSyncClicked()
 {
     QString p, s, why;
     if (!mirrorDirs(&p, &s, &why)) { setStatus(why, true); return; }
 
     const bool del = m_mirrorDeleteExtras->isChecked();
-    const auto steps = m_ctl.planMirrorSync(p, s, del, m_mirrorAuto->isChecked(),
+    const auto steps = m_ctl.planMirrorSync(p, s, del, true,
                                              m_volName->text().trimmed());
     if (steps.isEmpty()) {
         setStatus("生成同步命令失败（目录名不合法，或引擎不在程序旁边）", true);
@@ -3169,7 +3513,7 @@ void NasPage::onMirrorSyncClicked()
     setMirrorPill(QString::fromUtf8("同步中…"), "pill-warn");
     m_mirrorState->setText(QString::fromUtf8("正在拷贝…文件多时要等一会儿，别关页面"));
     m_pendingRun = RunKind::MirrorSync;
-    m_ctl.run(go);
+    runPrivPlan(go, privLabel(go));
 }
 
 void NasPage::onMirrorCheckClicked()
@@ -3205,6 +3549,70 @@ void NasPage::applyMirrorStatus(const NasController::MirrorStatus &st)
     setStatus(st.summaryLine(), !st.ok);
     if (!st.messages.isEmpty())
         m_mirrorState->setText(st.summaryLine() + "\n· " + st.messages.join("\n· "));
+}
+
+// ── 提权密码（sudo + 程序自己的密码框）────────────────────────
+//
+// 这一页的 root 步骤一律经**一次** sudo。为什么不用 pkexec（这一条是改过的）：pkexec 找
+// 授权 agent 有两条路 —— ① 会话里的 polkit D-Bus agent（弹 GUI 框，不需要终端）；② 它自己
+// 起一个文本 agent，那条要打开调用者的控制终端 /dev/tty。本程序实际的起法（ssh 里的会话、
+// VNC 桌面、容器、start.sh 拉起来的进程）没有会话总线、没有 polkit agent，两条都不成立。
+// pkexec 的原话（本机复现）是："Error creating textual authentication agent: Error opening
+// current controlling terminal for the process (`/dev/tty'): No such device or address" ——
+// 既弹不了框，也直接失败，界面只能报"提权授权连不上"。sudo -S 从 stdin 读密码：不需要终端、
+// 不需要 agent，框由程序画。密码在整批里共用一次（合成一条脚本的理由，见 bundlePrivSteps），
+// 由 NasController 喂给 sudo 的 stdin（见 startStep 的注释）。
+//
+// 代价要说清：这一条要求**这个账号在 sudoers 里**，密码是它自己的密码 —— 不在 sudoers 的人
+// 这一条必挂，界面会说"sudo 说这个账号没有权限"。以 root 起程序（部署的 start.sh 那套）时
+// 提权前缀为空，整段跳过：不弹框、不碰授权。
+bool NasPage::askSudoPassword(const QString &title, QString *pw)
+{
+    // 免密（sudo -n 直接过）就不问 —— 已经能免密的人还弹框，那一格是白填的。
+    if (AdminHelper::passwordlessSudoAvailable()) { *pw = QString(); return true; }
+    bool ok = false;
+    const QString text = QInputDialog::getText(this, QString::fromUtf8("提权密码"),
+        // \n\n 在 C++ 里是字符串里的换行（密码框里想让"将要跑什么"和"要密码"分行，
+        // 只能靠转义，不能靠源码里的换行 —— 那会把字面量截断）。
+        QString::fromUtf8("%1\n\n需要 root 权限（sudo，密码是你自己的）。"
+                          "这一条不靠桌面的授权 agent：机器上没有 polkit 的 agent 时，"
+                          "pkexec 会直接失败在 /dev/tty 上。").arg(title),
+        QLineEdit::Password, QString(), &ok);
+    if (!ok) return false;          // 取消：不跑，也不猜
+    if (text.isEmpty()) {
+        // 空密码不喂：sudo 读不到密码会自己报，程序不替它编一句"密码为空"的失败。
+        setStatus(QString::fromUtf8("提权密码为空 —— 免密的机器不会走到这一格，"
+                                    "所以这一格不能空着。"), true);
+        return false;
+    }
+    *pw = text;
+    return true;
+}
+
+QString NasPage::privLabel(const QVector<NasController::Step> &steps) const
+{
+    // 合成条要把 subs 摊开：只写"一条提权脚本"，读的人不知道里面有什么。
+    QStringList lines;
+    for (const NasController::Step &s : steps) {
+        if (s.subs.isEmpty()) { lines << s.describe; continue; }
+        QStringList subs;
+        for (const NasController::Step::Sub &sb : s.subs) subs << sb.describe;
+        lines << QString::fromUtf8("%1（里面 %2 条：%3）")
+                      .arg(s.describe).arg(s.subs.size()).arg(subs.join(QStringLiteral(" | ")));
+    }
+    return lines.join(QStringLiteral(" ; "));
+}
+
+void NasPage::runPrivPlan(const QVector<NasController::Step> &steps, const QString &title)
+{
+    // 只问有提权步的批：nasrs 那几条以普通用户跑才有正确的文件属主，问密码是白问。
+    bool priv = false;
+    for (const NasController::Step &s : steps)
+        if (s.program == QLatin1String("sudo")) { priv = true; break; }
+    QString pw;
+    if (priv && !askSudoPassword(title, &pw)) return;   // 取消
+    m_ctl.setSudoPassword(pw);
+    m_ctl.run(steps);
 }
 
 // ── 页顶通栏：一键安装依赖的组件（dnf / apt-get / pacman）─────
@@ -3349,6 +3757,15 @@ void NasPage::startInstall(const QString &password)
     m_installAllBtn->setText("安装中…（输出见下方日志）");
     setStatus("安装中…");
     m_installTimer->start(kInstallTimeoutMs);
+
+    // Jellyfin 那一格的安装按钮与页顶通栏共用同一条进程、同一个日志框、同一套
+    // 密码重来规则。收尾也共用（见 onInstallFinished），所以这里要一起按住，
+    // 不然装 Jellyfin 时页顶按钮亮着，点下去会并发起第二条安装。
+    if (m_installKind == InstallKind::Jellyfin && m_jfInstallBtn) {
+        m_jfInstallBtn->setEnabled(false);
+        m_jfInstallBtn->setText("安装中…（输出见下方日志）");
+    }
+    refreshJellyfinBox();   // 徽标跟着说"安装中"，按钮显隐照 busy 重算
 }
 
 void NasPage::appendInstallLog(const QString &chunk)
@@ -3381,11 +3798,28 @@ void NasPage::onInstallFinished(int exitCode, QProcess::ExitStatus status)
     m_installTimer->stop();
     m_installAllBtn->setEnabled(true);
     m_installAllBtn->setText(kInstallBtnText);
+    if (m_installKind == InstallKind::Jellyfin && m_jfInstallBtn) {
+        m_jfInstallBtn->setEnabled(true);
+        m_jfInstallBtn->setText(kJellyfinInstallBtnText);
+    }
 
     const bool normal = (status == QProcess::NormalExit);
     if (normal && exitCode == 0) {
         appendInstallLog("# 完成");
         refresh();     // 重新探测：装完就该看到缺的少了几项
+        if (m_installKind == InstallKind::Jellyfin) {
+            // 安装脚本的末尾两条是 is-active 与 curl 8096，所以退出码 0 意味着
+            // "真在服务"，不是"文件落位了"。这里照重探后的状态说，不照退出码说。
+            if (m_env.readyForJellyfin())
+                setStatus(QString::fromUtf8("✅ Jellyfin 装好了，正在 8096 上服务。"
+                                            "首次使用要在浏览器里跑它自己的初始化向导"
+                                            "（建管理员、建库）；媒体库路径见上面那一格，"
+                                            "先点「检查 jellyfin 能不能读」。"), false);
+            else
+                setStatus(QString::fromUtf8("安装脚本跑完了，但这一格现在的状态不对："
+                                            "看上面那行，缺什么写什么（日志在页底）。"), true);
+            return;
+        }
         if (m_env.missingDeps.isEmpty())
             setStatus("依赖已齐备", false);
         else
@@ -3497,29 +3931,90 @@ QWidget *NasPage::buildExtensionsTab()
 
     v->addWidget(tv);
 
-    // ── 接外部媒体服务：明确「不实现」，并给出真实安装路径 ──
-    auto *jf = new QGroupBox("接外部媒体服务（Jellyfin / Emby）");
+    // ── 接外部媒体服务：装、起停、把路径交出去。明确「不实现 API」，理由写在这里 ──
+    //
+    // 这一格原来是一段写死的 apt 命令，本机实测它是假的：openEuler 26.09 的源里
+    // 没有 jellyfin（`dnf list --available 'jellyfin*'` 直接 No matching Packages），
+    // Jellyfin 官方的 RHEL/Fedora dnf 仓库已经撤掉（返回 410），apt 系也要自己加源
+    // 才有包。所以这里给的是真能跑的那条：官方 tarball（见 planJellyfinInstall 的注释）。
+    auto *jf = new QGroupBox("接外部媒体服务（Jellyfin）");
     auto *jfv = new QVBoxLayout(jf);
+
     auto *jfd = new QLabel(
         "本工具不实现 Jellyfin 的 REST API —— 那套协议由 Jellyfin 自己实现，"
-        "自研等于重写一个媒体服务器。这里只把影视目录通过 SMB 导出来，"
-        "交给真正的媒体服务去建库和刮削。");
+        "自研等于重写一个媒体服务器。这里做控制面：装、起停、开机自启、把建库该填的"
+        "路径算出来给人看。首次初始化和建库在 Jellyfin 自己的界面里做（点下面的"
+        "「打开 Jellyfin 界面」）：那要收你的 Jellyfin 密码，本工具不收远端密码。");
     jfd->setWordWrap(true);
     jfd->setProperty("role", "mute");
     jfv->addWidget(jfd);
 
-    auto *cmd = new QLabel(
-        "<pre style=\"margin:0\">sudo apt install jellyfin      # 或官方 docker 镜像\n"
-        "sudo systemctl enable --now jellyfin\n"
-        "# 然后把媒体库路径指到本工具导出的 SMB 共享</pre>");
-    cmd->setTextFormat(Qt::RichText);
-    cmd->setTextInteractionFlags(Qt::TextSelectableByMouse);
-    cmd->setProperty("role", "code");
-    jfv->addWidget(cmd);
+    // 徽标 + 状态行：徽标只说"这一格现在能不能用"，具体缺哪样在状态行里。
+    auto *jfMeta = new QHBoxLayout();
+    m_jfPill = new QLabel("检查中…");
+    m_jfPill->setProperty("role", "pill-warn");
+    m_jfStatus = new QLabel();
+    m_jfStatus->setWordWrap(true);
+    m_jfStatus->setProperty("role", "mute");
+    jfMeta->addWidget(m_jfPill);
+    jfMeta->addWidget(m_jfStatus, 1);
+    jfv->addLayout(jfMeta);
+
+    // 建库路径：这一格真正的交接物。它由程序从挂载表算，不是输入框 —— 给输入框
+    // 就等于允许把库路径写成 / 或某个挂载点本身（与镜像那两栏同一理由）。
+    m_jfPath = new QLabel();
+    m_jfPath->setTextFormat(Qt::RichText);
+    m_jfPath->setTextInteractionFlags(Qt::TextSelectableByMouse);
+    m_jfPath->setWordWrap(true);
+    m_jfPath->setProperty("role", "code");
+    jfv->addWidget(m_jfPath);
+
+    m_jfDirs = new QLabel();
+    m_jfDirs->setWordWrap(true);
+    m_jfDirs->setTextInteractionFlags(Qt::TextSelectableByMouse);
+    m_jfDirs->setProperty("role", "mute");
+    jfv->addWidget(m_jfDirs);
+
+    auto *jfBtns = new QHBoxLayout();
+    jfBtns->addStretch(1);
+    m_jfInstallBtn = new QPushButton("安装 Jellyfin（官方 tarball + ffmpeg，一次授权）");
+    m_jfInstallBtn->setToolTip("官方 tarball 是唯一各家发行版都能落地的安装路径（本机实测："
+                               "openEuler 源里没有这个包，官方 dnf 仓库已撤）。"
+                               "一次授权，全程输出在页底日志框里。装完自动起 + 开机自启。");
+    jfBtns->addWidget(m_jfInstallBtn);
+    connect(m_jfInstallBtn, &QPushButton::clicked, this, &NasPage::onJellyfinInstallClicked);
+
+    m_jfStartStopBtn = new QPushButton("启动 Jellyfin");
+    m_jfStartStopBtn->setToolTip("systemctl start/stop jellyfin.service。只动服务，不装东西。");
+    jfBtns->addWidget(m_jfStartStopBtn);
+    connect(m_jfStartStopBtn, &QPushButton::clicked, this, &NasPage::onJellyfinStartStopClicked);
+
+    m_jfOpenBtn = new QPushButton("打开 Jellyfin 界面");
+    m_jfOpenBtn->setToolTip("http://127.0.0.1:8096 。首次使用在这里跑它自己的初始化向导。");
+    jfBtns->addWidget(m_jfOpenBtn);
+    connect(m_jfOpenBtn, &QPushButton::clicked, this, &NasPage::onJellyfinOpenClicked);
+
+    m_jfCheckBtn = new QPushButton("检查 jellyfin 能不能读上面那个路径");
+    m_jfCheckBtn->setToolTip("以 jellyfin 自己的身份问内核读不读得到（只读，不改任何东西）。"
+                             "目录是 660 而 jellyfin 不在那个组时，只看属主是看不出问题的。");
+    jfBtns->addWidget(m_jfCheckBtn);
+    connect(m_jfCheckBtn, &QPushButton::clicked, this, &NasPage::onJellyfinCheckClicked);
+    jfv->addLayout(jfBtns);
+
+    auto *jfnote = new QLabel(
+        "Jellyfin 以系统用户 <b>jellyfin</b> 的身份跑，媒体目录要让它读得到。"
+        "本工具不会自动改你文件的属主或权限 —— 那影响的不止 Jellyfin 一家。"
+        "读不到时这一格会点名目录与它的属主/权限，给你改法的建议。");
+    jfnote->setWordWrap(true);
+    jfnote->setTextFormat(Qt::RichText);
+    jfnote->setProperty("role", "note");
+    jfv->addWidget(jfnote);
+
     v->addWidget(jf);
 
     v->addStretch(1);
     refreshTvDeps();
+    refreshJellyfinBox();
     // 滚动包一层。不包的话扩展页内容多高就占多高（实测 700px），而标签页
     // 必须同高，导出页（258px）下面就只剩一片空白。包了之后窗口给多高用
     // 多高，超出才出滚动条 —— 标签页高度不再被最高那页顶起来。
@@ -3587,6 +4082,7 @@ void NasPage::onTvScanClicked()
 
     struct Row { QString title, se, src, file, size; };
     QList<Row> rows;
+    QHash<QString, int> dirCounts;   // 目录 → 这一轮扫出的影视文件数
     qint64 visited = 0;
     // 两个上限都要能被区分出来：扫到一半停手 和 真的扫完了，
     // 对用户是两个完全不同的结论。混报会让缺文件的分区看起来像没影视。
@@ -3637,9 +4133,24 @@ void NasPage::onTvScanClicked()
             }
             r.file = fi.fileName() + " · " + Nas::humanSize(sz);
             rows << r;
+            // 顺手记下**目录**（建库要的是目录，不是文件）。不额外扫盘：
+            // 这一份是扫描的副产品，Jellyfin 那一格直接读它。
+            dirCounts[fi.absolutePath()]++;
             if (rows.size() >= 400) { truncatedRows = true; break; }
         }
     }
+
+    // 目录按"这一轮扫出的文件数"从多到少，同数按路径字典序。顺序必须稳定：
+    // 重扫一次就换一批目录，用户会以为是扫描在随机取。
+    m_tvDirs.clear();
+    QList<QPair<QString, int>> ds;
+    for (auto it = dirCounts.constBegin(); it != dirCounts.constEnd(); ++it)
+        ds << qMakePair(it.key(), it.value());
+    std::sort(ds.begin(), ds.end(), [](const QPair<QString, int> &a, const QPair<QString, int> &b) {
+        if (a.second != b.second) return a.second > b.second;
+        return a.first < b.first;
+    });
+    for (const auto &d : ds) m_tvDirs << d.first;
 
     m_tvTable->setRowCount(rows.size());
     for (int i = 0; i < rows.size(); ++i) {
@@ -3679,4 +4190,306 @@ void NasPage::onTvScanClicked()
         setStatus(QString("电视墙扫描完成：%1 项（只读，未改动任何文件）").arg(rows.size()));
     }
     syncTabHeight();   // 这段说明的折行数变了，标签页高度要跟着重算
+}
+
+// ══════════════════════════════════════════════════════════════════════════
+// Jellyfin（影视那格）：装、起停、把建库路径交出去
+// ══════════════════════════════════════════════════════════════════════════
+
+// 与 PortalPage::browserExecutable() 同一份候选表，同一理由：起浏览器时不经过
+// mime 数据库（那条在没配置过的机器上会静默失败），直接起一个真存在的可执行文件。
+QString NasPage::browserExe() const
+{
+    static const char *cands[] = {
+        "firefox", "firefox-esr", "chromium", "chromium-browser", "google-chrome",
+        "microsoft-edge", "epiphany", "falkon", "qutebrowser"
+    };
+    for (const char *c : cands) {
+        const QString p = QStandardPaths::findExecutable(QString::fromLatin1(c));
+        if (!p.isEmpty()) return p;
+    }
+    return QString();
+}
+
+// 建库要填的路径：由程序从挂载表算，**不是输入框**。给输入框就等于允许把库根
+// 写成 / 或某个挂载点本身（与镜像那两栏同一理由：那会把系统目录交给媒体服务扫）。
+// 顺序：① 本工具已经认领的 mergerfs 挂载点（这一格的工作区，与 SMB 导出同源）
+// ② 面板上选中的第一块已挂载分区 ③ 最大的非系统已挂载分区。三条都落空就返回
+// 空串 —— 这一格会说"没有可建议的挂载点"，不会猜一个路径。
+QString NasPage::jellyfinMediaPath() const
+{
+    QString base = m_adoptedMount;
+
+    if (base.isEmpty()) {
+        const QVector<QString> mem = m_board->members();
+        for (const QString &dev : mem) {
+            for (const NasBoardWidget::Disk &d : m_disks) {
+                if (d.device == dev && !d.mountpoint.isEmpty()) { base = d.mountpoint; break; }
+            }
+            if (!base.isEmpty()) break;
+        }
+    }
+
+    if (base.isEmpty()) {
+        qint64 best = 0;
+        for (const NasBoardWidget::Disk &d : m_disks) {
+            if (d.mountpoint.isEmpty() || d.systemDisk) continue;
+            if (m_sysMounts.contains(d.mountpoint)) continue;
+            if (d.bytes > best) { best = d.bytes; base = d.mountpoint; }
+        }
+    }
+
+    if (base.isEmpty()) return QString();
+    return NasController::mediaDirFor(base);
+}
+
+// 这一格重画的唯一入口。徽标只说"整不整体"，缺的每一项在状态行里点名 ——
+// "已装"三个字盖住"缺 web"这种状态，是这一格最难查的那种坑（服务起得来、界面空白）。
+void NasPage::refreshJellyfinBox()
+{
+    if (!m_jfPill) return;   // 扩展页还没建（构造顺序）；按钮建好后才有东西可画
+
+    const NasController::Env &e = m_env;
+    const bool busy = (m_installProc && m_installProc->state() != QProcess::NotRunning);
+    const bool jfBusy = busy && m_installKind == InstallKind::Jellyfin;
+
+    if (jfBusy) {
+        m_jfPill->setText(QString::fromUtf8("安装中…"));
+        ::setRole(m_jfPill, "pill-warn");
+    } else if (!e.jellyfinBinary.isEmpty() && e.jellyfinActive) {
+        m_jfPill->setText(e.jellyfinPort
+                          ? QString::fromUtf8("在跑 · 8096 在被服务")
+                          : QString::fromUtf8("在跑 · 8096 没在监听"));
+        ::setRole(m_jfPill, e.jellyfinPort ? "pill-ok" : "pill-warn");
+    } else if (!e.jellyfinBinary.isEmpty()) {
+        m_jfPill->setText(QString::fromUtf8("已装 · 没在跑"));
+        ::setRole(m_jfPill, "pill-warn");
+    } else {
+        m_jfPill->setText(QString::fromUtf8("未安装"));
+        ::setRole(m_jfPill, "pill");
+    }
+
+    // 状态行：逐条说缺哪样。三样缺的表现完全不同（缺 web 界面空白、缺 ffmpeg
+    // 扫库报错、没跑连不上），所以不合并成"已装"。
+    QStringList parts;
+    if (jfBusy) {
+        parts << QString::fromUtf8("下载 88 MB + 解包 + 装 ffmpeg，一到两分钟。"
+                                   "过程在页底日志框里，装完自动起 + 开机自启。");
+    } else if (e.jellyfinBinary.isEmpty()) {
+        parts << QString::fromUtf8("未安装。装它要 ffmpeg / curl / xz 三样，一次授权，"
+                                   "输出在页底日志框。装完自动起服务并设开机自启。");
+    } else {
+        parts << QString::fromUtf8("可执行文件：%1").arg(e.jellyfinBinary);
+        parts << (e.jellyfinWeb ? QString::fromUtf8("网页客户端在")
+                                : QString::fromUtf8("缺网页客户端（服务起得来、界面是空的）"));
+        parts << (e.jellyfinUnit.isEmpty()
+                      ? QString::fromUtf8("没有 jellyfin.service 单元（起停没有对象）")
+                      : QString::fromUtf8("单元 %1%2").arg(e.jellyfinUnit,
+                            e.jellyfinActive ? QString::fromUtf8("（active）")
+                                             : QString::fromUtf8("（inactive）")));
+        parts << QString::fromUtf8(e.jellyfinPort
+                      ? "8096 在被服务（本机 curl 得通）"
+                      : "8096 没在监听（连不上。看 journalctl -u jellyfin）");
+        parts << (e.ffmpeg ? QString::fromUtf8("ffmpeg 在（转码/缩略图/探测）")
+                            : QString::fromUtf8("缺 ffmpeg（转码/缩略图/探测会报错。"
+                                                "页顶「一键安装依赖」能装）"));
+        parts << (e.jellyfinVer.isEmpty()
+                      ? QString::fromUtf8("版本未记录（不是本工具装的，不猜）")
+                      : QString::fromUtf8("本工具装的版本：%1").arg(e.jellyfinVer));
+    }
+    m_jfStatus->setText(parts.join(QString::fromUtf8("；")));
+
+    // 建库路径。这是这一格真正的交接物：Jellyfin 的建库向导里要填的就是这一行。
+    const QString media = jellyfinMediaPath();
+    m_jfPath->setText(media.isEmpty()
+        ? QString::fromUtf8("<b>没有可建议的媒体库路径</b>：本机没有已挂载的非系统分区。"
+                            "先挂载一块数据盘（页面上那一排盘位），这一行才会给出路径。")
+        : QString::fromUtf8("Jellyfin 建库要填的路径：<b>%1</b>"
+                            "（从挂载表算。已存在的目录只建不删，不动里面任何东西。）")
+              .arg(media.toHtmlEscaped()));
+
+    // 上一次扫描扫出来的目录（扫描的副产品，不额外扫盘）。没扫过就说没扫过。
+    if (m_tvDirs.isEmpty())
+        m_jfDirs->setText(QString::fromUtf8("（还没扫过影视文件。上面「扫描影视文件」扫完，"
+                                            "这里会列出文件最多的几个目录，建库就从里面挑。）"));
+    else {
+        QStringList show;
+        for (int i = 0; i < m_tvDirs.size() && i < 5; ++i) show << m_tvDirs[i];
+        m_jfDirs->setText(QString::fromUtf8("扫到的影视目录（按上一次扫描的文件数排序，前 %1 条）：\n%2")
+                          .arg(qMin(5, int(m_tvDirs.size())))
+                          .arg(show.join("\n")));
+    }
+
+    // 按钮显隐照状态算：装了还摆"安装"、没单元还摆"起停"，都是把这一格画成
+    // "程序坏了"的样子。安装进行中一律按住（与页顶通栏共用同一条进程）。
+    if (m_jfInstallBtn) {
+        m_jfInstallBtn->setVisible(e.jellyfinBinary.isEmpty());
+        m_jfInstallBtn->setEnabled(!busy);
+    }
+    if (m_jfStartStopBtn) {
+        m_jfStartStopBtn->setVisible(!e.jellyfinUnit.isEmpty());
+        m_jfStartStopBtn->setText(e.jellyfinActive
+                                   ? QString::fromUtf8("停止 Jellyfin")
+                                   : QString::fromUtf8("启动 Jellyfin"));
+        m_jfStartStopBtn->setEnabled(!busy);
+    }
+    if (m_jfOpenBtn) m_jfOpenBtn->setVisible(e.jellyfinActive);
+    if (m_jfCheckBtn) m_jfCheckBtn->setVisible(!e.jellyfinBinary.isEmpty());
+}
+
+// 安装。走页顶通栏那条共用的安装流（同一条 QProcess、同一个日志框、同一套密码
+// 重来规则），所以这里只负责：守卫 → 算计划 → 确认 → 把计划交给那条流。
+void NasPage::onJellyfinInstallClicked()
+{
+    if (m_installProc && m_installProc->state() != QProcess::NotRunning) {
+        setStatus("已经有一安装在跑（页底日志看得到过程）。等它结束再点这个按钮。", true);
+        return;
+    }
+
+    // 确认框里说"缺 ffmpeg"必须照刚探到的状态，不能照上次刷新时的缓存：
+    // 用户在页顶装完 ffmpeg 再来装 Jellyfin，缓存会说谎。
+    refresh();
+
+    const QString media = jellyfinMediaPath();
+    if (media.isEmpty()) {
+        setStatus("没有可建议的媒体库目录（本机没有已挂载的非系统分区）。"
+                  "先挂载一块数据盘，再装 Jellyfin。", true);
+        return;
+    }
+
+    const NasController::InstallPlan plan = m_ctl.planJellyfinInstall(m_env, media);
+    if (!plan.valid()) {
+        setStatus("这一轮没有生成安装计划（计划里没有可执行的脚本）。", true);
+        return;
+    }
+
+    QString text = QString::fromUtf8("安装 Jellyfin。会改动系统，一次授权，过程在页底日志框。\n\n");
+    for (const QString &r : plan.rows)
+        text += "  · " + r + "\n";
+    text += QString::fromUtf8("\n会执行的命令（set -e：任一条失败就停）：\n");
+    for (const QString &c : plan.commands)
+        text += "  # " + c + "\n";
+    if (!plan.blocked.isEmpty())
+        text += QString::fromUtf8("\n这几项这一轮做不了：\n  · ")
+                + plan.blocked.join("\n  · ") + "\n";
+    text += QString::fromUtf8("\n**首次初始化和建库不在这里做**：装完点「打开 Jellyfin 界面」，"
+            "在它自己的向导里建管理员、建库（那要收你的 Jellyfin 密码，本工具不收）。\n"
+            "媒体库路径用上面那一行；建库前先点「检查 jellyfin 能不能读」。");
+
+    if (QMessageBox::question(this, "安装 Jellyfin", text,
+                              QMessageBox::Yes | QMessageBox::No, QMessageBox::No)
+        != QMessageBox::Yes) {
+        setStatus("已取消，什么都没装", false);
+        return;
+    }
+
+    m_installPlan = plan;
+    m_installKind = InstallKind::Jellyfin;
+    m_installAttempts = 0;
+    askInstallPassword();
+}
+
+// 起停。只有一条 systemctl，走 Step 队列（一次提权），不进安装流：这一条不装东西。
+void NasPage::onJellyfinStartStopClicked()
+{
+    if (m_installProc && m_installProc->state() != QProcess::NotRunning) {
+        setStatus("已经有一安装在跑（页底日志看得到过程）。等它结束再点这个按钮。", true);
+        return;
+    }
+
+    const bool start = !m_env.jellyfinActive;
+    const QVector<NasController::Step> steps =
+        confirmSteps(m_ctl.planJellyfinService(start ? "start" : "stop", m_env),
+                     start ? QString::fromUtf8("启动 Jellyfin")
+                           : QString::fromUtf8("停止 Jellyfin"));
+    if (steps.isEmpty()) return;   // 没有单元文件，或用户在确认框里说了不
+
+    m_pendingRun = start ? RunKind::JellyfinStart : RunKind::JellyfinStop;
+    m_jfStartStopBtn->setEnabled(false);
+    m_jfPill->setText(start ? QString::fromUtf8("启动中…") : QString::fromUtf8("停止中…"));
+    ::setRole(m_jfPill, "pill-warn");
+    runPrivPlan(steps, privLabel(steps));
+}
+
+// 打开 Jellyfin 自己的界面。首次初始化就在这一格里跑（建管理员、建库）。
+void NasPage::onJellyfinOpenClicked()
+{
+    const QString url = NasController::jellyfinLocalUrl();
+
+    // ① 有浏览器就直接起它，不经过 mime 数据库（那条在没配置过的机器上静默失败）
+    const QString browser = browserExe();
+    if (!browser.isEmpty() && QProcess::startDetached(browser, { url })) {
+        setStatus(QString::fromUtf8("已用 %1 打开：%2。第一次用要在里面跑初始化向导"
+                                    "（建管理员、建库）。").arg(QFileInfo(browser).fileName(), url),
+                  false);
+        return;
+    }
+
+    // ② 退到 xdg-open，收它的 stderr —— 失败必须说出来，不能点了没动静
+    const QString launcher = QStandardPaths::findExecutable("xdg-open");
+    if (!launcher.isEmpty()) {
+        auto *p = new QProcess(this);
+        p->setProcessChannelMode(QProcess::MergedChannels);
+        connect(p, QOverload<int, QProcess::ExitStatus>::of(&QProcess::finished), this,
+                [this, p, url](int code, QProcess::ExitStatus status) {
+                    const QString out = QString::fromUtf8(p->readAll()).trimmed();
+                    if (code == 0 && status == QProcess::NormalExit)
+                        setStatus(QString::fromUtf8("已交给 xdg-open：%1").arg(url), false);
+                    else
+                        QMessageBox::warning(this, QString::fromUtf8("打不开"),
+                            QString::fromUtf8("xdg-open 没有成功（退出码 %1）。\n\n%2\n\n地址是：%3\n"
+                                              "把地址粘到你自己电脑的浏览器里也一样能用。")
+                                .arg(code)
+                                .arg(out.isEmpty() ? QString::fromUtf8("（它没有输出任何东西）") : out, url));
+                    p->deleteLater();
+                });
+        p->start(launcher, { url });
+        setStatus(QString::fromUtf8("正在用 xdg-open 打开：%1").arg(url));
+        return;
+    }
+
+    QMessageBox::warning(this, QString::fromUtf8("这台机器没有浏览器"),
+        QString::fromUtf8("本机找不到浏览器，也没有 xdg-open。地址是 %1，"
+                          "粘到你自己电脑的浏览器里就能用（局域网地址是 http://本机IP:8096）。")
+            .arg(url));
+}
+
+// jellyfin 能不能读建库要填的那个目录。以 jellyfin 自己的身份问内核，
+// 不是从权限模式推（见 planJellyfinReadCheck 的注释：本机 vol3 的媒体文件正是这种）。
+void NasPage::onJellyfinCheckClicked()
+{
+    if (m_installProc && m_installProc->state() != QProcess::NotRunning) {
+        setStatus("已经有一安装在跑（页底日志看得到过程）。等它结束再点这个按钮。", true);
+        return;
+    }
+
+    const QString path = jellyfinMediaPath();
+    if (path.isEmpty()) {
+        setStatus("没有可检查的路径（本机没有已挂载的非系统分区）。先挂载一块数据盘。", true);
+        return;
+    }
+
+    const QVector<NasController::Step> steps = m_ctl.planJellyfinReadCheck(path, m_env);
+    if (steps.isEmpty()) {
+        // 两种空计划都点名，不点下去没反应：白名单外的路径（中文目录名）与
+        // 没装 jellyfin。后者本来按钮就不摆，这里兜住"刚探测完被卸了"这种。
+        setStatus(QString::fromUtf8("这一条检查没有生成：路径「%1」不在白名单"
+                                    "（只收程序算出来的挂载点下的路径，中文目录名会被拒），"
+                                    "或 jellyfin 没装。").arg(path), true);
+        return;
+    }
+
+    const QVector<NasController::Step> go = confirmSteps(steps,
+        QString::fromUtf8("检查 jellyfin 能不能读 %1（只读）").arg(path));
+    if (go.isEmpty()) return;
+
+    // 记下这一条路径：完成时要点名它。进程跑着的时候用户换了分区，
+    // 说明就会指向没检查过的那个目录（SMB 那几条同一套理由）。
+    m_pendingJellyfinPath = path;
+    m_pendingRun = RunKind::JellyfinCheck;
+    m_jfCheckBtn->setEnabled(false);
+    m_jfPill->setText(QString::fromUtf8("检查中…"));
+    ::setRole(m_jfPill, "pill-warn");
+    setStatus(QString::fromUtf8("正在以 jellyfin 的身份检查 %1…").arg(path));
+    runPrivPlan(go, privLabel(go));
 }

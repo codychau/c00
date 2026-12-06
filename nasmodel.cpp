@@ -9,10 +9,13 @@
 #include <QJsonValue>
 #include <QStringList>
 #include <QSet>
+#include <QHash>
 #include <QPair>
 #include <QDir>
 #include <QFileInfo>
+#include <QFile>
 #include <QRegularExpression>
+#include <sys/xattr.h>   // mergerfs 的运行时接口就是 xattr：getxattr(<挂载点>/.mergerfs, "user.mergerfs.srcmounts")
 
 namespace Nas {
 
@@ -443,6 +446,59 @@ QString mirrorDirPath(const QString &mountpoint, const QString &volumeName)
     return base + "/" + n + ".nas-mirror";
 }
 
+QString mirrorUnitName(const QString &volumeName)
+{
+    // 和 mirrorDirPath 同一套清洗：单元名要能被 systemctl 直接吃，也要能
+    // 出现在 sudoers 的通配里（nasrs-mirror-*），所以只留 [A-Za-z0-9._-]。
+    QString n = volumeName;
+    n.replace(QRegularExpression("[^A-Za-z0-9._-]"), "_");
+    n = n.remove(QRegularExpression("^[._-]+"));
+    if (n.isEmpty()) return QString();
+    return "nasrs-mirror-" + n;
+}
+
+QString mirrorUnitPath(const QString &volumeName)
+{
+    const QString u = mirrorUnitName(volumeName);
+    return u.isEmpty() ? QString() : "/etc/systemd/system/" + u + ".service";
+}
+
+QString mirrorUnitText(const QString &volumeName, const QString &primaryDir,
+                       const QString &secondaryDir, const QString &nasrsPath,
+                       int intervalSec)
+{
+    // 走 systemd 而不是自己 fork/daemonize：日志进 journal、停止发 SIGTERM、
+    // 崩了 Restart=always 拉起来 —— 这些都是 nasrs 自己实现一遍就会出错的部分。
+    // User=root + --preserve：副本保留源的 uid/gid/mode，不会全变成 root 所有。
+    const QString unit = mirrorUnitName(volumeName);
+    if (unit.isEmpty() || primaryDir.isEmpty() || secondaryDir.isEmpty() || nasrsPath.isEmpty())
+        return QString();
+    if (intervalSec <= 0) intervalSec = 300;
+
+    QString s;
+    s += "[Unit]\n";
+    s += "Description=nasrs 镜像常驻同步 " + volumeName
+         + "（server-toolbox 生成，手改会在下次生成时被覆盖）\n";
+    s += "After=local-fs.target\n";
+    s += "RequiresMountsFor=" + primaryDir + " " + secondaryDir + "\n";
+    s += "StartLimitIntervalSec=0\n";
+    s += "\n[Service]\n";
+    s += "Type=simple\n";
+    s += "User=root\n";
+    s += "Nice=10\n";
+    s += "IOSchedulingClass=best-effort\n";
+    s += "Restart=always\n";
+    s += "RestartSec=10\n";
+    s += "TimeoutStopSec=30\n";
+    s += "SyslogIdentifier=" + unit + "\n";
+    s += "ExecStart=" + nasrsPath + " mirror --primary " + primaryDir
+         + " --secondary " + secondaryDir + " --watch --interval "
+         + QString::number(intervalSec) + " --preserve --volume " + volumeName + "\n";
+    s += "\n[Install]\n";
+    s += "WantedBy=multi-user.target\n";
+    return s;
+}
+
 QString validateMirrorDir(const QString &path)
 {
     if (path.isEmpty()) return QString::fromUtf8("镜像目录不能为空");
@@ -624,6 +680,18 @@ QString mergerPolicyNote(MergerPolicy p)
     return QString();
 }
 
+// 系统目录表。source 校验与"记录里的挂载点"校验共用同一份：两处各写一遍必漂
+// —— 一处把 /srv 当禁区、另一处漏了，界面上就会出现"这一格说合法、那一格说
+// 不能挂"的同一句路径。
+static const QStringList kSystemDirs = {
+    QStringLiteral("/bin"),  QStringLiteral("/boot"), QStringLiteral("/dev"),
+    QStringLiteral("/etc"),  QStringLiteral("/home"), QStringLiteral("/lib"),
+    QStringLiteral("/lib64"), QStringLiteral("/proc"), QStringLiteral("/root"),
+    QStringLiteral("/run"),  QStringLiteral("/sbin"), QStringLiteral("/srv"),
+    QStringLiteral("/sys"),  QStringLiteral("/tmp"),  QStringLiteral("/usr"),
+    QStringLiteral("/var"),
+};
+
 QString validateMergerSource(const QString &path)
 {
     if (path.isEmpty())
@@ -648,15 +716,7 @@ QString validateMergerSource(const QString &path)
     // 那种路径挡在门外（实测 /vol1 被判"至少两层"，一路 fail 到创建按钮）。
     // 该挡的不是"层数少"，而是**系统目录**：把 /proc 并进来等于把内核视图摊进
     // 合并目录，写进去的东西还落在根盘上。
-    static const QStringList kReserved = {
-        QStringLiteral("/bin"),  QStringLiteral("/boot"), QStringLiteral("/dev"),
-        QStringLiteral("/etc"),  QStringLiteral("/home"), QStringLiteral("/lib"),
-        QStringLiteral("/lib64"), QStringLiteral("/proc"), QStringLiteral("/root"),
-        QStringLiteral("/run"),  QStringLiteral("/sbin"), QStringLiteral("/srv"),
-        QStringLiteral("/sys"),  QStringLiteral("/tmp"),  QStringLiteral("/usr"),
-        QStringLiteral("/var"),
-    };
-    if (kReserved.contains(path))
+    if (kSystemDirs.contains(path))
         return QString::fromUtf8("%1 是系统目录，不能当 source —— 并进来等于把系统树"
                                  "摊进合并目录，写进去的东西落在根盘上。").arg(path);
     return QString();
@@ -679,8 +739,9 @@ QString mergerSourcesConflict(const QVector<QString> &paths)
     return QString();
 }
 
-QStringList mergerfsArgs(const QVector<QString> &sources, const QString &mountPoint,
-                         MergerPolicy p)
+// argv 的那条拼装，③ 挂载与重挂共用（见 mergerfsArgsForOption）。
+QStringList mergerfsArgsForOption(const QVector<QString> &sources, const QString &mountPoint,
+                                  const QString &policyOption)
 {
     QStringList args;
     // minfreespace 用 mergerfs 自己的默认值（4G）：mfs 类策略在一个分区接近写满时
@@ -688,12 +749,32 @@ QStringList mergerfsArgs(const QVector<QString> &sources, const QString &mountPo
     // allow_other：挂载后 smbd（root）与访客都读得到。少了这条，FUSE 目录默认
     // 只有挂载者能读 —— SMB 那条出口会"挂上了却共享不出东西"，是最难查的那类
     // 界面说成功、别人读不到。
-    args << "-o" << QString("category.create=%1,minfreespace=4G,allow_other").arg(mergerPolicyOption(p));
+    args << "-o" << QString("category.create=%1,minfreespace=4G,allow_other").arg(policyOption);
     QStringList srcs;
     for (const QString &s : sources) srcs << s;
     args << srcs.join(':');
     args << mountPoint;
     return args;
+}
+
+QStringList mergerfsArgs(const QVector<QString> &sources, const QString &mountPoint,
+                         MergerPolicy p)
+{
+    return mergerfsArgsForOption(sources, mountPoint, mergerPolicyOption(p));
+}
+
+QString safeMergerPolicyOption(const QString &opt)
+{
+    const QString o = opt.trimmed().toLower();
+    if (o.isEmpty()) return QStringLiteral("mfs");   // 记录里没写策略：mergerfs 自己的默认
+    // mergerfs 认的 category.create 值全是小写字母（mfs/ff/lfs/ep/epff/lru/tfu/xf…）。
+    // 长度上限不是 mergerfs 给的，是"进得了一行 -o"的最小集：等号、逗号、空格把
+    // 一条参数变成两条参数，记录值里出现这些字符时不挂。形状不对返回空串，
+    // 界面不能说"选了 mfs"—— 那是把没有的东西说成有（同 restoreMergerFromMeta
+    // 里策略值不在那三条就不动下拉那一条）。
+    static const QRegularExpression letters("^[a-z]{1,12}$");
+    if (!letters.match(o).hasMatch()) return QString();
+    return o;
 }
 
 // ── 已存在的阵列（盘位图上的彩线）──────────────────────────────
@@ -770,6 +851,185 @@ bool mergerfsCmdlineSources(const QStringList &argv, QStringList *sources,
     if (sources) *sources = srcs;
     if (mountPoint) *mountPoint = positional.at(1);
     return true;
+}
+
+// ── mergerfs：只用 mergerfs 自己的特征认卷 ────────────────────
+//
+// 这里刻意**不**做"把挂载表里的相对形状还原成挂载点"。mergerfs 的 fsname 是"各
+// source 拼起来、去掉最长公共前缀"（mergerfs(1) 的 fsname 条目），所以挂载表里的
+// 字段是 `vol1:vol2`、`mnt/vol2` 这种相对形状；还原只能靠"哪块挂载点的尾巴跟它对
+// 上"。那是猜，而挂载点形状每台机器都不一样（/vol1、/data/disk1、/mnt/sdb1 都合法），
+// 同名/嵌套时猜出来的彩线会画在错的盘位上 —— 画错比不画更糟。所以挂载表只用来认
+// "哪个挂载点是 mergerfs"（看类型字段），成员一律问 mergerfs 本人。
+//
+// mergerfs 的运行时接口（mergerfs(1) 的 Runtime Interface）：挂载点里的 `.mergerfs`
+// 伪文件，用 getxattr 读 `user.mergerfs.srcmounts` 得到**完整路径的冒号分隔表**，
+// `user.mergerfs.category.create` 给出策略。这是 mergerfs 认得的东西，与挂载点长
+// 什么样无关，普通用户读得到（读的是挂载点里的伪文件，不是 root 进程）。
+//
+// fuse 没起来时（进程没了、挂载表里也没有这一行）上面两样都无从读起 —— 那时唯一
+// 还在的是 /etc/fstab 里那行声明。这类卷照实报"未挂载"：彩线画得出来（source 就是
+// 分区挂载点），但说明要说清"没挂着"，不能让界面看起来像"挂好了"。
+QStringList mergerfsMountPoints(const QString &mountsText)
+{
+    QStringList out;
+    for (const QString &line : mountsText.split('\n')) {
+        const QStringList parts = line.simplified().split(' ', Qt::SkipEmptyParts);
+        if (parts.size() < 3) continue;
+        const QString dev  = parts.at(0);
+        const QString mp   = parts.at(1);
+        const QString type = parts.at(2);
+        // 类型字段是 mergerfs 的签名：fuse.mergerfs（内核报 subtype）、mergerfs
+        // （mergerfs 自带 mount.mergerfs，fstab 里类型写 mergerfs 的那种）、以及
+        // 内核不报 subtype 时设备名带 mergerfs# 前缀的老形态。单写 "fuse" 不认：
+        // sshfs/ntfs 也是 fuse，凭类型猜会把不相干的挂载点画成彩线。
+        const bool isMerger = type == QLatin1String("fuse.mergerfs")
+                           || type == QLatin1String("mergerfs")
+                           || type.startsWith(QLatin1String("mergerfs#"))
+                           || type.startsWith(QLatin1String("fuse#mergerfs"))
+                           || dev.startsWith(QLatin1String("mergerfs#"));
+        if (!isMerger) continue;
+
+        QString clean = mp;
+        clean.replace("\\040", " ");   // /proc/mounts 把空格转义成 \040
+        clean = QDir::cleanPath(clean);  // 尾斜杠（挂载时写 "/mnt/vault/"）归一
+        if (clean.isEmpty() || clean == QLatin1String("/")) continue;
+        if (!out.contains(clean)) out << clean;
+    }
+    return out;
+}
+
+QStringList mergerfsXattrSources(const QString &mountPoint, QString *policyOption)
+{
+    QStringList out;
+    const QByteArray pseudo = QFile::encodeName(QDir(mountPoint).filePath(QStringLiteral(".mergerfs")));
+    auto readAttr = [&](const char *name) -> QByteArray {
+        char buf[8192];
+        const ssize_t n = getxattr(pseudo.constData(), name, buf, sizeof(buf) - 1);
+        if (n <= 0) return QByteArray();   // ENOATTR / ENOTSUP / 挂载不在
+        buf[n] = '\0';
+        return QByteArray(buf, int(n));
+    };
+
+    const QByteArray raw = readAttr("user.mergerfs.srcmounts");
+    if (raw.isEmpty()) return out;
+    // 值是冒号分隔的完整路径（mergerfs(1)：srcmounts 是 ':' 分隔的列表）。个别
+    // 键用 NUL 串多项（allpaths 那类），冒号切不出多段时退回按 NUL 切。
+    QStringList toks = QString::fromUtf8(raw).split(':', Qt::SkipEmptyParts);
+    if (toks.size() <= 1) toks = QString::fromUtf8(raw).split(QChar('\0'), Qt::SkipEmptyParts);
+    for (const QString &t : toks) {
+        const QString p = QDir::cleanPath(t);
+        if (p.startsWith('/') && !out.contains(p)) out << p;
+    }
+    if (policyOption)
+        *policyOption = QString::fromUtf8(readAttr("user.mergerfs.category.create")).trimmed();
+    return out;
+}
+
+QString mergerPolicyLabelForOption(const QString &opt)
+{
+    const QString o = opt.trimmed().toLower();
+    if (o == QLatin1String("mfs")) return mergerPolicyLabel(MergerPolicy::Mfs);
+    if (o == QLatin1String("ff"))  return mergerPolicyLabel(MergerPolicy::Ff);
+    if (o == QLatin1String("lfs")) return mergerPolicyLabel(MergerPolicy::Lfs);
+    if (o.isEmpty()) return QString();
+    return opt;   // ep/xhtml/lru/tfu/xf… 界面没有这三条之外的：原样显示，不编人话
+}
+
+QString mergerMetaFileName()
+{
+    return QStringLiteral(".server-toolbox-mergerfs.json");
+}
+
+QString mergerMetaText(const QStringList &sources, const QString &mountPoint,
+                       const QString &policyOption)
+{
+    QJsonObject o;
+    QJsonArray arr;
+    for (const QString &s : sources) arr.append(QDir::cleanPath(s));
+    o.insert("mount", QDir::cleanPath(mountPoint));
+    o.insert("srcs", arr);
+    if (!policyOption.isEmpty()) o.insert("create", policyOption);
+    // 留一个来源标记：认出来时能说清"是本程序建的"，而不是"扫到一个像 mergerfs 的目录"。
+    o.insert("by", QStringLiteral("server-toolbox"));
+    return QString::fromUtf8(QJsonDocument(o).toJson(QJsonDocument::Compact));
+}
+
+bool parseMergerMeta(const QByteArray &json, QStringList *sources,
+                     QString *mountPoint, QString *policyOption)
+{
+    const QJsonDocument doc = QJsonDocument::fromJson(json);
+    if (doc.isNull() || !doc.isObject()) return false;
+    const QJsonObject o = doc.object();
+
+    const QString mp = QDir::cleanPath(o.value("mount").toString());
+    if (mp.isEmpty() || !mp.startsWith('/')) return false;
+
+    QStringList srcs;
+    const QJsonArray arr = o.value("srcs").toArray();
+    for (const QJsonValue &v : arr) {
+        const QString p = QDir::cleanPath(v.toString());
+        if (p.isEmpty() || !p.startsWith('/')) return false;   // 半份定义不认：宁可不报
+        if (!srcs.contains(p)) srcs << p;
+    }
+    if (srcs.isEmpty()) return false;
+
+    if (mountPoint)    *mountPoint = mp;
+    if (sources)       *sources = srcs;
+    if (policyOption)  *policyOption = o.value("create").toString();
+    return true;
+}
+
+QVector<ExistingArray> parseFstabMerger(const QString &fstabText)
+{
+    QVector<ExistingArray> out;
+    QStringList seen;
+    for (const QString &raw : fstabText.split('\n')) {
+        const QString line = raw.trimmed();
+        if (line.isEmpty() || line.startsWith(QLatin1Char('#'))) continue;
+        const QStringList parts = line.split(QRegularExpression("\\s+"), Qt::SkipEmptyParts);
+        if (parts.size() < 3) continue;
+        const QString fs   = parts.at(0);
+        const QString mp   = parts.at(1);
+        const QString type = parts.at(2);
+        const QString opts = parts.size() > 3 ? parts.at(3) : QString();
+        if (type != QLatin1String("mergerfs") && type != QLatin1String("fuse.mergerfs")) continue;
+
+        // fstab 的 fs 字段写的是完整路径（/vol1:/vol2），不是 mergerfs 算出来的
+        // 相对形状 —— 所以这一段不需要还原，也不需要猜挂载点。
+        QStringList srcs;
+        for (const QString &s : fs.split(':', Qt::SkipEmptyParts)) {
+            QString p = s;
+            p.replace("\\040", " ");   // fstab 同样转义空格
+            p = QDir::cleanPath(p);
+            if (p.startsWith('/')) srcs << p;
+        }
+        if (srcs.isEmpty()) continue;
+
+        QString mpClean = mp;
+        mpClean.replace("\\040", " ");
+        mpClean = QDir::cleanPath(mpClean);
+        if (mpClean.isEmpty() || mpClean == QLatin1String("/")) continue;
+        if (seen.contains(mpClean)) continue;   // 同一挂载点只报一次（重复行是常事）
+        seen << mpClean;
+
+        QString pol;
+        for (const QString &kv : opts.split(',', Qt::SkipEmptyParts))
+            if (kv.startsWith(QLatin1String("category.create=")))
+                pol = kv.mid(int(qstrlen("category.create=")));
+
+        ExistingArray a;
+        a.engine = Engine::MergerFs;
+        a.name = mpClean;
+        a.members = srcs;
+        a.policyOption = pol;
+        a.mounted = false;   // 只有 fstab 声明，挂载表里没有这一行
+        a.note = QString::fromUtf8("mergerfs · %1（未挂载）").arg(mpClean);
+        const QString lab = mergerPolicyLabelForOption(pol);
+        if (!lab.isEmpty()) a.note += QString::fromUtf8("，策略 %1").arg(lab);
+        out << a;
+    }
+    return out;
 }
 
 // 集合相等才算"这一批分区就是那个已有的卷"。QSet 比的是内容，顺序无关：
@@ -1422,6 +1682,33 @@ QString validateMountPoint(const QString &path)
     return QString();
 }
 
+QString validateRecordedMountPoint(const QString &path)
+{
+    // 重挂的挂载点是"它自己记着的那个目录"，形状由建它的人定（/data/merged、
+    // /mnt/vol/x 都合法），①那一格那三条规则挡不住它 —— 拿过去用等于把"挂回
+    // 原处"这条唯一的路挡死。这里只守两样，都是这条命令真会撞上的：
+    //   1. 字符串进得了一行 shell：绝对路径、已规范、无冒号（mergerfs 用冒号
+    //      分隔 source，含冒号的挂载点会被读成两支 source）、字符集收到最小；
+    //   2. 它不是系统目录本身：挂到 / 或 /usr 上是把整棵树盖住，不是并出一个目录。
+    if (path.isEmpty())
+        return QString::fromUtf8("记录里没有挂载点");
+    if (!path.startsWith('/'))
+        return QString::fromUtf8("记录里的挂载点不是绝对路径：") + path;
+    const QString clean = QDir::cleanPath(path);
+    if (clean != path)
+        return QString::fromUtf8("记录里的挂载点不是规范路径：") + clean;
+    if (path.contains(':'))
+        return QString::fromUtf8("挂载点不能含冒号（mergerfs 用它分隔 source，含冒号会被读成两支）：") + path;
+    static const QRegularExpression ok("^[A-Za-z0-9][A-Za-z0-9._/-]*$");
+    if (!ok.match(path).hasMatch())
+        return QString::fromUtf8("挂载点只能用字母、数字、点、下划线、短横和斜杠，且以字母数字开头：") + path;
+    if (path == QLatin1String("/"))
+        return QString::fromUtf8("记录里的挂载点是 / —— 那不能挂，挂上去是把整棵树盖住");
+    if (kSystemDirs.contains(path))
+        return QString::fromUtf8("记录里的挂载点 %1 是系统目录，挂上去等于把系统树盖住").arg(path);
+    return QString();
+}
+
 QString defaultMountPoint(const QString &volumeName)
 {
     // 卷名先洗一遍再拼，避免把怪字符带进路径。清洗后为空就不猜，
@@ -1563,6 +1850,27 @@ const QVector<DepSpec> &nasDepSpecs()
           { QStringLiteral("samba"), QStringLiteral("samba-common-bin") },
           { QStringLiteral("samba") },
           { QStringLiteral("samba") } },
+
+        // ffmpeg：Jellyfin 的 probe / 转码 / 缩略图全靠它。官方 tarball **不**自带
+        // （本机 2026-12-05 实测：解出来的 2843 个文件里没有 ffmpeg，服务起得来、
+        // 扫库即报缺），所以「装 Jellyfin」必须连它一起装。三家同名，Arch 的 ffmpeg
+        // 也带 ffprobe，不用单列。
+        { QStringLiteral("ffmpeg（媒体探测与转码）"), QStringLiteral("ffmpeg"),
+          { QStringLiteral("ffmpeg") },
+          { QStringLiteral("ffmpeg") },
+          { QStringLiteral("ffmpeg") } },
+
+        // Jellyfin 那条安装链自己的两个前提：下载与 tarball 完整性校验。
+        // 登记进表的意义是「页顶按钮能把它们补上」，这样 Jellyfin 那一格点下去
+        // 不会因为缺 curl 而报一个读者看不懂的失败。
+        { QStringLiteral("curl（下载 Jellyfin 官方 tarball）"), QStringLiteral("curl"),
+          { QStringLiteral("curl") },
+          { QStringLiteral("curl") },
+          { QStringLiteral("curl") } },
+        { QStringLiteral("xz（Jellyfin tarball 完整性校验）"), QStringLiteral("xz"),
+          { QStringLiteral("xz") },
+          { QStringLiteral("xz") },
+          { QStringLiteral("xz") } },
     };
     return specs;
 }

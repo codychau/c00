@@ -124,6 +124,14 @@ private:
     QWidget *buildExtensionsTab();
     void refreshTvDeps();
     void onTvScanClicked();
+    // Jellyfin 那一格要用的两个小工具：
+    //   jellyfinMediaPath()  建库该填哪个路径。mergerfs 卷的**真挂载点**优先
+    //     （它是从挂载表读来的，不是用户打的字），没有就退回所选分区的挂载点。
+    //   browserExe()         浏览器候选，与门户那一套同源（见 portalpage.cpp 的
+    //     browserExecutable）。不引 QDesktopServices：起浏览器要走 mime 数据库，
+    //     失败在界面上是"没反应"，这里要收 stderr 把失败说出来。
+    QString jellyfinMediaPath() const;
+    QString browserExe() const;
     QWidget *buildRaidFsBox();  // 「RAID 带区卷」页里 mergerfs 的合并目录框
     void refreshRaidFsStatus();
     // 已经在阵列/合并卷里的分区 → 盘位下面的彩线 + 一行图例。
@@ -132,9 +140,32 @@ private:
     // 启动后第一次刷新时，把 nasrs 元数据里的镜像组合回填进底部 RAID 页：
     // 自动按主→副选中关联分区、填卷名、恢复删除与定时勾选。只回填一次。
     void restoreMirrorFromMeta();
+    // 同一时刻把"已建立的 mergerfs 卷"回填进底部 RAID 页：引擎切 mergerfs、成员 =
+    // 全部 source 的分区、挂载点 = 真挂载点、策略 = 记录值。只回填一次。
+    // 未挂载的卷靠这个回填才能重挂（两条按钮：「重新挂载」照记录挂回它自己那个
+    // 目录、「创建并挂载」挂①那一格填的目录），彩线与条带序号也是这么出来的。
+    void restoreMergerFromMeta();
     void onMountFsClicked();
+    // 「重新挂载」：把元数据里记着的那套（挂载点 + 成员 + 策略）原样挂回去。
+    // 与「创建并挂载」的分别全在参数从哪儿来：那条用①那一格填的目录和②选的那条
+    // 策略，这一条用记录里的值。记录里的挂载点不是 /mnt 直接子目录时（/data/merged
+    // 那种），①那一格装不下它，这一条是唯一能挂回原处的路。
+    void onRemountFsClicked();
     void onUmountFsClicked();
     void onInstallFuseClicked();
+
+    // ── Jellyfin 那一格（扩展服务页）──
+    // 装 / 起停 / 打开界面 / 读检，四条各自一条确认，不合并：
+    // 「装」是改系统（一次授权 + 全程输出），「起停」是 systemctl 一条命令，
+    // 「打开界面」零副作用，「读检」是只读查询。合并成一条会让最轻的那条
+    // 也走强确认，最重的那条反而看不见输出。
+    void onJellyfinInstallClicked();
+    void onJellyfinStartStopClicked();
+    void onJellyfinOpenClicked();
+    void onJellyfinCheckClicked();
+    // 把 m_env 里的 Jellyfin 那几个字段翻译成徽标与按钮显隐。refresh() 与
+    // 安装收尾都调它，两处必须同一份判据（否则徽标说"在跑"、按钮还亮着）。
+    void refreshJellyfinBox();
 
     // ── 软件镜像（nasrs RAID1）──
     // 与 mergerfs 那格的区别：这里的每条命令都真能跑，所以徽标写的是
@@ -146,18 +177,45 @@ private:
     void onMirrorCheckClicked();          // 「查副本落后多少」
     void onMirrorAccessChanged(int idx);  // 访问主副本 / 副本网
     void applyMirrorStatus(const NasController::MirrorStatus &st);
-    void onMirrorAutoToggled(bool on);    // 定时同步开关
 
     // ── mergerfs（第三方 FUSE 合并目录，RAID0 那格现在用它）──
     QWidget *buildMergerBox();
-    void refreshMergerBox();              // source 列表 + 合并挂载点 + 按钮/策略
-    QString mergerMountPoint() const;     // /mnt/<卷名>，卷名空时为空串
+    void refreshMergerBox();              // source 列表 + 合并目录显示 + 按钮/策略
     // 所选分区的挂载点若**恰好**等于某个已挂载 mergerfs 卷的全部成员，返回那个
     // 真挂载点（空 = 没有）。子集/超集都不算：那是要新建卷，不是沿用。
     QString adoptedMergerMount() const;
     // 真挂载点能不能被「挂载目录」这一格表达（只收 /mnt 的直接子目录）。
     // /data/merged 这种装不进来：那条路线只沿用共享路径，挂载/卸载谈不上。
     bool adoptedMountUsable() const;
+    // 沿用的那套此刻是否挂在（false = 只记录着，没挂着）。「创建并挂载」的禁用
+    // 条件要用它：没挂着的那套，这两条重挂入口（「创建并挂载」挂①那一格填的目录、
+    // 「重新挂载」挂记录里的目录）不能禁，禁掉等于把路封死 —— 重启后 fuse 没起来
+    // 正是这种状态。挂着的那套才禁：同一批分区挂两遍等于同一份数据两个入口。
+    bool adoptedArrayMounted() const;
+    // 元数据记着、且与当前选中成员**正对上**（m_adoptedMount）的那套 mergerfs 卷。
+    // 拷一份出来，不返回指针：m_arrays 每次刷新整份重写，攥着它的引用会悬空
+    // （同 selectExistingArrayFor 里那条实测崩溃）。没有记录时返回 false。
+    bool recordedMergerRecord(Nas::ExistingArray *out) const;
+    // 「重新挂载」的判据，一处算完：按钮的启禁用（连 tooltip）和点击守卫共用它，
+    // 两处不会各说各话（同 mergerDirs / mirrorDirs 的写法）。返回空 = 可以重挂；
+    // 非空时它一定是要显示给用户看的那句话 —— 按钮亮了、点下去哑掉，是这一格
+    // 最不能接受的事（用户在重启后最需要的正是这条按钮）。
+    QString remountBlock(const Nas::ExistingArray &rec) const;
+
+    // 提权密码（sudo -S）。判据全部复用 AdminHelper（免密判定、失败原因），这一条
+    // 只画框：机器上没有 polkit 的授权 agent 时 pkexec 连不上（它自己起文本 agent 要
+    // /dev/tty，实测回 "Error opening current controlling terminal"），密码只能由程序
+    // 自己问 —— 这一页的「一键安装」用的就是同一套（sudo -S + AdminHelper）。免密机器
+    // 不弹框：已经能免密的人还弹框，那一格是白填的。返回 false = 用户取消，
+    // 调用方不要跑这一批。
+    bool askSudoPassword(const QString &title, QString *pw);
+    // 把一批计划压成一行"将要跑什么"，写进密码框：用户得先看见要跑什么，再决定给不给
+    // 密码。合成条的 subs 要摊开 —— 只说"一条脚本"读不出里面有什么。
+    QString privLabel(const QVector<NasController::Step> &steps) const;
+    // 整批的统一入口：批里有提权步就先问一次密码（整批共用），再交给控制器跑。
+    // 写成一个入口而不是让每个按钮各自问：这一页十几处提权调用，逐处各写一遍
+    // "问密码 + 喂密码"就是十几份可漂移的同一判据（这一页的惯例，见类注释）。
+    void runPrivPlan(const QVector<NasController::Step> &steps, const QString &title);
 
     // 成员组合的告警与「知道了」：**两条路线共用一行**（阵列区里，不在各自那格）。
     // 同盘这件事对镜像是"零冗余"、对 mergerfs 是"没有加速也没有冗余"，话要说
@@ -173,8 +231,9 @@ private:
     // 返回 false 时 *why 里一定是要显示给用户看的那句话 —— 失败却不说话，
     // 按钮就成了哑弹，而这正是本页最不想要的那种"点了没反应"。
     bool mirrorDirs(QString *primary, QString *secondary, QString *why) const;
-    // mergerfs 的 source 与挂载点，同一套守卫（① 创建 / ② 挂载共用）。
-    // 挂载点由调用方传（raidfs 那格那栏是用户可改的）。
+    // mergerfs 的 source 与挂载点，同一套守卫。「创建并挂载」那一个入口读它
+    // （mergerfs 下的「① 创建阵列」已收掉）。重挂不读它：重挂照记录里的挂载点
+    // 与策略（见 remountBlock / planMergerfsRemount）。挂载点由调用方传。
     bool mergerDirs(QStringList *sources, const QString &mountIn, QString *why) const;
     // 成员组合告警行（红字 +「知道了」）的唯一计算处：两条路线共用那一行
     void refreshMembersWarn();
@@ -244,7 +303,15 @@ private:
     QWidget *m_raidTab = nullptr;
     QLabel *m_raidHint = nullptr;      // 0/1 个成员、阵列区藏起来时的一句说明
     QPushButton *m_mountBtn = nullptr; // mergerfs：挂载合并目录（原「RAID 挂载目录」出口）
-    QPushButton *m_createBtn = nullptr;   // ① 创建阵列：长在「RAID 带区卷」页里
+    // mergerfs：把元数据里记着的那套挂回它自己记的挂载点。它和「创建并挂载」是两
+    // 件事：那条挂①那一格填的目录、用②选的策略；这一条用记录里的挂载点与策略。
+    // 记录里的挂载点不是 /mnt 直接子目录时（/data/merged 那种），①那一格装不下
+    // 它，这一条是那种形状唯一能挂回原处的路。
+    QPushButton *m_remountBtn = nullptr;
+    // ① 创建阵列：长在「RAID 带区卷」页里，mergerfs 下**藏起来** —— 它建目录这一
+    // 步已经在「创建并挂载」那条命令里（建目录+挂载合成一条、一次授权），mergerfs
+    // 留着它等于摆一个"半个动作"：点完只多一个空目录，还得再点一次才挂上。
+    QPushButton *m_createBtn = nullptr;
     QPushButton *m_exportBtn = nullptr;   // ② 导出 iSCSI/SMB：长在「文件共享服务」页里
     QPushButton *m_teardownBtn = nullptr; // 撤销导出：同上，与 ② 同页
     // 设 Samba 密码：② 导完发现映射用户没账号时会主动问（见 onAllFinished），
@@ -262,8 +329,12 @@ private:
     // 刚跑完的是哪一类队列。镜像同步跑完要顺手回查一次副本状态（"现在真的
     // 一致了么"），而别的队列跑完不该触发这个 —— 建阵列、导 SMB 之后去扫两遍
     // 目录既慢又莫名其妙。
-    enum class RunKind { None, MirrorSync, MirrorCreate, MergerMount, MergerCreate,
-                         SmbExport, SmbRemove, SmbPasswd };
+    // MergerCreate 已删：mergerfs 没有"只建目录"这一步了，建目录和挂载在③ 那一条
+    // 命令里合成一次授权（见 planMergerfsMount），「创建阵列」按钮在 mergerfs 下
+    // 整个藏起来（见 updateSummary）。
+    enum class RunKind { None, MirrorSync, MirrorCreate, MergerMount,
+                         SmbExport, SmbRemove, SmbPasswd,
+                         JellyfinStart, JellyfinStop, JellyfinCheck };
     RunKind m_pendingRun = RunKind::None;
     // 最近一步失败的进程输出：完成时弹诊断框要用（"哪条命令、报了什么"）。
     QString m_lastStepFail;
@@ -308,6 +379,10 @@ private:
     bool m_syncingExportMode = false; // syncExportMode 再入保护
     // 元数据回填只在启动后第一次刷新做一次；之后用户的成员/设置改动不该被覆盖。
     bool m_mirrorRestoredDone = false;
+    bool m_mergerRestoredDone = false;
+    // 底部 RAID 页是**单份视图**：合并卷回填占了它，镜像回填就不该再抢。见
+    // restoreMergerFromMeta 与 restoreMirrorFromMeta 那两条的注释。
+    bool m_mergerTookView = false;
 
     // ── 扩展服务（电视墙）──
     // 标签页把「导出服务」和「扩展服务」分开：扩展关掉不影响导出，
@@ -324,9 +399,29 @@ private:
     QTableWidget *m_tvTable = nullptr;
     QPushButton *m_tvScan = nullptr;
     bool        m_tvScanned = false;
+    // 最近一次扫描扫出的**目录**（去重，按条目多的排前面）。建库要填的是目录，
+    // 不是某个文件 —— 表格里那一列是文件名，直接抄给 Jellyfin 会建成一个只有
+    // 一个条目的库。这份是扫描的副产品，不额外扫盘。
+    QStringList m_tvDirs;
+
+    // ── Jellyfin（接外部媒体服务那一格）──
+    // 徽标与状态分开：徽标只说"能不能用"，状态行说"缺的是哪一样、在哪"。
+    QLabel     *m_jfPill = nullptr;
+    QLabel     *m_jfStatus = nullptr;
+    QLabel     *m_jfPath = nullptr;      // 建库要填的路径（可选中，程序算的）
+    QLabel     *m_jfDirs = nullptr;      // 扫出来的影视目录（前几条）
+    QPushButton *m_jfInstallBtn = nullptr;
+    QPushButton *m_jfStartStopBtn = nullptr;
+    QPushButton *m_jfOpenBtn = nullptr;
+    QPushButton *m_jfCheckBtn = nullptr;
+    // 这次读检的路径。完成时要点名它，不能读输入框/面板的现值：进程跑着的时候
+    // 用户换了分区，说明就会指向没检查过的那个目录（SMB 那几条同一套理由）。
+    QString m_pendingJellyfinPath;
 
     // ── RAID FS（把 RAID 卷挂到 /mnt 下的目录）──
-    // 与扩展服务同理：挂目录是可选出口，失败不能连带挡住 iSCSI 导出。
+    // mergerfs 的合并目录输入框（= 挂载点），摆在①「并成一个目录」那一行。用户自定义，
+    // 限 /mnt 的直接子目录。它是挂载点、共享路径、卸载目标的唯一来源（见 refreshMergerBox
+    // 的注释）。③那一框只放依赖与两个按钮，不再重复一遍挂载点输入。
     QLineEdit *m_mountPoint = nullptr;
     QLabel    *m_fsPill = nullptr;       // 环境 + 是否已实现
     QLabel    *m_fsDeps = nullptr;
@@ -359,15 +454,12 @@ private:
     QPushButton *m_mirrorSyncBtn = nullptr;
     QPushButton *m_mirrorCheckBtn = nullptr;
     QCheckBox *m_mirrorDeleteExtras = nullptr;  // 同步时删副本上多余的
-    QCheckBox *m_mirrorAuto = nullptr;          // 定时同步
-    QTimer  *m_mirrorTimer = nullptr;
 
     // ── mergerfs（RAID0 那格现在用它）──
     // source 与合并挂载点同样是 QLabel：这两个值会进 mergerfs 的 argv，
     // 给输入框就等于允许用户把一个 source 写成 / 或某个挂载点本身。
     QWidget *m_mergerBox = nullptr;
     QLabel  *m_mergerSources = nullptr;   // 哪几个分区的挂载点被并起来
-    QLabel  *m_mergerMount = nullptr;     // /mnt/<卷名>
     // 「这一卷早就挂着，路径是检测来的不是编的」那一句：只在沿用已有卷时出现。
     QLabel  *m_mergerAdopt = nullptr;
     QComboBox *m_policy = nullptr;        // mergerfs 写入策略（新文件落到哪个分区）
@@ -379,6 +471,12 @@ private:
     QProcess       *m_installProc   = nullptr;
     QTimer         *m_installTimer  = nullptr;  // 兜底：网络卡死不至于永远转圈
     NasController::InstallPlan m_installPlan;   // 确认过的那一批，收尾要照它报
+    // 页顶通栏与 Jellyfin 那一格共用同一条"确认 → 取密码 → 起进程 → 收输出"的
+    // 链（同一台 QProcess、同一个日志框、同一套密码重来规则）。收尾要照这一条
+    // 决定哪个按钮该解禁、该刷新哪一格 —— 不记的话，装完 Jellyfin 会只刷新
+    // 页顶那条，Jellyfin 的徽标还停在"未安装"。
+    enum class InstallKind { Deps, Jellyfin };
+    InstallKind m_installKind = InstallKind::Deps;
     int  m_installAttempts = 0;                 // 密码错了几次（只许重来一次）
     bool m_installTimedOut = false;
 };

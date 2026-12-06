@@ -116,6 +116,28 @@ public:
     // —— 客户端登进来能过认证，一进共享就"没有权限"。② 的计划里会带上把
     // samba_export_all_rw / samba_share_fusefs 打开的步骤（同一批提权里做）。
     bool selinuxEnforcing = false;
+
+    // ── Jellyfin（影视那格的外部媒体服务器）──
+    //
+    // 刻意**不进** missing / missingDeps / 右上角那条红字：媒体服务器是可选出口，
+    // 没装它的人做 SMB、iSCSI、mergerfs 都不该看到"环境未就绪"，与 Samba/FUSE
+    // 同一处理（上面两条注释的理由在这里同样成立）。这一格自己看这几个字段。
+    QString jellyfinBinary;      // 已装的服务器可执行文件；空 = 没装。官方 tarball
+                                 // 落在 /usr/lib64/jellyfin，**不在 PATH 里**（本机
+                                 // 实测），所以只按 PATH 找会把一个正在跑的服务器
+                                 // 报成"没装"。
+    bool jellyfinWeb = false;    // web 客户端在不在。缺了服务起得来、界面是空的，
+                                 // 这一条必须单独报，不能混进"已装"里。
+    QString jellyfinUnit;        // 单元名（空 = 没有单元文件，起不了服务）
+    bool jellyfinActive = false; // 进程真在跑（翻 /proc，不起子进程、不提权）
+    bool jellyfinPort = false;   // 8096 真在监听（读内核账本，与 portscan 同源）
+    bool ffmpeg = false;         // 转码/缩略图/探测要它，tarball 不自带
+    QString jellyfinVer;         // 本工具装时写下的版本标记；空 = 版本未记录
+                                 // （不是本工具装的，就不猜别人装的版本）
+    // 装好了、能用的判据：二进制在 + web 在 + 真在跑。三个分开是因为三样缺的
+    // 表现完全不同（缺 web 是界面空白，缺 ffmpeg 是扫库报错，没跑是连不上）。
+    bool readyForJellyfin() const { return !jellyfinBinary.isEmpty() && jellyfinWeb && jellyfinActive; }
+
     // ── 一键安装（页顶那个通栏按钮）用 ──
     // 用哪家包管理器。None = 认不出 dnf/apt-get/pacman 里的任何一家，
     // 这时按钮点下去只会解释"为什么没法装"，不会去猜一个命令跑。
@@ -162,11 +184,21 @@ public:
 
     // ── 命令生成（纯生成，不执行）──
     QVector<Step> planMdadmCreate(const Nas::Plan &plan, const QString &arrayName) const;
-    // mergerfs：① 建挂载目录（/mnt/<卷名>），② 把几个 source 挂成那个目录。
-    // 分两步是因为 ① 不挂任何东西（建目录可撤销），② 才会在目录上盖一个
-    // 文件系统 —— 遮内容这件事必须走确认，不能在建目录时就顺手做掉。
+    // mergerfs：建挂载目录（①那一格填的那个），再把几个 source 挂成它。
+    // 界面上这两件事是**一条**「创建并挂载」（一次授权），planMergerfsMount 里
+    // 合成了那一条脚本；这一条单独留着是为了让挂载那一步复用同一份校验
+    // （挂载点 / source / 成员数），不必把规则写两遍。重挂走的是另一套挂载点
+    // 校验（validateRecordedMountPoint），不能共用这一条 —— 见 planMergerfsRemount。
     QVector<Step> planMergerfsCreate(const Nas::Plan &plan, const QString &mountPoint) const;
     QVector<Step> planMergerfsMount(const Nas::Plan &plan, const QString &mountPoint) const;
+    // mergerfs 重挂：把元数据里记着的那套（挂载点 + source + 策略）原样挂回去。
+    // 与 planMergerfsMount 的差别只在于**参数从哪儿来**：那一条用界面上的那三样
+    // （①那一格填的目录、②选的那条策略、面板上此刻选中的分区），这一条用记录里的
+    // 值。①那一格只收 /mnt 的直接子目录，记录里的挂载点是别人挂的形状时（/data/merged）
+    // 装不进那一格 —— 重挂是那种形状唯一能挂回原处的路。
+    // 挂载点用 validateRecordedMountPoint（记录形状），不是 validateMountPoint
+    // （①那一格的规则），理由见 nasmodel.cpp 上那两条注释。
+    QVector<Step> planMergerfsRemount(const Nas::ExistingArray &rec) const;
     // iSCSI 导出。走 targetcli 而不是手写 configfs，理由见 .cpp 顶部注释。
     // portalIp 空 → 不加 portals 行（targetcli 默认 0.0.0.0:3260，等于全网开放）
     // allowAnon   → 开 LIO 的 Demo Mode；任何能连上 3260 的主机都能读写
@@ -194,21 +226,27 @@ QVector<Step> planRaidfsUnmount(const QString &mountPoint) const;
     // 不像 raidfs 那样只是把"引擎实现之后"的命令先摆在这儿。
 
     // ① 建两个副本目录：<挂载点>/<卷名>.nas-mirror，一主一备。
-    // 提权只到 install -d 为止，并把属主给当前用户（-o/-g）：分区挂载点通常
+    // 提权到 install -d 与常驻服务单元为止；目录属主给当前用户（-o/-g）：分区挂载点通常
     // 是 root 所有，不 chown 的话后面以普通用户同步时会撞上 EACCES，
     // 而那句报错看不出根因在目录属主上。
     QVector<Step> planMirrorCreate(const Nas::Plan &plan, bool autoSync) const;
 
-    // 一轮同步。**故意不套 pkexec**：镜像写的就是用户自己的目录，
-    // 用 root 跑会把副本里的文件全变成 root 所有，回头 Samba 写不进去，
-    // 还得再补一轮 chown —— 为省事提权，最后往往更麻烦。
-    // volumeName 会作为 --volume 传给 nasrs：主副本是合并卷根目录这类
-    // "整个目录当主副本"时，nasrs 靠它才写得出 <卷名>.nas-mirror.meta.json。
+    // 创建常驻同步服务：写 /etc/systemd/system/<unit>.service → daemon-reload →
+    // enable --now → is-active。界面只做控制面，同步由 systemd 监督的
+    // `nasrs mirror --watch` 常驻跑（root + --preserve，副本保留源属主/权限）。
+    QVector<Step> planMirrorService(const Nas::Plan &plan) const;
+
+    // 触发一轮同步。**不再自己 spawn nasrs**：常驻服务是唯一写入方，
+    // 这里只 start（确保在跑）+ SIGUSR1（立刻醒一轮）。
+    // 勾了删除是例外：服务永远只增不删，所以停服务 → 单跑一轮 --delete-extras → 再起。
     QVector<Step> planMirrorSync(const QString &primaryDir,
                                  const QString &secondaryDir,
                                  bool deleteExtras,
                                  bool autoSync,
                                  const QString &volumeName = QString()) const;
+
+    // 拆除常驻服务（停 + 禁用 + 删单元 + daemon-reload）。
+    QVector<Step> planMirrorServiceRemove(const QString &volumeName) const;
 
     // 状态查询（只读，与 probe() 同类：不提权、不改任何东西）。
     struct MirrorStatus
@@ -242,6 +280,38 @@ QVector<Step> planRaidfsUnmount(const QString &mountPoint) const;
     // 再过一遍包名白名单，任何不合规矩的名字都会让整批作废而不是"清洗后照跑"。
     InstallPlan planInstallDeps(const Env &env) const;
 
+    // ── Jellyfin（影视那格）──
+    //
+    // 媒体库目录：挂载点本身不能当库根 —— 那会把整个文件系统的根交给媒体服务，
+    // 系统目录也进了它的扫描范围（与 SMB 那两处同一理由）。挂载点往下走一层。
+    // 页面上的建议路径与安装脚本里建的目录都过这一个函数，两处不一致就会出现
+    // "页面写 /mnt/vol4、脚本建 /mnt/vol4/media"这种。
+    static QString mediaDirFor(const QString &basePath);
+
+    // 安装走 InstallPlan 那条（一次授权 + 全程输出可见），不走 Step 队列：
+    // 那条按条 pkexec，而下载 88 MB 加解包加装依赖是一整串，用户要看得见过程
+    // （理由与页顶通栏按钮那套完全相同，见 planInstallDeps 的注释）。
+    // 输入是刚探到的 Env：确认框里说"缺 ffmpeg"和脚本里装 ffmpeg 必须同源。
+    // mediaDir 是页面上算出来的建议媒体库目录（jellyfinMediaPath → mediaDirFor）。
+    // 安装脚本会把它建出来、属主给 jellyfin —— 页面上写的那个路径与脚本建的必须
+    // 是同一个，所以由页面传进来，不在这里另算一份。过路径白名单（见 .cpp）。
+    InstallPlan planJellyfinInstall(const Env &env, const QString &mediaDir) const;
+
+    // 起停。verb 只认 "start" / "stop"，别的一律不生成（这条会进 root 脚本）。
+    // 走 Step 队列（一次提权），因为它是"一条命令"，不是"一串改动系统"。
+    QVector<Step> planJellyfinService(const QString &verb, const Env &env) const;
+
+    // jellyfin 用户**能不能读到**某个媒体目录。这条只有内核能答：目录是
+    // 660 cody cody 时，jellyfin 系统用户读不到（本机 vol3 实测），界面上
+    // 只看属主和权限猜不出来 —— jellyfin 属于哪些组不是能从模式推的。
+    // 所以这里起一条 `su -s /bin/sh jellyfin -c "test -r <path>"`，以 jellyfin
+    // 自己的身份问内核。只读，不改任何东西。路径先过白名单（见 .cpp）。
+    QVector<Step> planJellyfinReadCheck(const QString &path, const Env &env) const;
+
+    // Jellyfin 的界面地址（本机回环）。端口只在这一处算"知道"，与 portscan
+    // 那张表里 8096 那条同源（见 Ports::knownPort）。
+    static QString jellyfinLocalUrl();
+
 // SMB：把单个分区路径作为共享导出。每个共享一个片段文件 /etc/samba/smb.d/<名>.conf，
 // 外加一份索引 /etc/samba/server-toolbox.conf 逐条 include 这些片段（Samba 的
 // include 不认通配符，实测）。主 smb.conf 只在缺 include 行时被动：先备份、
@@ -267,6 +337,11 @@ QVector<Step> planSambaPassword(const QString &user, const QString &password) co
     // 按序执行；任一步失败立即停止并把 stderr 交给 stepFailed。
     // 调用方保证 steps 已被用户确认过。
     void run(const QVector<Step> &steps);
+    // 这一批的 sudo 密码（sudo -S 从 stdin 读）。一次授权只问一次，整批共用 ——
+    // 与 mergerfs 挂载那条链把「建目录 + 挂载」合成一条同一个理由：授权按调用算，
+    // 逐条提权就是逐次密码框。免密（sudo -n 直接过）传空串 —— 那一档 sudo 不去
+    // 读 stdin，也不弹框（见 NasPage::runPriv）。
+    void setSudoPassword(const QString &pw) { m_sudoPassword = pw; }
     void cancel();
     bool busy() const { return m_queueRunning; }
 
@@ -294,6 +369,7 @@ private:
     bool m_queueRunning = false;
     bool m_cancelRequested = false;
     QProcess *m_process = nullptr;
+    QString m_sudoPassword;   // 当前这一批的 sudo 密码（见 setSudoPassword）
 };
 
 #endif // NASCONTROLLER_H

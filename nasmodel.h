@@ -171,6 +171,15 @@ ArrayInfo evaluateArray(const Plan &plan);
 // 挂载点为空（分区没挂载）就返回空串：没有落脚处时不该猜一个路径出来。
 QString mirrorDirPath(const QString &mountpoint, const QString &volumeName);
 
+// 常驻同步服务：界面创建镜像时生成，由 systemd 拉起并监督
+// `nasrs mirror --watch`。界面只做控制面（创建/唤醒/状态），不再自己排定时。
+// 单元名从卷名洗出来，和目录名同一套规则；文本是纯字符串，可离线测。
+QString mirrorUnitName(const QString &volumeName);
+QString mirrorUnitPath(const QString &volumeName);
+QString mirrorUnitText(const QString &volumeName, const QString &primaryDir,
+                       const QString &secondaryDir, const QString &nasrsPath,
+                       int intervalSec = 300);
+
 // 镜像目录合法性。比 SMB 的共享路径严：这个值会进 `nasrs mirror --secondary`，
 // 而那条命令带 --delete-extras 时是**会删文件的**。喂进去一个 /mnt 或 /etc
 // 之类的，删的就是别人的东西。所以要求绝对、规范、至少两层、每段字符集最小。
@@ -218,6 +227,15 @@ QString mirrorRoleNote(bool primaryIsAccess);
 // mergerfs 至少 2 个成员才有意义（1 个就是直连单盘，没有"合并"这件事）。
 constexpr int kMergerMinMembers = 2;
 
+// 新建 mergerfs 卷时「并成一个目录」那一格的默认值。**写死一个名字，不由卷名推**：
+// 卷名的默认是随机 vault-xxxx，每启动一次换一个，由它推出来的目录也跟着换。而这一格
+// 是挂载目标、SMB 共享路径、卸载目标的**唯一来源**（见 naspage.cpp buildMergerBox 里
+// 那条注释），跟着随机名跑，界面上摆的就是一个"这轮不存在"的空目录：卸载按钮对着它，
+// 真挂载点从界面上碰不到 —— 那正是这一页先前修过的那条 bug。固定名没有代价：名字
+// 是用户自己填的，默认值只是第一脚踩的地方，它只需要合法（/mnt 直接子目录，
+// validateMountPoint 收）并且和这一格说的一句话一致。
+constexpr const char kMergerDefaultMount[] = "/mnt/mfs";
+
 // source 就是分区的挂载点，这里只做纯字符串把关：它会进 argv，而 mergerfs
 // 用 ':' 分隔 source —— 挂载点里带冒号会被解析成两个 source，把一份数据
 // 当两份用。返回空串 = 合法，否则返回拒绝原因（与 validateMirrorDir 同一风格）。
@@ -233,6 +251,20 @@ QString mergerSourcesConflict(const QVector<QString> &paths);
 QStringList mergerfsArgs(const QVector<QString> &sources, const QString &mountPoint,
                          MergerPolicy p);
 
+// 同一份 argv，策略值直接取自记录（xattr 的 category.create、fstab 的
+// category.create=…、sidecar 的 "create"），不是界面那三条下拉。重挂必须照记录挂：
+// mergerfs 认的值比界面那三条宽得多（ep/epff/lru/tfu/xf/xfl…），界面那三条是"新建卷
+// 时给你挑"，不是"上一轮就是这么挂的"。把一条 ep 的重挂改成 mfs，等于把当初怎么写
+// 进盘的这件事改掉 —— 那一轮的数据分布会跟着变。值不合法时调用方拿到空列表。
+QStringList mergerfsArgsForOption(const QVector<QString> &sources, const QString &mountPoint,
+                                  const QString &policyOption);
+
+// 记录里的策略值合不合用。mergerfs 那批 category.create 值全是小写字母
+// （mfs/ff/lfs/ep/epff/lru/tfu/xf…）。记录空（sidecar 没写 create 键）给 mergerfs
+// 的默认 mfs；形状不对（fstab 里别人写的怪值、带符号）返回空串 —— 界面不能把"没有
+// 这条策略"写成"选了 mfs"，那是说谎，同 restoreMergerFromMeta 里不猜策略那一条。
+QString safeMergerPolicyOption(const QString &opt);
+
 // 与镜像同一套类别，文案按 mergerfs 的说法（同盘：没有加速也没有冗余）。
 MembersIssue mergerMembersIssue(const QVector<QString> &devicePaths);
 QString mergerMembersWarning(const QVector<QString> &devicePaths);
@@ -247,7 +279,9 @@ QString mergerMembersWarning(const QVector<QString> &devicePaths);
 //   mdadm    内核在 /proc/mdstat 里记账 —— 最可靠的一手来源
 //   mergerfs 挂载表里只剩 source 的 basename（本机实测：挂 /vol1:/vol2 之后
 //            /proc/mounts 的设备名是 "vol1:vol2"），原始路径只保留在
-//            mergerfs 进程自己的 argv 里
+//            mergerfs 进程自己的 argv 里。argv 那一手只在"进程归当前用户读"时
+//            成立：本程序经 pkexec 挂载，进程是 root 的、非 dumpable，普通用户
+//            读不到它的 cmdline，所以挂载表是主判据（见 parseMergerfsMounts）
 //   镜像     nasrs 没有状态文件，"这台机器上有一份镜像"的唯一证据就是
 //            <挂载点>/<卷名>.nas-mirror 这个目录本身
 struct ExistingArray
@@ -262,6 +296,16 @@ struct ExistingArray
     QString secondaryMount;  // 副本挂载点
     bool    deleteExtras = false;
     bool    autoSync = false;
+    // mergerfs 专用：记录下来的策略值（xattr 的 category.create、fstab 的
+    // category.create=…、sidecar 的 "create"）。界面回填时按它选策略下拉；读不到
+    // 就留空，界面保持默认，不猜。
+    QString policyOption;
+    // 这一套**此刻挂在不在**。mergerfs 判据里只有"挂载表 + xattr / argv"那两条
+    // 算挂载着；fstab 声明与 sidecar 记录是"建过、没挂着"。这条决定界面能做什么：
+    // 挂着的卷要沿用它的真挂载点（共享路径、卸载按钮都指着它）；没挂着的卷要
+    // 留着那两条重挂入口（「重新挂载」照记录挂回原处、「创建并挂载」挂①那一格
+    // 填的目录），禁掉等于把路封死 —— 界面认得出这一套、却没法接着用它。
+    bool    mounted = false;
 };
 
 // /proc/mdstat 里的 "md0 : active raid1 sdb1[0] sdc1[1]" 行。
@@ -279,6 +323,51 @@ bool parseMirrorMeta(const QByteArray &json, QString *volume, QString *primaryMo
 // argv[0] 的 basename 不是 mergerfs 的进程一律不认，返回 false。
 bool mergerfsCmdlineSources(const QStringList &argv, QStringList *sources,
                             QString *mountPoint);
+
+// ── mergerfs：只用 mergerfs 自己的特征认卷 ────────────────────
+//
+// 这里刻意**不**做"把挂载表里的相对形状还原成挂载点"：mergerfs 的 fsname 是"各
+// source 拼起来、去掉最长公共前缀"（mergerfs(1) 的 fsname 条目），所以挂载表里的
+// 字段是 `vol1:vol2`、`mnt/vol2` 这种相对形状，还原只能靠"哪块挂载点的尾巴跟它
+// 对上"。那是猜，而且每台机器的挂载点形状都不一样（/vol1、/data/disk1、
+// /mnt/sdb1 都合法），同名/嵌套时猜出来的彩线会画在错的盘位上。画错比不画更糟。
+//
+// 用 mergerfs 自己认得的三样东西：
+//   ① 挂载表只用来认"哪个挂载点是 mergerfs"（看类型字段），不认成员。
+//   ② 挂载点里的 `.mergerfs` 伪文件 + xattr `user.mergerfs.srcmounts`：mergerfs
+//      的运行时接口（mergerfs(1) 的 Runtime Interface），读出来就是完整路径的
+//      冒号分隔表，外加 `user.mergerfs.category.create` 给出策略。
+//   ③ /etc/fstab 里类型是 mergerfs 的那行：fuse 没起来时（进程没了、挂载表里没有），
+//      ② 无从读起，挂载表也空 —— 声明本身是唯一还在的。这种卷照实报"未挂载"。
+QStringList mergerfsMountPoints(const QString &mountsText);
+
+// 挂载点 <mp>/.mergerfs 上的 xattr：user.mergerfs.srcmounts（完整路径、冒号分隔）
+// 与 user.mergerfs.category.create（策略值）。挂载没活着读不到，返回空列表。
+QStringList mergerfsXattrSources(const QString &mountPoint, QString *policyOption);
+
+// /etc/fstab 里 mergerfs 声明的卷（挂载点 + source + 策略）。声明而未挂载的照报。
+QVector<ExistingArray> parseFstabMerger(const QString &fstabText);
+
+// mergerfs 的策略值（mfs/ff/lfs…）→ 人话标签。策略值比界面那三条宽（ff/lfs/mfs
+// 加上 ep/xhtml/lru/tfu/xf…），认得的给标签，认不出的原样显示，不编。
+QString mergerPolicyLabelForOption(const QString &opt);
+
+// ── 程序自己挂载过的 mergerfs 卷：sidecar ─────────────────────
+//
+// 为什么要有这一条：程序挂载 mergerfs 走 pkexec，不写 fstab。重启后 fuse 没起来
+// （进程没了、挂载表里没有那一行、fstab 也没声明），上面三样判据全都无从读 —— 卷
+// 的定义在那一刻不存在于任何地方。挂载点长什么样是各家自己的事，不能拿它当线索。
+// 所以挂载成功那一刻把定义写下来：每个 source 目录里放一份，名字固定。卸载、重启
+// 都还在，普通用户读得到，跟进程权限无关（与 nasrs 的 meta.json 同一手法）。
+QString mergerMetaFileName();
+
+// sidecar 的文本。纯字符串，可离线测；键名固定，值原样（挂载点与 source 都过校验）。
+QString mergerMetaText(const QStringList &sources, const QString &mountPoint,
+                       const QString &policyOption);
+
+// 读 sidecar。JSON 不合法或缺字段返回 false；路径都 cleanPath 归一。
+bool parseMergerMeta(const QByteArray &json, QStringList *sources,
+                     QString *mountPoint, QString *policyOption);
 
 // 从已检测到的阵列里，找出"成员恰好是 sourceMounts 这一批"的 mergerfs 挂载点。
 // 为本机实测写的：程序原先只按卷名凭空推 /mnt/<卷名>，而启动时 mergerfs 卷早就
@@ -497,6 +586,14 @@ bool isSafePackageName(const QString &name);
 //   3. 挂到一个已有内容的目录会让那些内容"看不见"（被挂载遮住），
 //      锁在 /mnt/<名字> 这种新建目录上就不会遮东西。
 QString validateMountPoint(const QString &path);
+
+// 记录里的挂载点（重挂那一格用）。①那一格"只收 /mnt 的直接子目录"是**新建合并
+// 目录**的规则：那里是用户随你起的地方，锁在 /mnt/<名字> 是为了不遮系统目录。
+// 重挂要挂回的是它自己记着的那个目录，形状由别人定（/data/merged、/mnt/vol/x 都
+// 合法），拿①那一格的规则去挡它，等于把"挂回原处"这条路挡死。这一条只守两样：
+// 字符串进得了一行 shell（绝对、规范、无冒号、字符集收到最小），以及它不是系统
+// 目录本身 —— 挂到 / 或 /usr 上是盖掉整棵树，不是并出一个目录。
+QString validateRecordedMountPoint(const QString &path);
 
 // 由 RAID 卷名推一个挂载目录，例如 /mnt/<卷名>。
 // 卷名不合法时返回空串，让调用方去报错而不是拼出一个怪路径。

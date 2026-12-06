@@ -27,10 +27,17 @@ bool AdminHelper::passwordlessSudoAvailable()
 
 bool AdminHelper::isAuthFailure(const QString &err)
 {
+    // 英文那几句是 locale 没翻译时的原话。**中文 locale 下 sudo 说的是另一套**
+    // （本机实测："对不起，请重试。" / "sudo: 未提供密码" / "sudo: 1 次错误密码尝试"），
+    // 只认英文就等于在中文机器上漏判 —— 提权失败时界面只会报"退出码 1"。
     return err.contains("incorrect password", Qt::CaseInsensitive)
         || err.contains("Sorry, try again", Qt::CaseInsensitive)
         || err.contains("a password is required", Qt::CaseInsensitive)
-        || err.contains("no password was provided", Qt::CaseInsensitive);
+        || err.contains("no password was provided", Qt::CaseInsensitive)
+        || err.contains(QString::fromUtf8("错误密码尝试"))
+        || err.contains(QString::fromUtf8("未提供密码"))
+        || err.contains(QString::fromUtf8("需要密码"))
+        || err.contains(QString::fromUtf8("请重试"));
 }
 
 bool AdminHelper::runAsRootScriptWithPassword(const QString &script, const QString &password,

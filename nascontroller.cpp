@@ -1,6 +1,7 @@
 #include "nascontroller.h"
 #include "nasmodel.h"
 #include "logger.h"
+#include "portscan.h"   // Jellyfin 的 8096 在不在监听：用同一份 /proc 解析
 
 #include <QProcess>
 #include <QFile>
@@ -13,6 +14,7 @@
 #include <QJsonObject>
 #include <QJsonArray>
 #include <QMap>
+#include <QSet>
 #include <algorithm>     // std::sort：探测结果排序，界面颜色才稳定
 #include <unistd.h>      // getuid/getgid：建副本目录时要按当前用户的属主建
 
@@ -85,13 +87,130 @@ static QString findTool(const QString &name)
     return QString();
 }
 
+// ── Jellyfin 落点与运行状态（全部只读：不起子进程、不提权、不碰 systemd）──
+//
+// 官方 tarball 解出来在 /usr/lib64/jellyfin/jellyfin，那**不在 PATH 里**（本机
+// 2026-12-05 实测）。所以只按 PATH 找会把一个正在跑的服务器报成"没装"，界面
+// 就会喊"未安装"而它其实正在 8096 上服务。这里按已知落点逐个看，最后退回 PATH。
+static quint16 jellyfinPort() { return 8096; }
+
+static QString jellyfinBinaryPath()
+{
+    static const QStringList cands = {
+        QStringLiteral("/usr/lib64/jellyfin/jellyfin"),  // 官方 tarball（本机实测落点）
+        QStringLiteral("/usr/lib/jellyfin/jellyfin"),    // RPMFusion 系
+        QStringLiteral("/usr/bin/jellyfin"),             // apt 系（加官方源后）
+    };
+    for (const QString &c : cands)
+        if (QFileInfo(c).isExecutable()) return c;
+    return findTool(QStringLiteral("jellyfin"));
+}
+
+// web 客户端在不在：缺了服务起得来、界面是空的。两处都看（tarball 把 web 搬去
+// /usr/share 并留一个软链，apt/RPM 系随包放在安装目录下）。判据用 index.html，
+// 目录空壳不算"在"。
+static bool jellyfinWebPresent()
+{
+    static const QStringList cands = {
+        QStringLiteral("/usr/share/jellyfin-web/index.html"),
+        QStringLiteral("/usr/lib64/jellyfin/jellyfin-web/index.html"),
+        QStringLiteral("/usr/lib/jellyfin/jellyfin-web/index.html"),
+    };
+    for (const QString &c : cands)
+        if (QFileInfo(c).isFile()) return true;
+    return false;
+}
+
+// 单元名。包会带自己的单元，本工具装的写在 /etc/systemd/system（见
+// planJellyfinInstall）。两处都认；空 = 没有单元文件，起不了服务。
+static QString jellyfinUnitName()
+{
+    static const QStringList cands = {
+        QStringLiteral("/etc/systemd/system/jellyfin.service"),
+        QStringLiteral("/usr/lib/systemd/system/jellyfin.service"),
+        QStringLiteral("/usr/lib/systemd/system/jellyfin.service"),
+    };
+    for (const QString &c : cands)
+        if (QFileInfo(c).isFile()) return QStringLiteral("jellyfin");
+    return QString();
+}
+
+// 进程在不在：翻 /proc/<pid>/comm。与 mergerfs 那条同一手法（见 existingArrays
+// 的注释）—— 不起子进程，也不问 systemd：非 root 问 systemd 状态会撞 polkit，
+// 本文件里实测过 "Interactive authentication required"。
+static bool jellyfinProcessRunning()
+{
+    QDir proc("/proc");
+    const QStringList pids = proc.entryList(QDir::Dirs | QDir::NoDotAndDotDot);
+    for (const QString &pid : pids) {
+        bool ok = false;
+        pid.toInt(&ok);
+        if (!ok) continue;
+        QFile f(QStringLiteral("/proc/") + pid + QStringLiteral("/comm"));
+        if (!f.open(QIODevice::ReadOnly)) continue;
+        if (QString::fromUtf8(f.readAll()).trimmed() == QLatin1String("jellyfin"))
+            return true;
+    }
+    return false;
+}
+
+// 8096 真在监听吗：读内核账本。用 portscan 那份解析，不依赖 ss / netstat / lsof
+// （那三个在部分镜像里全没有，见 portscan.h 顶部的说明）。
+static bool jellyfinPortListening()
+{
+    for (const char *p : { "/proc/net/tcp", "/proc/net/tcp6" }) {
+        QFile f(QString::fromLatin1(p));
+        if (!f.open(QIODevice::ReadOnly)) continue;
+        const QVector<Ports::Listener> ls =
+            Ports::parseProcNet(QString::fromUtf8(f.readAll()), Ports::Proto::Tcp);
+        for (const Ports::Listener &l : ls)
+            if (l.port == jellyfinPort()) return true;
+    }
+    return false;
+}
+
+// 本工具装时写下的版本标记（planJellyfinInstall 的最后一步，root 建、644 可读）。
+// 读不到就如实说"版本未记录"：不跑 `jellyfin --version` 去占住界面 —— probe()
+// 必须纯读（见 queryMirrorStatus 那条评论：本类里唯一的阻塞调用是刻意点名的）。
+static QString jellyfinVersionMark()
+{
+    QFile f(QStringLiteral("/etc/server-toolbox-jellyfin.ver"));
+    if (!f.open(QIODevice::ReadOnly | QIODevice::Text)) return QString();
+    return QString::fromUtf8(f.readAll()).trimmed();
+}
+
+// jellyfin 系统用户的名字。安装脚本与只读检查共用，写一份。
+static const QString kJellyfinUser = QStringLiteral("jellyfin");
+
+QString NasController::mediaDirFor(const QString &basePath)
+{
+    QString p = QDir::cleanPath(basePath);
+    if (p.isEmpty() || p == QStringLiteral("/")) return QStringLiteral("/media");
+    if (p.endsWith(QLatin1Char('/'))) p.chop(1);
+    // 挂载点往下走一层（见头文件）。已经往下走过的路径不再叠加。
+    if (p.endsWith(QStringLiteral("/media"))) return p;
+    return p + QStringLiteral("/media");
+}
+
+// 媒体目录白名单。这条命令会进 root 脚本，所以只收"程序算出来的挂载点"这一类
+// 绝对路径：字母/数字/空格与 . / _ -，不许引号、$、反引号、反斜杠、;、括号、
+// 重定向、换行。含 ".." 也拒。非 ASCII 的挂载点（中文目录名）会被拒 ——
+// 页面必须把"这一条检查没生成"说出来，不能点了没反应。
+static bool safeMediaPath(const QString &p)
+{
+    static const QRegularExpression re("^/[A-Za-z0-9 ._/-]{2,127}$");
+    if (!re.match(p).hasMatch()) return false;
+    if (p.contains(QStringLiteral(".."))) return false;
+    return true;
+}
+
 NasController::NasController(QObject *parent) : QObject(parent) {}
 
 // 生成命令时把工具名换成绝对路径，避免 QProcess 在非登录 shell 下找不到。
 QString NasController::resolvedProgram(const QString &name) const
 {
-    // pkexec / tee 这类通常在 /usr/bin，交给 PATH；其余按 sbin 兜底找
-    static const QStringList pathOnly = { "pkexec", "tee", "bash", "sh" };
+    // sudo / tee 这类通常在 /usr/bin，交给 PATH；其余按 sbin 兜底找
+    static const QStringList pathOnly = { "sudo", "tee", "bash", "sh" };
     if (pathOnly.contains(name)) return name;
     const QString p = findTool(name);
     return p.isEmpty() ? name : p;
@@ -242,6 +361,17 @@ e.smbService = !e.smbUnit.isEmpty();
     // 就是让用户看见"环境就绪"然后共享根本不存在。见 Nas::smbIncludePresent。
     e.smbIncludeOk = Nas::smbIncludePresent(smbConfText, smbIndexPath());
 
+    // Jellyfin（影视那格）。三样分开探，因为三样缺的**表现**完全不同：缺二进制
+    // 是连不上，缺 web 是连得上但界面空白，缺 ffmpeg 是库能建、扫库即报错。
+    // 合成一个"就绪/未就绪"就会把三种病说成同一句，用户照着那句去查会走错路。
+    e.jellyfinBinary = jellyfinBinaryPath();
+    e.jellyfinWeb    = jellyfinWebPresent();
+    e.jellyfinUnit   = jellyfinUnitName();
+    e.jellyfinActive = jellyfinProcessRunning();
+    e.jellyfinPort   = jellyfinPortListening();
+    e.ffmpeg         = !findTool(QStringLiteral("ffmpeg")).isEmpty();
+    e.jellyfinVer    = jellyfinVersionMark();
+
     // configfs 是否挂载：LIO 的一切都建立在它上面
     QFile mounts("/proc/mounts");
     if (mounts.open(QIODevice::ReadOnly | QIODevice::Text)) {
@@ -292,10 +422,48 @@ NasController::existingArrays(const QStringList &localMountPoints) const
             out += Nas::parseMdstat(QString::fromUtf8(f.readAll()));
     }
 
-    // ② mergerfs：挂载表里只剩 source 的 basename（实测 /vol1:/vol2 变成
-    // "vol1:vol2"），原始路径只保留在 mergerfs 进程自己的 argv 里（它作为
-    // FUSE 守护进程一直活着，ps 能看到完整 argv）。所以这里翻 /proc/<pid>/cmdline，
-    // 不解析 ps 的输出 —— 不依赖外部命令，也不受列宽影响。
+    // ② mergerfs：三段，全用 mergerfs 自己的特征，不猜挂载点。
+    //
+    // 旧代码只有"翻 /proc/<pid>/cmdline"这一段，真机上必然空：mergerfs 经 sudo
+    // 挂载（见 planMergerfsMount 的 privPrefix），换过 uid 的进程被内核标成
+    // non-dumpable，/proc/<pid> 变 `root 500`、cmdline 变 `root 400`，普通用户
+    // open() 就失败，整段静默返回空。自研镜像的彩线照常有（判据在文件系统里，
+    // 与进程权限无关），mergerfs 的彩线、图例、整套选中、挂载点回填全没有。
+    //
+    // 也不做"把挂载表里的相对形状还原成挂载点"：mergerfs 的 fsname 是"各 source
+    // 拼起来去掉最长公共前缀"，挂载表里的字段是 `vol1:vol2` / `mnt/vol2` 这种
+    // 相对形状，还原只能靠"哪块挂载点的尾巴跟它对上"。挂载点形状每台机器都不同
+    // （/vol1、/data/disk1、/mnt/sdb1 都合法），同名/嵌套时猜出来的彩线画在错的
+    // 盘位上，画错比不画更糟。挂载表只用来认"哪个挂载点是 mergerfs"（类型字段
+    // 是它的签名），成员一律问 mergerfs 本人。
+    //
+    //  ⑪ 挂载活着：读挂载点里的 `.mergerfs` 伪文件的 xattr（mergerfs(1) 的
+    //     Runtime Interface）。这一手读的是文件系统里的伪文件，不是 root 进程，
+    //     普通用户读得到，给出的又是完整路径。
+    //  ⑪ argv 那一段照跑：读得到时它是原样路径，用来补 xattr 读不出来的空。
+    //  ⑪ fuse 没起来（进程没了、挂载表里也没这行）：只剩 /etc/fstab 里的声明。
+    //     这类卷照实报"未挂载"——彩线画得出来（source 就是分区挂载点），说明必须
+    //     说清没挂着，不能让界面看起来像"挂好了"。
+    {
+        QFile f("/proc/mounts");
+        QString mountsText;
+        if (f.open(QIODevice::ReadOnly | QIODevice::Text))
+            mountsText = QString::fromUtf8(f.readAll());
+        for (const QString &mp : Nas::mergerfsMountPoints(mountsText)) {
+            QString pol;
+            const QStringList srcs = Nas::mergerfsXattrSources(mp, &pol);
+            Nas::ExistingArray a;
+            a.engine = Nas::Engine::MergerFs;
+            a.name = mp;
+            a.members = srcs;
+            a.policyOption = pol;
+            a.mounted = true;   // 挂载表里有这一行，且挂载点里的伪文件读到了
+            a.note = QString::fromUtf8("mergerfs · %1").arg(mp);
+            const QString lab = Nas::mergerPolicyLabelForOption(pol);
+            if (!lab.isEmpty()) a.note += QString::fromUtf8("，策略 %1").arg(lab);
+            out << a;
+        }
+    }
     {
         QDir proc("/proc");
         const QStringList pids = proc.entryList(QDir::Dirs | QDir::NoDotAndDotDot);
@@ -305,7 +473,7 @@ NasController::existingArrays(const QStringList &localMountPoints) const
             pid.toInt(&ok);
             if (!ok) continue;
             QFile f("/proc/" + pid + "/cmdline");
-            if (!f.open(QIODevice::ReadOnly)) continue;
+            if (!f.open(QIODevice::ReadOnly)) continue;   // root 起的进程读不到
             const QByteArray raw = f.readAll();
             if (raw.isEmpty()) continue;
             QStringList argv;
@@ -314,13 +482,86 @@ NasController::existingArrays(const QStringList &localMountPoints) const
             QStringList sources;
             QString mountPoint;
             if (!Nas::mergerfsCmdlineSources(argv, &sources, &mountPoint)) continue;
-            if (mountPoint.isEmpty() || seen.contains(mountPoint)) continue;
-            seen << mountPoint;
+            if (mountPoint.isEmpty()) continue;
+            const QString mp = QDir::cleanPath(mountPoint);   // 挂载时写 "/mnt/vault/" 也要认
+            for (QString &s : sources) s = QDir::cleanPath(s);
+
+            int hit = -1;
+            for (int i = 0; i < out.size(); ++i)
+                if (out[i].engine == Nas::Engine::MergerFs && out[i].name == mp) {
+                    hit = i;
+                    break;
+                }
+            if (hit >= 0) {
+                // xattr 那一段读不到（老 mergerfs 没这个键、挂载点权限挡）时补上。
+                if (out[hit].members.isEmpty()) out[hit].members = sources;
+                continue;
+            }
+            if (seen.contains(mp)) continue;
+            seen << mp;
             Nas::ExistingArray a;
             a.engine = Nas::Engine::MergerFs;
-            a.name = mountPoint;
+            a.name = mp;
             a.members = sources;
-            a.note = QString("mergerfs · %1").arg(mountPoint);
+            a.mounted = true;   // 进程 argv 读得到 = 进程活着，挂载也在
+            a.note = QString::fromUtf8("mergerfs · %1").arg(mp);
+            out << a;
+        }
+    }
+    {
+        QFile f("/etc/fstab");
+        QString text;
+        if (f.open(QIODevice::ReadOnly | QIODevice::Text))
+            text = QString::fromUtf8(f.readAll());
+        for (const Nas::ExistingArray &a : Nas::parseFstabMerger(text)) {
+            int hit = -1;
+            for (int i = 0; i < out.size(); ++i)
+                if (out[i].engine == Nas::Engine::MergerFs && out[i].name == a.name) {
+                    hit = i;
+                    break;
+                }
+            if (hit >= 0) {
+                // 挂载着、成员两样都读不出来：fstab 的 fs 字段是完整路径，补上。
+                // 挂载态优先，note 里不写"未挂载"。
+                if (out[hit].members.isEmpty()) out[hit].members = a.members;
+                continue;
+            }
+            out << a;
+        }
+    }
+
+    // ④ 本程序挂载过的卷：各 source 目录里的 sidecar（Nas::mergerMetaFileName）。
+    //
+    // 这一段是给"fuse 没起来"兜底的：程序挂载走 sudo，不写 fstab，所以重启后
+    // 挂载表里没有那一行、挂载点里的 .mergerfs 伪文件读不到、fstab 里也没声明 ——
+    // 上面三段全部无从读，而用户的盘位上明明是那两块盘。sidecar 是挂载成功那一刻
+    // 写进各分区的，卸载与重启都还在，读的是文件系统里的普通文件，与进程权限无关。
+    // 挂载态优先（同一个挂载点已经在 ② 认出来，这里不重复报）。
+    {
+        const QString fn = Nas::mergerMetaFileName();
+        QSet<QString> known;
+        for (const Nas::ExistingArray &a : out)
+            if (a.engine == Nas::Engine::MergerFs) known << a.name;
+
+        for (const QString &root : localMountPoints) {
+            if (root.isEmpty()) continue;
+            QFile mf(QDir(root).filePath(fn));
+            if (!mf.open(QIODevice::ReadOnly)) continue;   // 没写过、或读不到
+            QStringList srcs;
+            QString mp, pol;
+            if (!Nas::parseMergerMeta(mf.readAll(), &srcs, &mp, &pol)) continue;
+            if (mp.isEmpty() || known.contains(mp)) continue;
+            known << mp;
+
+            Nas::ExistingArray a;
+            a.engine = Nas::Engine::MergerFs;
+            a.name = mp;
+            a.members = srcs;
+            a.policyOption = pol;
+            a.mounted = false;  // sidecar：建过、此刻没挂着
+            a.note = QString::fromUtf8("mergerfs · %1（未挂载）").arg(mp);
+            const QString lab = Nas::mergerPolicyLabelForOption(pol);
+            if (!lab.isEmpty()) a.note += QString::fromUtf8("，策略 %1").arg(lab);
             out << a;
         }
     }
@@ -393,6 +634,56 @@ NasController::existingArrays(const QStringList &localMountPoints) const
 // 注意 --assume-clean：不写全同步能省时间，但**前提是磁盘上确实是空的**。
 // 若某分区原先有旧 md superblock 而没擦干净，用它建出来的阵列内容可能是错的。
 // 这里选择不用它（宁可慢），避免"看起来建成了其实数据不对"。
+// 提权前缀：已经是 root 就不套提权命令（那一层只会多一个密码框）。
+//
+// **用 sudo，不用 pkexec**（这一条是改过的）。pkexec 找授权 agent 有两条路：
+//   ① 会话里的 polkit D-Bus agent —— 弹 GUI 框，不需要终端；
+//   ② 它自己起一个文本 agent —— 那条要打开调用者的控制终端 /dev/tty。
+// 本程序实际的起法（ssh 里的会话、VNC 桌面、容器、start.sh 拉起来的进程）没有
+// 会话总线、没有 polkit agent，两条都不成立。pkexec 的原话（本机复现）是：
+//   Error creating textual authentication agent: Error opening current controlling
+//   terminal for the process (`/dev/tty'): No such device or address
+// —— 既弹不了框，也直接失败，界面只能报"提权授权连不上"。sudo -S 从 stdin 读密码：
+// 不需要终端、不需要 agent，密码框由程序自己画（见 NasPage::runPriv）。免密的机器
+// （sudo -n 直接过）就不问密码。
+// 代价要说清：这一条要求**这个账号在 sudoers 里**，而且密码是它自己的密码 ——
+// 不在 sudoers 的人，这一条必挂，界面会说"sudo 说这个账号没有权限"。
+// 部署的 start.sh 以 root 跑本程序：前缀为空，那条脚本直接跑，不碰任何授权。
+static QStringList privPrefix()
+{
+    // -S 从 stdin 读密码；-p "" 让 sudo 别打印提示语 —— 那句"请输入密码"会混进
+    // 这一步的输出，日志里读到的第一行就不是命令的输出（这一页的「一键安装」
+    // 也是这么写的，见 naspage.cpp 里那条注释）。
+    return (geteuid() == 0) ? QStringList{}
+        : QStringList{ QStringLiteral("-S"), QStringLiteral("-p"), QString() };
+}
+
+// 提权步的 program 与 args，一次成型（九处提权步共用，见 privArgs 的注释）。
+// 约定：program 永远是"要 spawn 的那个程序"，args 是 argv[1..]。
+//   root     ：program = 目标，args = 目标自己的参数
+//   非 root  ：program = sudo，args = sudo 自己的参数 + 目标 + 目标的参数
+// 写成两条函数，是为了不让九处各自把前缀塞进 args —— 早先 pkexec 那几处就是这么写的：
+// args 里带着 "pkexec"，而 QProcess 把 program 也算 argv[0]，跑出来是
+// `pkexec pkexec install -d`，把 install 自己的子命令位置占了，创建挂载目录直接失败
+// （planMergerfsCreate 里那条修复说的就是它）。
+static QString privProgram(const QStringList &priv, const QString &target)
+{
+    return priv.isEmpty() ? target : QStringLiteral("sudo");
+}
+
+static QStringList privArgs(const QStringList &priv, const QString &target,
+                            const QStringList &targetArgs)
+{
+    QStringList a = priv;
+    if (!priv.isEmpty()) a << target;   // sudo 的目标程序要再当一次参数
+    a += targetArgs;
+    return a;
+}
+
+
+
+
+
 QVector<NasController::Step>
 NasController::planMdadmCreate(const Nas::Plan &plan, const QString &arrayName) const
 {
@@ -408,13 +699,14 @@ NasController::planMdadmCreate(const Nas::Plan &plan, const QString &arrayName) 
 
     const QString dev = "/dev/md-" + arrayName;
 
+    const QStringList priv = privPrefix();
     Step s;
-    s.program = "pkexec";
-    s.args = { "mdadm", "--create", dev,
+    s.program = privProgram(priv, "mdadm");
+    s.args = privArgs(priv, "mdadm", { "--create", dev,
                "--level=raid0",
                "--raid-devices=" + QString::number(devs.size()),
                "--chunk=" + QString::number(plan.stripeChunkKiB) + "K",
-               "--run" };
+               "--run" });
     s.args += devs;
     s.describe = QString("创建 RAID0 %1（%2 个成员，条带 %3 KiB）"
                          "—— 会抹掉这些分区上的数据")
@@ -431,24 +723,6 @@ NasController::planMdadmCreate(const Nas::Plan &plan, const QString &arrayName) 
     //
     // RAID0 重启后不自动组装反而是安全的：阵列不会带着半套成员悄悄上线。
     return steps;
-}
-
-// ── mergerfs 路线（RAID0 那格现在用它）────────────────────────
-//
-// 自研 RAID0 已经整条撤掉（nasrs 里的 serve/raid.rs/nbd.rs 一起删），原因写在
-// README 里：导出层从来没有实现，`serve` 算完布局就退出码 3。mergerfs 是第三方
-// 现成的东西，全程普通用户权限，不建大文件、不碰分区、不抹数据。
-//
-// 它**不是 RAID0**，这里不写一条"RAID0 挂载"的命令来骗人：一个文件整个落在一个
-// 分区上，没有条带，也没有冗余。所以文案写 mergerfs，容量账是各分区空闲之和。
-// 提权前缀：已经是 root 就不套 pkexec。
-// 这一条不是优化，是"别让日志里出现一句谁也看不懂的话"：部署环境里 start.sh 就是
-// 以 root 跑本程序的，而容器里没有 polkit 的会话总线 —— 实测 pkexec 在里面直接回
-// "Refusing to render service to dead parents"（退出码 127）。root 只需要直接跑，
-// 授权对话框是给非 root 的桌面会话用的，那才是 pkexec 存在的原因。
-static QStringList privPrefix()
-{
-    return (geteuid() == 0) ? QStringList{} : QStringList{ QStringLiteral("pkexec") };
 }
 
 // SELinux 现在是不是 Enforcing：/sys/fs/selinux/enforce 里 "1" 是，"0" 是
@@ -481,6 +755,22 @@ static bool isMergerfsMountPoint(const QString &path)
     return false;
 }
 
+// 挂载那一条命令（建目录 + 挂载 + 写元数据，一次授权）。③ 挂载与「重新挂载」共用，
+// 定义在下面（紧挨着 planMergerfsMount）；这里先声明，两条入口都能看见同一份拼装。
+static QVector<NasController::Step>
+mergerfsMountSteps(const QStringList &sources, const QString &mountPoint,
+                   const QString &policyOption);
+
+// ── mergerfs 路线（RAID0 那格现在用它）────────────────────────
+//
+// 自研 RAID0 已经整条撤掉（nasrs 里的 serve/raid.rs/nbd.rs 一起删），原因写在
+// README 里：导出层从来没有实现，`serve` 算完布局就退出码 3。mergerfs 是第三方
+// 现成的东西，全程普通用户权限，不建大文件、不碰分区、不抹数据。
+//
+// 它**不是 RAID0**，这里不写一条"RAID0 挂载"的命令来骗人：一个文件整个落在一个
+// 分区上，没有条带，也没有冗余。所以文案写 mergerfs，容量账是各分区空闲之和。
+
+
 QVector<NasController::Step>
 NasController::planMergerfsCreate(const Nas::Plan &plan, const QString &mountPoint) const
 {
@@ -498,20 +788,17 @@ NasController::planMergerfsCreate(const Nas::Plan &plan, const QString &mountPoi
     }
     if (!Nas::mergerSourcesConflict(srcs).isEmpty()) return steps;
 
-    // ① 只建目录，不挂任何东西：可撤销，也不遮任何内容。
+    // ① 只建目录，不挂任何东西：可撤销，也不遮任何内容。mergerfs 的这条路是
+    // 「创建并挂载」（③）一条命令做完两件事、只弹一次授权，所以这一条不是界面
+    // 上的一个动作，而是③ 复用的校验 + 建目录那一步 —— 单独成一条是为了让 ③
+    // 不必把挂载点/ source 那套规则再写一遍（重挂走的是另一套挂载点校验，见
+    // planMergerfsRemount）。
     // 用 install -d 而不是 mkdir：一并把权限定下来，且目录已存在时不报错
     // （重复创建是正常操作）。
-    const QStringList pre = privPrefix();
+    const QStringList priv = privPrefix();
     Step mkd;
-    mkd.program = pre.isEmpty() ? QStringLiteral("install") : QStringLiteral("pkexec");
-    // pkexec 的写法是 `pkexec <程序> <参数…>`，直接跑的写法是 `<程序> <参数…>` ——
-    // 两种都把程序名放在 program 里，所以只有 pkexec 才需要把目标程序再当一次参数。
-    // 早先这里无条件把 "install" 塞进 args：root 下变成 `install install -d …`，
-    // 把 install 自己的子命令位置占了，创建挂载目录直接失败。
-    QStringList mkArgs = pre;
-    if (!pre.isEmpty()) mkArgs << "install";
-    mkArgs << "-d" << "-m" << "0755" << mountPoint;
-    mkd.args = mkArgs;
+    mkd.program = privProgram(priv, "install");
+    mkd.args = privArgs(priv, "install", { "-d", "-m", "0755", mountPoint });
     mkd.describe = QString("创建挂载目录 %1（mergerfs 的挂载点）").arg(mountPoint);
     mkd.destructive = false;
     steps.append(mkd);
@@ -523,14 +810,43 @@ QVector<NasController::Step>
 NasController::planMergerfsMount(const Nas::Plan &plan, const QString &mountPoint) const
 {
     QVector<Step> steps;
+    // 建目录那一步的全部校验（挂载点合法、source 合法、成员数够）都在
+    // planMergerfsCreate 里，这里复用同一份，不各写一遍。
     const auto pre = planMergerfsCreate(plan, mountPoint);
-    if (pre.isEmpty()) return steps;   // 同一套校验，不各写一遍
-
-    const QString bin = mergerfsBinaryPath();
-    if (bin.isEmpty()) return steps;
+    if (pre.isEmpty()) return steps;
 
     QStringList srcs;
     for (const Nas::Member &m : plan.members) srcs << m.filePath;
+
+    // 挂载那一条（建目录 + 挂载 + 写元数据，合成一次授权）与「重新挂载」共用
+    // mergerfsMountSteps，两条只差参数从哪儿来。
+    const auto mount = mergerfsMountSteps(srcs, mountPoint,
+                                          Nas::mergerPolicyOption(plan.mergerPolicy));
+    if (mount.isEmpty()) return steps;
+    return pre + mount;
+}
+
+// mergerfs 挂载那一条命令：**建目录 + 挂载 + 把卷的定义写进各 source** 合成一条
+// 提权脚本（经一次 sudo）。③「创建并挂载」与「重新挂载」共用它 —— 两条唯一的
+// 差别是参数从哪儿来（界面那三样 / 记录里那三样），命令形状、转义、写元数据必须
+// 一模一样，不然同一台机器上两条路写出来的 sidecar 就不是同一份东西。
+//
+// 合成**一条**的理由：提权按**调用**算，分两条就是两次密码框（sudo 的时间戳缓存
+// 按调用与终端算，程序喂密码这条路每次都是一次新调用，缓存不上）。合成一条把两次
+// 授权压成一次，界面也只问一次密码（密码由 NasPage::askSudoPassword 问，整批共用，
+// 见 NasController::setSudoPassword）。
+//
+// sources / mountPoint / policyOption 由调用方校验过再传进来：③ 走
+// validateMountPoint + validateMergerSource（①那一格只收 /mnt 直接子目录），重挂走
+// validateRecordedMountPoint + validateMergerSource（记录里的挂载点是别人挂的形状时
+// 装不进①那一格）。校验不写在这一层，是为了不让两条路共用一套挂载点规则 —— ①那一格
+// 那条套在重挂上，正好把"挂回原处"这条唯一的路挡死（见 nasmodel.cpp 那两条注释）。
+static QVector<NasController::Step>
+mergerfsMountSteps(const QStringList &sources, const QString &mountPoint,
+                   const QString &policyOption)
+{
+    const QString bin = NasController::mergerfsBinaryPath();
+    if (bin.isEmpty()) return {};
 
     const QStringList priv = privPrefix();
 
@@ -542,32 +858,83 @@ NasController::planMergerfsMount(const Nas::Plan &plan, const QString &mountPoin
         return QLatin1Char('\'') + q + QLatin1Char('\'');
     };
 
-    // 建目录 + 挂载合成**一条** root 命令，经一次 pkexec：只弹一个授权对话框。
-    // 分两条时 lxpolkit 这类最小 agent 不复用 polkit 的 5 分钟授权时间戳，第二次
-    // pkexec 会再弹一次 —— 用户看到"同时两个框"。合成一条就把两次授权压成一次。
-    // 参数列表里 mergerfsArgs 已逐个转义，join 前先把每个 token 单引号包起来。
+    // 参数由 mergerfsArgsForOption 逐条生成，join 前先把每个 token 单引号包起来。
     QStringList merged;
-    for (const QString &a : Nas::mergerfsArgs(srcs, mountPoint, plan.mergerPolicy))
+    for (const QString &a : Nas::mergerfsArgsForOption(sources, mountPoint, policyOption))
         merged << shq(a);
 
-    const QString scriptSafe = QStringLiteral("install -d -m 0755 %1 && %2 %3")
-                                   .arg(shq(mountPoint), shq(bin), merged.join(QStringLiteral(" ")));
+    // 挂载成功后把卷的定义写进**每个 source 目录**（sidecar）。程序挂载走 sudo，
+    // 不写 fstab：重启后 fuse 没起来，挂载表、xattr、fstab 三样判据全无从读，卷的
+    // 定义在那一刻不存在于任何地方。写在这里的这份卸载、重启都还在，普通用户读得到
+    // （见 Nas::mergerMetaFileName 的注释）。写到 source 目录而不是挂载点根：挂载
+    // 期间写进 pool 根的内容会按创建策略落到某一支 source，位置不固定；直接写 source
+    // 目录是确定的，卸载后也看得见。重挂这一条照旧要写：重挂用的就是这份记录，挂完
+    // 把成员与策略照实刷新，下一轮重启认出来的就是此刻这套真实的状态。
+    const QString meta = Nas::mergerMetaText(sources, mountPoint, policyOption);
+    QString metaWrites;
+    for (const QString &s : sources)
+        metaWrites += QStringLiteral(" && printf %s %1 > %2")
+                          .arg(shq(meta),
+                                shq(QDir(s).filePath(Nas::mergerMetaFileName())));
 
-    Step mt;
-    mt.program = priv.isEmpty() ? QStringLiteral("bash") : QStringLiteral("pkexec");
-    QStringList mtArgs = priv;
-    if (!priv.isEmpty()) mtArgs << QStringLiteral("bash");
-    mtArgs << QStringLiteral("-c") << scriptSafe;
-    mt.args = mtArgs;
-    mt.describe = QString("mergerfs：把 %1 个分区并成 %2（策略 %3，可用 = 各分区空闲之和）")
-                      .arg(int(srcs.size())).arg(mountPoint).arg(Nas::mergerPolicyLabel(plan.mergerPolicy));
+    const QString scriptSafe = QStringLiteral("install -d -m 0755 %1 && %2 %3%4")
+                                   .arg(shq(mountPoint), shq(bin),
+                                        merged.join(QStringLiteral(" ")), metaWrites);
+
+    NasController::Step mt;
+    mt.program = privProgram(priv, "bash");
+    mt.args = privArgs(priv, "bash", { QStringLiteral("-c"), scriptSafe });
+    mt.describe = QString("mergerfs：把 %1 个分区并成 %2（策略 %3，可用 = 各分区空闲之和），"
+                          "并把卷的定义写进各分区的 %4")
+                      .arg(int(sources.size())).arg(mountPoint)
+                      .arg(Nas::mergerPolicyLabelForOption(policyOption),
+                             Nas::mergerMetaFileName());
     // 不标 destructive：挂载可撤销（卸载即恢复），目录原有内容只是暂时被盖住。
     // 破坏性标记会触发「手输卷名二次核对」这道闸，对 mergerfs 这种可撤销操作
     // 是把人问懵的多余一步，所以这里只留「看命令 + Yes/No」这一道确认。
     mt.destructive = false;
-    steps.append(mt);
+    return { mt };
+}
 
-    return steps;
+// 重挂：照记录挂 —— 挂载点、成员、策略三样全取自记录，界面那三样（①那一格填的
+// 目录、②选的那条策略、面板上此刻选中的分区）一律不参与。①那一格只收 /mnt 的
+// 直接子目录，记录里的挂载点是别人挂的形状（/data/merged）时装不进来，这一条是
+// 那种形状唯一能挂回原处的路。策略照记录的理由见 Nas::mergerfsArgsForOption。
+QVector<NasController::Step>
+NasController::planMergerfsRemount(const Nas::ExistingArray &rec) const
+{
+    QVector<Step> steps;
+    if (rec.engine != Nas::Engine::MergerFs) return steps;
+    // 挂着的卷没有"重挂"这回事：mergerfs 技术上能把同一批 source 再挂一处，那等于
+    // 同一份数据两个入口。界面上这一条也禁着（NasPage::remountBlock），这里再守
+    // 一道 —— 与 onMountFsClicked 里那一条同一立场：探针或别的入口直接调它，说
+    // 同一句话。
+    if (rec.mounted) return steps;
+
+    const QString mp = QDir::cleanPath(rec.name);
+    if (!Nas::validateRecordedMountPoint(mp).isEmpty()) return steps;
+
+    QStringList srcs;
+    for (const QString &s : rec.members) {
+        const QString p = QDir::cleanPath(s);
+        if (!Nas::validateMergerSource(p).isEmpty()) return steps;
+        srcs << p;
+    }
+    if (srcs.size() < Nas::kMergerMinMembers) return steps;
+    if (!Nas::mergerSourcesConflict(srcs).isEmpty()) return steps;
+
+    // 挂载点落在任何 source 里面（含正好等于一支 source）不能挂：mergerfs 会把刚
+    // 挂出来的那一支读进 srcmounts，union 自己套自己，读一次目录就递归爆开。
+    for (const QString &s : srcs)
+        if (mp == s || mp.startsWith(s + "/")) return steps;
+
+    // 策略照记录。记录里没写策略时给 mergerfs 的默认（mfs）；形状不对（别人手写的
+    // 怪值）不挂也不猜：把一条 ep 的重挂改成 mfs，等于改掉"当初新文件落哪"，用户
+    // 看到的现象是"重挂完写入行为变了"。
+    const QString pol = Nas::safeMergerPolicyOption(rec.policyOption);
+    if (pol.isEmpty()) return steps;
+
+    return mergerfsMountSteps(srcs, mp, pol);
 }
 
 // ── iSCSI 导出（两条路线共用）───────────────────────────────
@@ -613,10 +980,11 @@ NasController::planIscsiExport(const QString &backingPath, const QString &iqn,
     const char *whys[] = { "LIO 核心",
                            "IBLOCK 插件（/backstores/block，导出块设备用）",
                            "iSCSI 目标插件" };
+    const QStringList priv = privPrefix();
     for (int i = 0; i < 3; ++i) {
         Step m;
-        m.program = "pkexec";
-        m.args = { "modprobe", mods[i] };
+        m.program = privProgram(priv, "modprobe");
+        m.args = privArgs(priv, "modprobe", { mods[i] });
         m.describe = QString("加载 %1 —— %2").arg(mods[i], whys[i]);
         m.destructive = false;
         steps.append(m);
@@ -625,11 +993,12 @@ NasController::planIscsiExport(const QString &backingPath, const QString &iqn,
     // 2) 持久化模块加载：否则重启后 targetctl restore 会因为
     //    插件不在而失败，而失败发生在开机早期，界面上看不到。
     Step modconf;
-    modconf.program = "pkexec";
-    modconf.args = { "tee", "/etc/modules-load.d/server-toolbox-iscsi.conf" };
+    modconf.program = privProgram(priv, "tee");
+    modconf.args = privArgs(priv, "tee",
+                            { "/etc/modules-load.d/server-toolbox-iscsi.conf" });
     // 内容通过 describe 说明，实际由调用方以 heredoc 方式提供；
     // 这里不用 shell 重定向（拼字符串 = 注入口），改由 tee 读 stdin。
-    // 早先这里**没有** stdinLines：`pkexec tee <path>` 读的是应用的 stdin，
+    // 早先这里**没有** stdinLines：`sudo tee <path>` 读的是程序自己的 stdin，
     // 而 QProcess 只在 stdinLines 非空时才关闭写端 —— tee 就一直等输入，
     // 界面卡在这一步。现在把内容写明白（三行模块名），heredoc 交付后关闭。
     modconf.stdinLines = { "target_core_mod", "target_core_iblock", "iscsi_target_mod" };
@@ -666,10 +1035,9 @@ NasController::planIscsiExport(const QString &backingPath, const QString &iqn,
     // 不 saveconfig：见上。重启后由 target.service 恢复的前提是
     // 用户显式保存过，页面另有"保存配置"入口。
     Step tc;
-    tc.program = "pkexec";
-    tc.args = QStringList() << "targetcli" << "auto_save_on_exit=false";
+    tc.program = privProgram(priv, "targetcli");
     // 命令经 stdin 传入而非拼进 shell：见 run() 里对 stdin 的处理
-    tc.args << "-";
+    tc.args = privArgs(priv, "targetcli", { "auto_save_on_exit=false", "-" });
     tc.describe = QString("用 targetcli 导出 %1 为 %2%3")
                       .arg(backingPath, iqn,
                            portalIp.isEmpty() ? "（监听 0.0.0.0，全网可连）"
@@ -702,9 +1070,10 @@ NasController::planIscsiTeardown(const QString &iqn, const QString &backingPath)
     QStringList cmds;
     cmds << QString("/iscsi delete %1").arg(iqn);
     cmds << QString("/backstores/block delete %1").arg(baName);
+    const QStringList priv = privPrefix();
     Step tc;
-    tc.program = "pkexec";
-    tc.args = QStringList() << "targetcli" << "auto_save_on_exit=false" << "-";
+    tc.program = privProgram(priv, "targetcli");
+    tc.args = privArgs(priv, "targetcli", { "auto_save_on_exit=false", "-" });
     tc.describe = QString("撤销 %1 的导出（先删 target 再删 backstore）").arg(iqn);
     tc.destructive = false;
     tc.stdinLines = cmds;
@@ -714,8 +1083,8 @@ NasController::planIscsiTeardown(const QString &iqn, const QString &backingPath)
     // 否则 EBUSY。顺序由 steps 保证。
     if (backingPath.startsWith("/dev/loop")) {
         Step l;
-        l.program = "pkexec";
-        l.args = { "losetup", "-d", backingPath };
+        l.program = privProgram(priv, "losetup");
+        l.args = privArgs(priv, "losetup", { "-d", backingPath });
         l.describe = QString("释放回环设备 %1").arg(backingPath);
         l.destructive = false;
         steps.append(l);
@@ -768,15 +1137,17 @@ NasController::bundlePrivSteps(const QVector<Step> &steps, const QString &descri
     // 就在那一行被截断 —— 宁可整条链不生成，也不要写出一份被腰斩的 smb.conf。
     static const QString kDelim = QStringLiteral("SERVER-TOOLBOX-EOF");
 
+    const QStringList priv = privPrefix();
     QString script = QStringLiteral("set -e\n");
     QVector<Step::Sub> subs;
     for (const Step &s : steps) {
-        // 脚本已经以 root 跑，pkexec 前缀在这里要去掉
-        const QString progName = (s.program == QLatin1String("pkexec"))
-                                     ? s.args.value(0) : s.program;
-        const QStringList rest = (s.program == QLatin1String("pkexec"))
-                                     ? s.args.mid(1) : s.args;
-        if (progName.isEmpty()) return {};   // pkexec 后没有命令：不生成半条脚本
+        // 脚本已经以 root 跑（外层那一次 sudo 提权），sudo 自己的参数在这里要去掉
+        // —— 脚本内每条命令不再各自提权，这一条就是"一次授权"的全部机制。
+        const QString progName = (s.program == QLatin1String("sudo"))
+                                     ? s.args.value(priv.size()) : s.program;
+        const QStringList rest = (s.program == QLatin1String("sudo"))
+                                     ? s.args.mid(priv.size() + 1) : s.args;
+        if (progName.isEmpty()) return {};   // sudo 后面没有命令：不生成半条脚本
         const QString progPath = resolvedProgram(progName);
 
         QStringList toks;
@@ -811,12 +1182,9 @@ NasController::bundlePrivSteps(const QVector<Step> &steps, const QString &descri
         subs.append(sub);
     }
 
-    const auto priv = privPrefix();
     Step out;
-    out.program = priv.isEmpty() ? QStringLiteral("bash") : QStringLiteral("pkexec");
-    out.args = priv;
-    if (!priv.isEmpty()) out.args << QStringLiteral("bash");
-    out.args << QStringLiteral("-c") << script;
+    out.program = privProgram(priv, "bash");
+    out.args = privArgs(priv, "bash", { QStringLiteral("-c"), script });
     out.describe = describe;
     out.subs = subs;
     // 子命令里有任何一条破坏性，整条链就按破坏性走强确认（闸在页面那边，
@@ -844,7 +1212,7 @@ NasController::bundlePrivRuns(const QVector<Step> &steps, const QString &title) 
         run.clear();
     };
     for (const Step &s : steps) {
-        if (s.program == QLatin1String("pkexec") || s.needsRoot) {
+        if (s.program == QLatin1String("sudo") || s.needsRoot) {
             run.append(s);
         } else {
             flush();
@@ -879,8 +1247,8 @@ NasController::planSmbExport(const QString &shareName,
 
     // 1) 建目录（drop-in 目录可能不存在）。非破坏。
     Step mkdir;
-    mkdir.program = "pkexec";
-    mkdir.args = { "install", "-d", "-m", "0755", smbFragmentDir() };
+    mkdir.program = privProgram(privPrefix(), "install");
+    mkdir.args = privArgs(privPrefix(), "install", { "-d", "-m", "0755", smbFragmentDir() });
     mkdir.describe = QString("创建 SMB 片段目录 %1").arg(smbFragmentDir());
     mkdir.destructive = false;
     steps.append(mkdir);
@@ -888,8 +1256,8 @@ NasController::planSmbExport(const QString &shareName,
     // 2) 写片段：用 tee 覆盖该 <name>.conf。只覆盖同名片段，不动主配置。
     //    对同名共享是"覆盖"——这就是重复导出的语义，UI 会提示。
     Step write;
-    write.program = "pkexec";
-    write.args = { "tee", confPath };
+    write.program = privProgram(privPrefix(), "tee");
+    write.args = privArgs(privPrefix(), "tee", { confPath });
     write.describe = QString("写入共享配置 %1（共享名 %2）").arg(confPath, shareName);
     write.stdinLines = { shareSection.trimmed() };   // 经 stdin 传入，不进 argv
     write.destructive = false;   // 覆盖的是我们自己的片段文件，非用户数据
@@ -906,8 +1274,8 @@ NasController::planSmbExport(const QString &shareName,
     const QString index = Nas::smbIndexContent(frags, &idxOk);
     if (!idxOk) return {};   // 有片段名不合规矩：不生成半条链
     Step widx;
-    widx.program = "pkexec";
-    widx.args = { "tee", smbIndexPath() };
+    widx.program = privProgram(privPrefix(), "tee");
+    widx.args = privArgs(privPrefix(), "tee", { smbIndexPath() });
     widx.describe = QString("重写片段索引 %1（%2 条 include，含本次的 %3）")
                         .arg(smbIndexPath()).arg(frags.size()).arg(confPath);
     widx.stdinLines = { index.trimmed() };   // 经 stdin 传入，不进 argv
@@ -922,15 +1290,15 @@ NasController::planSmbExport(const QString &shareName,
     if (!Nas::smbIncludePresent(mainText, smbIndexPath())) {
         if (mainText.isEmpty()) return {};   // 读不到主配置：不猜内容，不追加
         Step bak;
-        bak.program = "pkexec";
-        bak.args = { "cp", "-a", smbMainConf(), smbMainConf() + ".server-toolbox.bak" };
+        bak.program = privProgram(privPrefix(), "cp");
+        bak.args = privArgs(privPrefix(), "cp", { "-a", smbMainConf(), smbMainConf() + ".server-toolbox.bak" });
         bak.describe = QString("备份主配置到 %1.server-toolbox.bak").arg(smbMainConf());
         bak.destructive = false;   // 只写一个备份文件，原文件不动
         steps.append(bak);
 
         Step mod;
-        mod.program = "pkexec";
-        mod.args = { "tee", smbMainConf() };
+        mod.program = privProgram(privPrefix(), "tee");
+        mod.args = privArgs(privPrefix(), "tee", { smbMainConf() });
         mod.describe = QString("把 include = %1 加进主 smb.conf 的 [global] 段"
                                "（其余内容照原样重写）").arg(smbIndexPath());
         mod.stdinLines = { Nas::insertSmbInclude(mainText, smbIndexPath()).trimmed() };
@@ -943,8 +1311,8 @@ NasController::planSmbExport(const QString &shareName,
     // 5) testparm 离线校验：内容不合法就别 reload，免得把整个 Samba 配崩。
     //    顺序要紧：include 行加好了、索引也重写了，这里才测得到新片段。
     Step check;
-    check.program = "pkexec";
-    check.args = { "testparm", "-s", smbMainConf() };
+    check.program = privProgram(privPrefix(), "testparm");
+    check.args = privArgs(privPrefix(), "testparm", { "-s", smbMainConf() });
     check.describe = "testparm 校验 smb.conf（片段有语法错误会在这里暴露）";
     check.destructive = false;
     steps.append(check);
@@ -1018,8 +1386,8 @@ NasController::planSmbExport(const QString &shareName,
         static const QRegularExpression userRe("^[A-Za-z_][A-Za-z0-9_.-]{0,31}$");
         if (userRe.match(shareUser).hasMatch()) {
             Step who;
-            who.program = "pkexec";
-            who.args = { "pdbedit", "-L" };
+            who.program = privProgram(privPrefix(), "pdbedit");
+            who.args = privArgs(privPrefix(), "pdbedit", { "-L" });
             who.describe = QString("查映射用户 %1 在 Samba 本地密码库里有没有账号（只读，不影响导出）")
                                .arg(shareUser);
             who.optional = true;
@@ -1039,8 +1407,8 @@ NasController::planSmbRemove(const QString &shareName) const
 
     // 删片段前先看它在不在（不存在就别 rm，避免误导性的报错）
     Step del;
-    del.program = "pkexec";
-    del.args = { "rm", "-f", confPath };
+    del.program = privProgram(privPrefix(), "rm");
+    del.args = privArgs(privPrefix(), "rm", { "-f", confPath });
     del.describe = QString("删除共享配置片段 %1（撤销共享 %2）").arg(confPath, shareName);
     del.destructive = true;   // 删除配置文件，虽可恢复，仍标记为破坏性以走强确认
     steps.append(del);
@@ -1058,8 +1426,8 @@ NasController::planSmbRemove(const QString &shareName) const
     // 空索引是**正常结果**（撤销最后一个共享）。探针实测：把"正文为空"当失败
     // 判据时，撤销最后一个共享生成 0 步，点了撤销什么也不做，共享留在局域网里。
     Step widx;
-    widx.program = "pkexec";
-    widx.args = { "tee", smbIndexPath() };
+    widx.program = privProgram(privPrefix(), "tee");
+    widx.args = privArgs(privPrefix(), "tee", { smbIndexPath() });
     widx.describe = frags.isEmpty()
         ? QString("清空片段索引 %1（目录里已无共享）").arg(smbIndexPath())
         : QString("重写片段索引 %1（%2 条 include）").arg(smbIndexPath()).arg(frags.size());
@@ -1095,8 +1463,8 @@ NasController::planSambaPassword(const QString &user, const QString &password) c
         return {};
 
     Step s;
-    s.program = "pkexec";
-    s.args = { "smbpasswd", "-s", "-a", user };
+    s.program = privProgram(privPrefix(), "smbpasswd");
+    s.args = privArgs(privPrefix(), "smbpasswd", { "-s", "-a", user });
     s.describe = QString("给 %1 设 Samba 密码（局域网连接共享时输入它）").arg(user);
     s.destructive = false;   // 改的是 Samba 密码库里的一个账号，不碰文件
     s.stdinLines = { password, password };   // 只走 stdin，不进 argv / 日志
@@ -1136,8 +1504,8 @@ QVector<NasController::Step> NasController::planStop(const QString &deviceOrVolu
     QVector<Step> steps;
     if (!safeDevicePath(deviceOrVolume)) return steps;
     Step s;
-    s.program = "pkexec";
-    s.args = { "mdadm", "--stop", deviceOrVolume };
+    s.program = privProgram(privPrefix(), "mdadm");
+    s.args = privArgs(privPrefix(), "mdadm", { "--stop", deviceOrVolume });
     s.describe = QString("停止阵列 %1（未卸载的文件系统会先失败，这是对的）")
                     .arg(deviceOrVolume);
     s.destructive = false;
@@ -1226,14 +1594,21 @@ void NasController::pumpQueue()
     // 用绝对路径启动：桌面会话的 PATH 常缺 /usr/sbin（见 findTool 注释）
     m_process->start(resolvedProgram(s.program), s.args);
 
-    // targetcli 一类"从 stdin 读命令"的工具：写完必须关闭写端，
-    // 否则它一直等输入，进程永不退出 —— 表现为界面卡死在"步骤 N"。
-    if (!s.stdinLines.isEmpty()) {
-        QByteArray in;
-        for (const QString &line : s.stdinLines) {
-            in += line.toUtf8();
-            in += '\n';
-        }
+    // stdin 的两样东西按顺序喂，顺序不能换：
+    //   ① sudo -S 的密码（这一批一次弹框问来的，见 setSudoPassword）；
+    //   ② 这一步要交给子命令的输入（targetcli 一类"从 stdin 读命令"的工具）。
+    // sudo 把 stdin 转交给子命令（`sudo -S targetcli -` 那一条），密码必须先进 sudo
+    // 的嘴，子命令才拿得到剩下的行。写完关闭写端：不关，targetcli 就一直等输入，
+    // 进程永不退出 —— 表现为界面卡死在"步骤 N"（早先这里就是只写不关）。
+    // 空密码 = 免密机器（sudo -n 那档）：不喂也不关，让 sudo 自己判定，程序不猜。
+    QByteArray in;
+    if (s.program == QLatin1String("sudo") && !m_sudoPassword.isEmpty())
+        in += m_sudoPassword.toUtf8() + '\n';
+    for (const QString &line : s.stdinLines) {
+        in += line.toUtf8();
+        in += '\n';
+    }
+    if (!in.isEmpty()) {
         m_process->write(in);
         m_process->closeWriteChannel();
     }
@@ -1250,9 +1625,10 @@ NasController::planRaidfsUnmount(const QString &mountPoint) const
     // 对没挂载的目录跑 umount 只是报错，但对挂着的别的文件系统跑
     // umount 会把别人正在用的东西卸掉。umount 对未挂载目标会失败，
     // 所以这一步本身就是那道检查，失败即停。
+    const QStringList priv = privPrefix();
     Step um;
-    um.program = "pkexec";
-    um.args = { "umount", mountPoint };
+    um.program = privProgram(priv, "umount");
+    um.args = privArgs(priv, "umount", { mountPoint });
     um.describe = QString("卸载 %1").arg(mountPoint);
     // 卸载会把卷上未落盘的写丢掉，且若有进程正在读这里的文件会失败，
     // 属于会影响别人的操作，走确认。
@@ -1308,11 +1684,12 @@ NasController::planMirrorCreate(const Nas::Plan &plan, bool autoSync) const
         // 合并卷根目录本来就是挂载点、也已经是那个属主：不去 chmod/chown 它。
         if (wholeMerge && i == 0) continue;
         Step s;
-        s.program = "pkexec";
+        s.program = privProgram(privPrefix(), "install");
         // -o/-g 给当前用户：挂载点十有八九是 root:root 0755，
         // 建出来的目录若还是 root 所有，后面 nasrs（普通用户）一个文件都写不进去，
         // 而它报的是 EACCES，看不出根因在目录属主上。
-        s.args = { "install", "-d", "-m", "0775", "-o", uid, "-g", gid, dirs.at(i) };
+        s.args = privArgs(privPrefix(), "install",
+                          { "-d", "-m", "0775", "-o", uid, "-g", gid, dirs.at(i) });
         s.describe = QString::fromUtf8("%1 建副本目录 %2（属主给当前用户，后续同步不再要 root）")
                         .arg(i == 0 ? "主网" : "副本", dirs.at(i));
         // install -d 对已存在的目录是幂等的，也不碰里面已有的文件 → 非破坏
@@ -1320,9 +1697,15 @@ NasController::planMirrorCreate(const Nas::Plan &plan, bool autoSync) const
         steps.append(s);
     }
 
+    // 常驻服务：界面只做控制面，同步交给 systemd 监督的 nasrs --watch。
+    // 排在 install 之后（目录得先有），并和 install 连续 —— 提权合成一次。
+    const auto svc = planMirrorService(plan);
+    steps += svc;
+
     // 建完目录顺手登记元数据（不拷贝）：这样界面立刻能画彩线、重开时能自动回填
-    // 主/副与定时，不必先跑一轮 --once。nasrs 写 sidecar 是普通用户权限（目录已
-    // 属当前用户），排在 install 之后，install 失败时它会在 nasrs 的目录校验里退非 0。
+    // 主/副，不必先跑一轮。nasrs 写 sidecar 是普通用户权限（目录已属当前用户），
+    // 排在最后：服务若先跑了一轮，它也会写 sidecar（--preserve 会 chown 回目录属主），
+    // 这一条把它覆盖成同一份内容。
     const QString bin = nasrsBinaryPath();
     if (!bin.isEmpty()) {
         Step w;
@@ -1335,9 +1718,79 @@ NasController::planMirrorCreate(const Nas::Plan &plan, bool autoSync) const
         w.destructive = false;
         steps.append(w);
     }
-    // 两条 install 合成一次授权；nasrs 那条留在脚本外（普通用户跑，sidecar
-    // 才归当前用户 —— install 带 -o/-g 就是为了这个）。见 bundlePrivRuns 注释。
+    // install + 服务三步合成一次授权；nasrs 那条留在脚本外（普通用户跑，
+    // sidecar 才归当前用户 —— install 带 -o/-g 就是为了这个）。见 bundlePrivRuns 注释。
     return bundlePrivRuns(steps, QString("创建镜像卷 %1").arg(plan.volumeName));
+}
+
+// 常驻服务要执行引擎，但 SELinux 的 init_t 不允许执行用户家目录里的
+// user_home_t 二进制（实测 avc: denied { execute } ... user_home_t），
+// 而 AppImage 的 /tmp/.mount_* 又会在程序退出后消失。所以统一安装一份到
+// /usr/local/bin/nasrs（那目录是 bin_t，程序退出后仍在），单元指向它。
+static QString mirrorServiceBinary()
+{
+    return QStringLiteral("/usr/local/bin/nasrs");
+}
+
+QVector<NasController::Step>
+NasController::planMirrorService(const Nas::Plan &plan) const
+{
+    QVector<Step> steps;
+    const QString src = nasrsBinaryPath();
+    const QString bin = mirrorServiceBinary();
+    if (src.isEmpty()) return steps;   // 引擎都找不到：服务无从谈起（沿用建目录那条的语义）
+    if (plan.members.size() != Nas::kMirrorMembers) return steps;
+    const QString primaryDir = plan.members.at(0).filePath;
+    const QString secondaryDir = plan.members.at(1).filePath;
+    const QString unit = Nas::mirrorUnitName(plan.volumeName);
+    const QString unitPath = Nas::mirrorUnitPath(plan.volumeName);
+    const QString text = Nas::mirrorUnitText(plan.volumeName, primaryDir, secondaryDir, bin, 300);
+    if (unit.isEmpty() || unitPath.isEmpty() || text.isEmpty()) return steps;
+
+    if (src != bin) {
+        Step cp;
+        cp.program = privProgram(privPrefix(), "install");
+        cp.args = privArgs(privPrefix(), "install", { "-m", "0755", "-o", "root", "-g", "root", src, bin });
+        cp.describe = QString::fromUtf8(
+                             "把 nasrs 引擎装到 %1（常驻服务要用稳定、可被 systemd 执行的路径）")
+                             .arg(bin);
+        cp.destructive = false;
+        steps.append(cp);
+    }
+
+    Step wr;
+    wr.program = privProgram(privPrefix(), "tee");
+    wr.args = privArgs(privPrefix(), "tee", { unitPath });
+    wr.stdinLines = QStringList{ text.trimmed() };   // 正文由程序写入，不进 argv
+    wr.describe = QString::fromUtf8("写常驻同步服务 %1（nasrs --watch，root 跑，--preserve 保留属主）")
+                      .arg(unitPath);
+    wr.destructive = false;
+    steps.append(wr);
+
+    Step reload;
+    reload.program = "systemctl";
+    reload.args = { "daemon-reload" };
+    reload.needsRoot = true;
+    reload.describe = "systemctl daemon-reload（让新单元生效）";
+    reload.destructive = false;
+    steps.append(reload);
+
+    Step en;
+    en.program = "systemctl";
+    en.args = { "enable", "--now", unit };
+    en.needsRoot = true;
+    en.describe = QString::fromUtf8("启用并启动 %1（开机自启，崩了自动拉起）").arg(unit);
+    en.destructive = false;
+    steps.append(en);
+
+    Step chk;
+    chk.program = "systemctl";
+    chk.args = { "is-active", unit };
+    chk.needsRoot = true;
+    chk.describe = QString::fromUtf8("确认 %1 真的起来了（没起来就报错，别显示“创建成功”）").arg(unit);
+    chk.destructive = false;
+    steps.append(chk);
+    return steps;
 }
 
 QVector<NasController::Step>
@@ -1345,30 +1798,101 @@ NasController::planMirrorSync(const QString &primaryDir, const QString &secondar
                               bool deleteExtras, bool autoSync,
                               const QString &volumeName) const
 {
+    Q_UNUSED(autoSync);   // 定时同步现在由 systemd 服务负责，这个参数只为兼容旧调用点
     QVector<Step> steps;
     if (!Nas::validateMirrorDir(primaryDir).isEmpty()) return steps;
     if (!Nas::validateMirrorDir(secondaryDir).isEmpty()) return steps;
     if (primaryDir == secondaryDir) return steps;   // 自己拷自己：nasrs 也会拒，这里先挡
     const QString bin = nasrsBinaryPath();
     if (bin.isEmpty()) return steps;
+    const QString unit = Nas::mirrorUnitName(volumeName);
+    if (unit.isEmpty()) return steps;
 
-    Step s;
-    s.program = bin;                       // 没有 pkexec，见头部注释
-    s.args = { "mirror", "--primary", primaryDir,
-               "--secondary", secondaryDir, "--once" };
-    if (deleteExtras) s.args << "--delete-extras";
-    if (autoSync) s.args << "--auto-sync";   // 只写进元数据；定时是 Qt 的 QTimer，不是 nasrs
-    // 主副本不是 <卷名>.nas-mirror 形状（合并卷根目录）时必须给名字，
-    // 否则这一轮同步成功也不会更新 sidecar。
+    if (!deleteExtras) {
+        // 常驻服务是唯一的写入方。start 保证它在跑（已跑就是空操作），
+        // SIGUSR1 让它不等下一个 5 分钟、立刻醒一轮。
+        Step st;
+        st.program = "systemctl";
+        st.args = { "start", unit };
+        st.needsRoot = true;
+        st.describe = QString::fromUtf8("确保常驻同步服务 %1 在跑").arg(unit);
+        st.destructive = false;
+        steps.append(st);
+
+        Step wake;
+        wake.program = "systemctl";
+        wake.args = { "kill", "-s", "SIGUSR1", unit };
+        wake.needsRoot = true;
+        wake.describe = QString::fromUtf8("唤醒 %1，立刻同步一轮（不等下一个间隔）").arg(unit);
+        wake.destructive = false;
+        steps.append(wake);
+        return bundlePrivRuns(steps, QString("同步镜像卷 %1").arg(volumeName));
+    }
+
+    // 勾了删除：常驻服务永远只增不删（定时那条不许自动删文件），
+    // 所以这一轮必须「停服务 → 单跑一次 --delete-extras → 再起服务」，
+    // 保证同一时刻只有一个写入方。
+    Step stop;
+    stop.program = "systemctl";
+    stop.args = { "stop", unit };
+    stop.needsRoot = true;
+    stop.describe = QString::fromUtf8("先停常驻服务 %1（下面这一轮要删文件，不能两个写入方）").arg(unit);
+    stop.destructive = false;
+    steps.append(stop);
+
+    Step one;
+    one.program = bin;                       // 普通用户跑：删的也是用户自己的文件
+    one.args = { "mirror", "--primary", primaryDir,
+                 "--secondary", secondaryDir, "--once", "--delete-extras" };
     if (!volumeName.isEmpty() && safeVolumeName(volumeName))
-        s.args << "--volume" << volumeName;
-    s.describe = deleteExtras
-        ? QString::fromUtf8("同步到副本 %1，并删除副本上主网没有的文件").arg(secondaryDir)
-        : QString::fromUtf8("同步到副本 %1（只增不删）").arg(secondaryDir);
-    // 勾了删除就是破坏性操作：二次确认 + 手输卷名，和建阵列同一档。
-    s.destructive = deleteExtras;
-    steps.append(s);
-    return steps;
+        one.args << "--volume" << volumeName;
+    one.describe = QString::fromUtf8("同步到副本 %1，并删除副本上主网没有的文件").arg(secondaryDir);
+    one.destructive = true;                  // 二次确认 + 手输卷名
+    steps.append(one);
+
+    Step again;
+    again.program = "systemctl";
+    again.args = { "start", unit };
+    again.needsRoot = true;
+    again.describe = QString::fromUtf8("恢复常驻服务 %1").arg(unit);
+    again.destructive = false;
+    steps.append(again);
+    return bundlePrivRuns(steps, QString("同步镜像卷 %1（含删除）").arg(volumeName));
+}
+
+QVector<NasController::Step>
+NasController::planMirrorServiceRemove(const QString &volumeName) const
+{
+    QVector<Step> steps;
+    const QString unit = Nas::mirrorUnitName(volumeName);
+    const QString unitPath = Nas::mirrorUnitPath(volumeName);
+    if (unit.isEmpty() || unitPath.isEmpty()) return steps;
+
+    Step dis;
+    dis.program = "systemctl";
+    dis.args = { "disable", "--now", unit };
+    dis.needsRoot = true;
+    dis.optional = true;   // 本来就没启用/没在跑时不要因为它中断拆除
+    dis.describe = QString::fromUtf8("停用并停止常驻服务 %1").arg(unit);
+    dis.destructive = false;
+    steps.append(dis);
+
+    Step rm;
+    rm.program = "rm";
+    rm.args = { "-f", unitPath };
+    rm.needsRoot = true;
+    rm.describe = QString::fromUtf8("删掉单元文件 %1").arg(unitPath);
+    rm.destructive = false;
+    steps.append(rm);
+
+    Step reload;
+    reload.program = "systemctl";
+    reload.args = { "daemon-reload" };
+    reload.needsRoot = true;
+    reload.describe = "systemctl daemon-reload";
+    reload.destructive = false;
+    steps.append(reload);
+    return bundlePrivRuns(steps, QString("拆除镜像服务 %1").arg(volumeName));
 }
 
 NasController::MirrorStatus
@@ -1472,8 +1996,10 @@ QVector<NasController::Step> NasController::planInstallFuse() const
 {
     QVector<Step> steps;
     Step s;
-    s.program    = "pkexec";
-    s.args       = { "apt-get", "install", "-y", "fuse3" };
+    // 这一页的「一键安装」走的是 sudo + 程序自己的密码框（见 NasPage::onInstallAllDepsClicked）。
+    // 这一条提权步跟它保持同一套：混用两种提权，用户在一页里会遇到两种密码框（或一种没有）。
+    s.program    = privProgram(privPrefix(), "apt-get");
+    s.args       = privArgs(privPrefix(), "apt-get", { "install", "-y", "fuse3" });
     s.describe   = QString::fromUtf8("安装 fuse3（提供 fusermount3，挂载 FUSE 文件系统需要）");
     // destructive=true：apt 会改系统包状态，确认框要按"改动系统"的级别提示。
     s.destructive = true;
@@ -1606,4 +2132,224 @@ NasController::InstallPlan NasController::planInstallDeps(const Env &env) const
 
     p.script = lines.join(QLatin1Char('\n')) + QLatin1Char('\n');
     return p;
+}
+
+// ── Jellyfin 一键安装 ────────────────────────────────────────
+//
+// 为什么是官方 tarball 而不是包管理器 —— 这条是实测出来的，不是偏好：
+//   · openEuler 26.09 的源里没有 jellyfin（`dnf list --available 'jellyfin*'`
+//     直接 No matching Packages，本机 2026-12-05 实测），连 .NET 运行时都没有
+//     （`dnf list --available 'dotnet*'` 同样为空），"发行版包"这条路连依赖都凑不齐；
+//   · Jellyfin 官方的 RHEL/Fedora dnf 仓库**已经撤掉**：repo.jellyfin.org 的
+//     redhat 路径现在返回 410 Gone（实测）。Fedora 系改走 RPMFusion；
+//   · apt 家有官方仓库，那是用户自己加源之后才有，页顶按钮不能假设它存在。
+// tarball 是唯一各家都能落地的路径，且自带 .NET 运行时（88 MB 的 .xz，解出来
+// 2843 个文件，里面**没有** ffmpeg —— 所以 ffmpeg 必须一起装，见依赖表那条）。
+//
+// 版本钉死（12.4 + stable 路径），不用 latest-stable：钉版本才谈得上"装的确认框
+// 里写的那一个"。latest-stable 的 URL 里带版本号，上游一发新版这个字面量就 404，
+// 用户看到的是一次没有原因的下载失败。
+//
+// SELinux 那几步是实测出来的，不是装饰。本机 Enforcing 下服务直接 ABRT，根因写在
+// audit.log 里：/etc/jellyfin 与 /var/cache/jellyfin 的默认标签是 etc_t / var_t，
+// 服务进程在 init_t 域写不了它们；.NET 还会在 /tmp 建 clr-debug-pipe（tmp_t 的
+// fifo），init_t 也建不了 —— 所以单元里带 Environment=DOTNET_EnableDiagnostics=0。
+// 解法：三个可写目录打 init_var_lib_t（systemd 服务默认可写的那类），可执行目录
+// 打 bin_t，再 restorecon。
+NasController::InstallPlan NasController::planJellyfinInstall(const Env &env,
+                                                              const QString &mediaDir) const
+{
+    InstallPlan p;
+    p.pmName = QString::fromUtf8("Jellyfin 官方 tarball（版本钉死，自带 .NET 运行时）");
+
+    static const QString kVersion = QStringLiteral("12.4");
+    static const QString kUrl = QStringLiteral(
+        "https://repo.jellyfin.org/files/server/linux/stable/v12.4/amd64/jellyfin_12.4-amd64.tar.xz");
+    static const QString kTmp = QStringLiteral("/var/tmp/server-toolbox-jellyfin");
+
+    QStringList lines;
+    lines << QStringLiteral("set -e");
+
+    // 这条链自己的前提。缺了就在装之前停下，并说清"页顶那个按钮能装" ——
+    // 不要跑到 curl 那一步才报一个读者看不懂的退出码。
+    lines << QStringLiteral("command -v curl >/dev/null || { echo '缺 curl：用页顶的「一键安装依赖」装上，再点这个按钮'; exit 1; }");
+    lines << QStringLiteral("command -v xz   >/dev/null || { echo '缺 xz：同上（tarball 完整性校验要用）'; exit 1; }");
+
+    // ffmpeg：包名来自 Nas::nasDepSpecs 那张表，不在这里写死（与页顶按钮同源）。
+    const QStringList ffmpegPkgs = env.ffmpeg ? QStringList{}
+                             : Nas::packagesToInstall(env.pkg, { QStringLiteral("ffmpeg") });
+    if (env.ffmpeg)
+        p.rows << QString::fromUtf8("ffmpeg 已装（转码 / 缩略图 / 媒体探测），这一轮不动它");
+    else if (!ffmpegPkgs.isEmpty()) {
+        p.rows << QString("%1 → %2").arg(QString::fromUtf8("ffmpeg（转码 / 缩略图 / 媒体探测）"),
+                                          ffmpegPkgs.join(" "));
+        p.commands << (Nas::pkgManagerName(env.pkg) + " install -y " + ffmpegPkgs.join(" "));
+    } else {
+        p.blocked << QString::fromUtf8("ffmpeg（认不出包管理器，页顶按钮也帮不上，要自己装）");
+    }
+
+    p.rows << QString::fromUtf8("Jellyfin 服务器 %1（官方 tarball，自带 .NET 运行时）→ /usr/lib64/jellyfin").arg(kVersion);
+    p.rows << QString::fromUtf8("Jellyfin 网页客户端 → /usr/share/jellyfin-web（安装目录里留一个软链）");
+    p.rows << QString::fromUtf8("系统用户 jellyfin + 四个数据目录（/var/lib /var/cache /var/log /etc/jellyfin）");
+    p.rows << QString::fromUtf8("systemd 单元 jellyfin.service（enable = 开机自启）");
+    if (env.selinuxEnforcing)
+        p.rows << QString::fromUtf8("SELinux：三个可写目录打 init_var_lib_t、可执行目录打 bin_t，再 restorecon"
+                                    "（本机实测：不做这步服务起不来，直接 ABRT）");
+
+    // 1) 下载 + 完整性校验 + 解包。解出来的东西必须真在，后面才敢 mv ——
+    //    tarball 结构变了就在这一步停，不会写出半套安装。
+    lines << QStringLiteral("mkdir -p ") + kTmp;
+    lines << QStringLiteral("cd ") + kTmp;
+    lines << QStringLiteral("curl -fsSL -o jellyfin.tar.xz ") + kUrl;
+    lines << QStringLiteral("xz -t jellyfin.tar.xz");
+    lines << QStringLiteral("tar -xf jellyfin.tar.xz");
+    lines << QStringLiteral("test -x jellyfin/jellyfin || { echo 'tarball 里没有可执行文件 jellyfin/jellyfin（结构变了？）'; exit 1; }");
+    lines << QStringLiteral("test -d jellyfin/jellyfin-web || { echo 'tarball 里没有 jellyfin-web'; exit 1; }");
+
+    // 2) 落位。旧目录**改名留着**，不是删掉：这一条是"装"，不是"覆盖"，出问题时
+    //    得有一处能回退的东西（本机重装前也是这么处理的）。
+    lines << QStringLiteral("if [ -d /usr/lib64/jellyfin ]; then mv /usr/lib64/jellyfin \"/usr/lib64/jellyfin.bak.$(date +%Y%m%d)\"; fi");
+    lines << QStringLiteral("mv jellyfin /usr/lib64/jellyfin");
+    lines << QStringLiteral("if [ -d /usr/share/jellyfin-web ]; then mv /usr/share/jellyfin-web \"/usr/share/jellyfin-web.bak.$(date +%Y%m%d)\"; fi");
+    lines << QStringLiteral("mv /usr/lib64/jellyfin/jellyfin-web /usr/share/jellyfin-web");
+    lines << QStringLiteral("ln -sfn /usr/share/jellyfin-web /usr/lib64/jellyfin/jellyfin-web");
+    lines << QStringLiteral("chown -R root:root /usr/lib64/jellyfin /usr/share/jellyfin-web");
+    lines << QStringLiteral("chmod -R a+rX /usr/lib64/jellyfin /usr/share/jellyfin-web");
+    lines << QStringLiteral("chmod 755 /usr/lib64/jellyfin/jellyfin");
+
+    // 3) 用户与目录。-r 是系统用户（没有登录能力），可写目录 750：媒体数据是
+    //    用户的东西，不该让整机读得到。
+    lines << QStringLiteral("id -u jellyfin >/dev/null 2>&1 || useradd -r -s /sbin/nologin -d /var/lib/jellyfin -c 'Jellyfin Media Server' jellyfin");
+    lines << QStringLiteral("mkdir -p /var/lib/jellyfin /var/cache/jellyfin /var/log/jellyfin /etc/jellyfin");
+    lines << QStringLiteral("chown -R jellyfin:jellyfin /var/lib/jellyfin /var/cache/jellyfin /var/log/jellyfin /etc/jellyfin");
+    lines << QStringLiteral("chmod 750 /var/lib/jellyfin /etc/jellyfin");
+
+    // 媒体库目录：页面算出来的那个（jellyfinMediaPath），这里建出来并给 jellyfin。
+    // 白名单外的一律不进脚本（见 safeMediaPath）；被拒时页面上要说"这一条没生成"，
+    // 不能点下去没反应。目录是 750 jellyfin: 数据在用户自己的挂载点上，不该整机读得到。
+    const QString media = QDir::cleanPath(mediaDir);
+    if (safeMediaPath(media)) {
+        p.rows << QString::fromUtf8("媒体库目录 %1：建出来，属组 jellyfin（750）。"
+                                    "已存在的目录只建不删，不动它里面任何东西。").arg(media);
+        p.commands << QString::fromUtf8("建 %1（属组 jellyfin）").arg(media);
+        lines << QStringLiteral("mkdir -p ") + media;
+        lines << QStringLiteral("chown jellyfin:jellyfin ") + media + QStringLiteral(" && chmod 750 ") + media;
+    } else {
+        p.blocked << QString::fromUtf8("媒体库路径「%1」不在白名单（只收程序算出来的挂载点下的路径），"
+                                       "这一条没有生成").arg(mediaDir);
+    }
+
+    // 4) SELinux —— 只在 Enforcing 时做。semanage 不在时让 restorecon 继续跑，
+    //    最后那条 is-active 会诚实失败，不会留下"报告成功、服务起不来"这种假象。
+    if (env.selinuxEnforcing) {
+        lines << QStringLiteral("if command -v semanage >/dev/null; then");
+        lines << QStringLiteral("  for d in /etc/jellyfin /var/cache/jellyfin /var/log/jellyfin; do semanage fcontext -a -t init_var_lib_t \"$d(/.*)?\" || true; done");
+        lines << QStringLiteral("  semanage fcontext -a -t bin_t '/usr/lib64/jellyfin(/.*)?' || true");
+        lines << QStringLiteral("else echo '注意：没有 semanage（policycoreutils），SELinux 标签没改，服务可能起不来'; fi");
+        lines << QStringLiteral("restorecon -R /usr/lib64/jellyfin /usr/share/jellyfin-web /etc/jellyfin /var/cache/jellyfin /var/log/jellyfin || true");
+        if (safeMediaPath(media))
+            lines << QStringLiteral("restorecon -R ") + media + QStringLiteral(" || true");
+    }
+
+    // 5) 单元。正文每个 token 都是本文件的字面量，heredoc 的分隔符用引号包住 ——
+    //    正文里的 $ 与 ` 原样进文件，不做展开（与 bundlePrivSteps 同一手法）。
+    lines << QStringLiteral("cat > /etc/systemd/system/jellyfin.service <<'SERVER-TOOLBOX-EOF'");
+    lines << QStringLiteral("[Unit]");
+    lines << QStringLiteral("Description=Jellyfin Media Server");
+    lines << QStringLiteral("After=network.target");
+    lines << QStringLiteral("Documentation=https://jellyfin.org/docs/");
+    lines << QStringLiteral("[Service]");
+    lines << QStringLiteral("Type=simple");
+    lines << QStringLiteral("User=jellyfin");
+    lines << QStringLiteral("Group=jellyfin");
+    lines << QStringLiteral("ExecStart=/usr/lib64/jellyfin/jellyfin --cachedir /var/cache/jellyfin --configdir /etc/jellyfin --datadir /var/lib/jellyfin --logdir /var/log/jellyfin --webdir /usr/share/jellyfin-web");
+    lines << QStringLiteral("Environment=DOTNET_EnableDiagnostics=0");
+    lines << QStringLiteral("Restart=on-failure");
+    lines << QStringLiteral("RestartSec=5");
+    lines << QStringLiteral("LimitNOFILE=65536");
+    lines << QStringLiteral("[Install]");
+    lines << QStringLiteral("WantedBy=multi-user.target");
+    lines << QStringLiteral("SERVER-TOOLBOX-EOF");
+    p.commands << QString::fromUtf8("写 /etc/systemd/system/jellyfin.service（正文由程序生成，含 DOTNET_EnableDiagnostics=0）");
+
+    // 6) 装依赖、起服务、**验**。最后两条是这一格最要紧的：没有它们，"安装成功"
+    //    就只是退出码 0。curl 真打一次本机 8096，才算在服务而不是"进程起来了"。
+    if (!ffmpegPkgs.isEmpty())
+        lines << (Nas::pkgManagerName(env.pkg) + QStringLiteral(" install -y ") + ffmpegPkgs.join(" "));
+    lines << QStringLiteral("systemctl daemon-reload");
+    lines << QStringLiteral("systemctl enable jellyfin.service");
+    lines << QStringLiteral("systemctl start jellyfin.service");
+    lines << QStringLiteral("sleep 8");
+    lines << QStringLiteral("systemctl is-active --quiet jellyfin.service || { echo '服务起不来。看 journalctl -u jellyfin；SELinux Enforcing 时先看标签'; exit 1; }");
+    lines << QStringLiteral("curl -fsS -o /dev/null http://127.0.0.1:8096/ || { echo '8096 连不上（端口被占？防火墙挡了？）'; exit 1; }");
+    lines << QStringLiteral("echo \"12.4 $(date +%F)\" > /etc/server-toolbox-jellyfin.ver");
+    p.commands << QString::fromUtf8("daemon-reload → enable → start → is-active → curl 127.0.0.1:8096 验");
+
+    p.script = lines.join(QLatin1Char('\n')) + QLatin1Char('\n');
+    return p;
+}
+
+// 起停。verb 白名单：这条会进 root 脚本，verb 是脚本里唯一可变的那一位。
+QVector<NasController::Step>
+NasController::planJellyfinService(const QString &verb, const Env &env) const
+{
+    QVector<Step> steps;
+    if (verb != QLatin1String("start") && verb != QLatin1String("stop")) return steps;
+    if (env.jellyfinUnit.isEmpty()) return steps;   // 没有单元文件，起停没有对象
+
+    Step s;
+    s.program    = QStringLiteral("systemctl");
+    s.args       = { verb, env.jellyfinUnit + QStringLiteral(".service") };
+    s.needsRoot  = true;
+    s.destructive = false;
+    s.describe   = verb == QLatin1String("start")
+                 ? QString::fromUtf8("启动 Jellyfin（systemctl start jellyfin.service）")
+                 : QString::fromUtf8("停止 Jellyfin（systemctl stop jellyfin.service）");
+    steps << s;
+    return bundlePrivSteps(steps, verb == QLatin1String("start")
+                             ? QString::fromUtf8("启动 Jellyfin")
+                             : QString::fromUtf8("停止 Jellyfin"));
+}
+
+// jellyfin 用户能不能读到某个媒体目录。
+//
+// 为什么非要"以 jellyfin 的身份问内核"：本机上卷 3 的媒体文件是 660 cody cody。
+// jellyfin 是系统用户，不在 cody 组就读不到 —— 把属主和权限模式摆出来也推不出
+// 结论，因为 jellyfin 属于哪些组不是从模式能算的。界面上"看着能读"而 Jellyfin
+// 建库扫不出东西，是这一格最难查的那种坑。
+//
+// 路径先进白名单（safeMediaPath），所以它嵌进脚本里的双引号串是安全的：白名单
+// 里根本没有 " $ ` \ ; ( ) 这些能改写命令的字符。
+QVector<NasController::Step>
+NasController::planJellyfinReadCheck(const QString &path, const Env &env) const
+{
+    QVector<Step> steps;
+    if (!safeMediaPath(path)) return steps;
+    if (env.jellyfinBinary.isEmpty()) return steps;  // 没装 jellyfin，问谁读得到没有意义
+
+    const QString script = QStringLiteral("set -e\n")
+        // 目录还不存在时先说这件事：ls -ld 会失败、set -e 会把整条链打断，
+        // 界面收到的就是"检查没跑完"—— 而真相是"这一条路径还没建"（建它是
+        // 安装那一步的事）。这条必须能被区分出来，不能都算"没跑完"。
+        + QStringLiteral("if [ ! -d ") + path + QStringLiteral(" ]; then echo MISSING; exit 0; fi\n")
+        // 先把属主与权限摆出来：答"读不到"时，这一行就是读者要看的原因
+        + QStringLiteral("ls -ld ") + path + QStringLiteral("\n")
+        + QStringLiteral("su -s /bin/sh jellyfin -c \"test -r ") + path
+        + QStringLiteral(" && echo CANREAD || echo CANNOTREAD\"\n");
+
+    Step s;
+    s.program    = privProgram(privPrefix(), "bash");
+    s.args       = privArgs(privPrefix(), "bash",
+                            { QStringLiteral("-c"), script });
+    s.needsRoot  = true;
+    s.destructive = false;
+    s.describe   = QString::fromUtf8("以 jellyfin 自己的身份检查它能不能读 %1（只读，不改任何东西）").arg(path);
+    steps << s;
+    return bundlePrivSteps(steps,
+                           QString::fromUtf8("检查 jellyfin 能不能读 %1").arg(path));
+}
+
+QString NasController::jellyfinLocalUrl()
+{
+    return QString("http://127.0.0.1:%1").arg(int(jellyfinPort()));
 }
