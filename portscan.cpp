@@ -259,6 +259,13 @@ QVector<KnownPort> knownPorts()
           QString::fromUtf8("工具箱自己起的网页版：服务卡片 / 资源卡 / 端口速查表。"), true, "/", "http" },
         { 8093, QString::fromUtf8("bmc-ctl（门户同源代理）"),
           QString::fromUtf8("门户的 /bmc/* 落到这里，再转 ipmitool/racadm；不是给人看的网页。"), false, {}, "http" },
+        // Jellyfin 是这台机器上真在跑的媒体服务器（NAS 页「接外部媒体服务」那一格
+        // 装的就是它）。名字要能直接当卡片标题，所以写它到底干什么，不写"媒体服务"
+        // 这种读者还得去查的词。
+        { 8096, QString::fromUtf8("Jellyfin 媒体服务器"),
+          QString::fromUtf8("影视/音乐/照片的媒体库与串流端点。浏览器打开就是 Jellyfin "
+                            "自己的界面；本工具不实现它的 API，只负责装与起停。"),
+          true, "/", "http" },
         { 22, QString::fromUtf8("SSH"),
           QString::fromUtf8("opensshd。本工具的所有远程动作最后都走它。"), false, {}, "http" },
         { 111, QString::fromUtf8("rpcbind"),
@@ -308,6 +315,8 @@ QVector<PortNote> portNotes()
           QString::fromUtf8("外部 VNC 客户端直连这台机器的桌面") },
         { "8088", QString::fromUtf8("本门户（工具箱自带）"),
           QString::fromUtf8("工具箱的网页版；这里原来是 nginx pod 的静态页") },
+        { "8096", QString::fromUtf8("Jellyfin 媒体服务器"),
+          QString::fromUtf8("媒体库与串流端点；Web 界面同一个端口（NAS 页那一格装的）") },
         // 「带内 IPMI」与「QEMU 虚机控制台/转发口」两行不写死：跟机器上
         // 真有什么有关，由 PortalData::notes() 现算（原来这里写死了
         // iDRAC8 和 VM1-3 的 6090-6092，别人装上就看到作者的服务器型号
