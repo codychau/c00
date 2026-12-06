@@ -219,22 +219,60 @@ QString NasController::resolvedProgram(const QString &name) const
 
 
 
+// 引擎认不认 docs：跑一次 `nasrs docs check --config <一个不存在的配置>`。
+// 判据是输出里有没有那句旧版 usage（退出码不参与：新引擎在"读不到配置"上也退非零）。
+static bool candidateSupportsDocs(const QString &bin)
+{
+    QProcess p;
+    // 输出必须**在运行中**收：waitForFinished 之后再读 stdout，Qt 已经把设备关掉，
+    // 读回来是空串。空串交进 engineSupportsDocs 会恒真 —— 旧引擎被当成"认 docs"，
+    // 于是这一条检查形同不存在（单元指向一个起不来的二进制，界面显示安装成功）。
+    // 我第一版就是这么写的，探针（真跑两个引擎）把它抓出来了。
+    QString out;
+    QObject::connect(&p, &QProcess::readyReadStandardOutput,
+                     [&]() { out += QString::fromUtf8(p.readAllStandardOutput()); });
+    QObject::connect(&p, &QProcess::readyReadStandardError,
+                     [&]() { out += QString::fromUtf8(p.readAllStandardError()); });
+    p.start(bin, { "docs", "check", "--config", "/tmp/opus-nonexistent-for-probe.conf" });
+    if (!p.waitForFinished(4000)) return false;   // 卡住/起不来：不算支持
+    out += QString::fromUtf8(p.readAllStandardOutput());
+    out += QString::fromUtf8(p.readAllStandardError());
+    return Nas::engineSupportsDocs(out);
+}
+
+// 候选里第一个真认 docs 的引擎（顺序与 nasrsBinaryPath 一致）。找不到返回空串。
+static QString docsEngineCandidate()
+{
+    QStringList cands = NasController::nasrsCandidates();
+    const QString onPath = QStandardPaths::findExecutable("nasrs");
+    if (!onPath.isEmpty()) cands << onPath;
+    for (const QString &c : cands) {
+        if (!QFileInfo::exists(c) || !QFileInfo(c).isExecutable()) continue;
+        if (candidateSupportsDocs(c)) return c;
+    }
+    return QString();
+}
+
 QString NasController::nasrsBinaryPath()
 {
-    // 三种布局依次找：AppImage 的 usr/bin → 可执行文件同目录 → PATH
-    const QString exeDir = QCoreApplication::applicationDirPath();
-    const QStringList cands = {
-        exeDir + "/nasrs",
-        exeDir + "/../lib/nasrs",
-        "/usr/local/bin/nasrs",
-        "/usr/bin/nasrs",
-    };
-    for (const QString &c : cands)
+    for (const QString &c : nasrsCandidates())
         if (QFileInfo::exists(c) && QFileInfo(c).isExecutable()) return c;
 
     // 最后交给 PATH
     const QString onPath = QStandardPaths::findExecutable("nasrs");
     return onPath;
+}
+
+QStringList NasController::nasrsCandidates()
+{
+    // 三种布局依次找：AppImage 的 usr/bin → 可执行文件同目录 → PATH
+    const QString exeDir = QCoreApplication::applicationDirPath();
+    return {
+        exeDir + "/nasrs",
+        exeDir + "/../lib/nasrs",
+        "/usr/local/bin/nasrs",
+        "/usr/bin/nasrs",
+    };
 }
 
 
@@ -2025,6 +2063,213 @@ NasController::planMirrorServiceRemove(const QString &volumeName) const
     reload.destructive = false;
     steps.append(reload);
     return bundlePrivRuns(steps, QString("拆除镜像服务 %1").arg(volumeName));
+}
+
+// 防火墙步骤（公共组件）。
+//
+// 为什么压成一段 bash -c：判"这条规则已在"的 guard 要能把加规则那两条包住
+// （已经在的端口不重复加），这个结构用"一步一条命令"摆不出来 —— guard 失败会
+// 被 set -e 当成整条链失败。脚本里只塞数字端口与白名单路径，argv 是
+// sudo bash -c <脚本>，没有拼接出来的可改写命令。
+static QString shellCmd(const QPair<QString, QStringList> &c)
+{
+    QStringList q;
+    for (const QString &a : c.second) q << shq(a);
+    return c.first + QLatin1Char(' ') + q.join(QLatin1Char(' '));
+}
+
+static QVector<NasController::Step> firewallPlanSteps(int port, const Nas::FirewallEnv &env,
+                                                       bool open)
+{
+    QVector<NasController::Step> steps;
+    const Nas::FirewallOp op = open ? Nas::firewallOpenRule(env.kind, port, env.persistPath)
+                                    : Nas::firewallCloseRule(env.kind, port, env.persistPath);
+    if (op.run.isEmpty()) return steps;   // None / 越界端口：不生成任何命令
+
+    QString script = QStringLiteral("set -e\n");
+    const QString guard = shellCmd(op.guard);
+    bool guarded = !op.guard.first.isEmpty();
+    if (guarded) script += QStringLiteral("if ! ") + guard + QStringLiteral(" ; then\n");
+    for (const auto &c : op.run) script += shellCmd(c) + QLatin1Char('\n');
+    if (guarded) script += QStringLiteral("fi\n");
+
+    NasController::Step s;
+    s.program   = privProgram(privPrefix(), "bash");
+    s.args      = privArgs(privPrefix(), "bash", { QStringLiteral("-c"), script });
+    s.needsRoot = true;
+    s.destructive = false;
+    s.describe  = open ? Nas::firewallOpenLabel(env.kind, port)
+                       : Nas::firewallCloseLabel(env.kind, port);
+    steps.append(s);
+    return steps;
+}
+
+// 单独放开一个端口（Jellyfin 那一格用）。端口数字先进范围判据，越界不生成步骤。
+QVector<NasController::Step> NasController::planFirewallOpen(int port,
+                                                              const Nas::FirewallEnv &env) const
+{
+    if (!Nas::validateDocsPort(port).isEmpty()) return QVector<Step>();
+    return firewallPlanSteps(port, env, true);
+}
+
+// 网页文档服务：共享根与端口先过 Nas:: 那两条判据（判据在页面里也被用一次，
+// 这里再挡一次 —— 页面被改、被绕过时，计划本身不该生成一条会写坏配置的链）。
+QVector<NasController::Step>
+NasController::planDocsInstall(const QString &root, int port, const QString &auth,
+                               int systemdVersion, const Nas::FirewallEnv &fw) const
+{
+    QVector<Step> steps;
+    if (!Nas::validateDocsRoot(root).isEmpty()) return steps;
+    if (!Nas::validateDocsPort(port).isEmpty()) return steps;
+    const QString src = docsEngineCandidate();
+    if (src.isEmpty()) return steps;   // 没有认 docs 的引擎：服务无从谈起（沿用镜像那一条的语义）
+    // 与镜像服务同一个路径理由：SELinux 的 init_t 不许执行用户家目录里的二进制，
+    // AppImage 的 /tmp/.mount_* 在程序退出后消失。见 mirrorServiceBinary 的注释。
+    const QString bin = mirrorServiceBinary();
+    const QString unitText = Nas::docsUnitText(bin, root, systemdVersion);
+    if (unitText.isEmpty()) return steps;
+
+    if (src != bin) {
+        Step cp;
+        cp.program = privProgram(privPrefix(), "install");
+        cp.args = privArgs(privPrefix(), "install",
+                           { "-m", "0755", "-o", "root", "-g", "root", src, bin });
+        cp.describe = QString::fromUtf8("把 nasrs 引擎装到 %1（systemd 要一个稳定、"
+                                        "可被执行的路径；家目录里的二进制被 SELinux 挡过）").arg(bin);
+        cp.destructive = false;
+        steps.append(cp);
+    }
+
+    Step cfg;
+    cfg.program = privProgram(privPrefix(), "tee");
+    cfg.args = privArgs(privPrefix(), "tee", { QString::fromUtf8(Nas::kDocsConfigPath) });
+    cfg.stdinLines = QStringList{ Nas::docsConfigText(root, port, auth, "builtin:blue").trimmed() };
+    cfg.describe = QString::fromUtf8("写配置 %1（共享根 %2，端口 %3，认证 %4）")
+                       .arg(QString::fromUtf8(Nas::kDocsConfigPath), root)
+                       .arg(port).arg(auth);
+    cfg.destructive = false;
+    steps.append(cfg);
+
+    Step mod;
+    mod.program = privProgram(privPrefix(), "chmod");
+    mod.args = privArgs(privPrefix(), "chmod", { "0640", QString::fromUtf8(Nas::kDocsConfigPath) });
+    mod.describe = QString::fromUtf8("配置设成 0640（这一格将来会存口令哈希，不该人人可读）");
+    mod.destructive = false;
+    steps.append(mod);
+
+    Step wr;
+    wr.program = privProgram(privPrefix(), "tee");
+    wr.args = privArgs(privPrefix(), "tee", { QString::fromUtf8(Nas::kDocsUnitPath) });
+    wr.stdinLines = QStringList{ unitText.trimmed() };
+    // 单元正文按这台机器的真版本号裁（见 Nas::docsUnitText 的注释：strict 与
+    // ReadWritePaths 必须成对，240 以前只能退回 ProtectSystem=yes）。确认框里
+    // 把版本号写出来：人看到的正文与真写的正文是同一份，版本是它的前提。
+    wr.describe = QString::fromUtf8("写 systemd 单元 %1（root 跑；systemd 版本 %2，"
+                                    "%3）")
+                       .arg(QString::fromUtf8(Nas::kDocsUnitPath))
+                       .arg(systemdVersion)
+                       .arg(systemdVersion >= 240
+                            ? QString::fromUtf8("沙盒：系统只读 + 只放开共享目录")
+                            : QString::fromUtf8("沙盒退成 ProtectSystem=yes（"
+                                                "ReadWritePaths 要 240+，这一版没有）"));
+    wr.destructive = false;
+    steps.append(wr);
+
+    Step reload;
+    reload.program = "systemctl";
+    reload.args = { "daemon-reload" };
+    reload.needsRoot = true;
+    reload.describe = "systemctl daemon-reload（让新单元生效）";
+    reload.destructive = false;
+    steps.append(reload);
+
+    Step en;
+    en.program = "systemctl";
+    en.args = { "enable", "--now", QString::fromUtf8(Nas::kDocsUnitName) };
+    en.needsRoot = true;
+    en.describe = QString::fromUtf8("启用并启动 %1（开机自启，崩了自动拉起）")
+                       .arg(QString::fromUtf8(Nas::kDocsUnitName));
+    en.destructive = false;
+    steps.append(en);
+
+    // 放开端口排在服务起来之后、确认起来之前：端口这条是"人能不能连上"，
+    // 服务那条是"服务在不在"。放起不来之后，起不来时脚本已经在端口之前停下，
+    // 不会留下"端口开了、服务没有"这种更难解释的状态。
+    steps.append(firewallPlanSteps(port, fw, true));
+
+    Step chk;
+    chk.program = "systemctl";
+    chk.args = { "is-active", QString::fromUtf8(Nas::kDocsUnitName) };
+    chk.needsRoot = true;
+    chk.describe = QString::fromUtf8("确认 %1 真的起来了（没起来就报错，不显示\"安装成功\"）")
+                       .arg(QString::fromUtf8(Nas::kDocsUnitName));
+    chk.destructive = false;
+    steps.append(chk);
+
+    return bundlePrivRuns(steps, QString::fromUtf8("安装并启动网页文档服务"));
+}
+
+// 只停服务：单元与配置留着（重开网页不用重装，端口与目录都还在）。
+// 这条不 disable —— "停一下"与"以后开机别自己起"是两件事，页面分开给按钮。
+QVector<NasController::Step> NasController::planDocsStop() const
+{
+    QVector<Step> steps;
+    Step st;
+    st.program = "systemctl";
+    st.args = { "stop", QString::fromUtf8(Nas::kDocsUnitName) };
+    st.needsRoot = true;
+    st.describe = QString::fromUtf8("停止 %1（单元与配置留着，重开不用重装）")
+                      .arg(QString::fromUtf8(Nas::kDocsUnitName));
+    st.destructive = false;
+    steps.append(st);
+    return bundlePrivRuns(steps, QString::fromUtf8("停止网页文档服务"));
+}
+
+// 拆除：禁用并停止 + 删单元 + 删配置 + daemon-reload。
+QVector<NasController::Step> NasController::planDocsUninstall(
+    int port, const Nas::FirewallEnv &fw) const
+{
+    QVector<Step> steps;
+    Step dis;
+    dis.program = "systemctl";
+    dis.args = { "disable", "--now", QString::fromUtf8(Nas::kDocsUnitName) };
+    dis.needsRoot = true;
+    dis.optional = true;   // 本来没启用/没在跑时不要因为它中断拆除（同镜像那条）
+    dis.describe = QString::fromUtf8("停用并停止 %1").arg(QString::fromUtf8(Nas::kDocsUnitName));
+    dis.destructive = false;
+    steps.append(dis);
+
+    Step rm1;
+    rm1.program = "rm";
+    rm1.args = { "-f", QString::fromUtf8(Nas::kDocsUnitPath) };
+    rm1.needsRoot = true;
+    rm1.describe = QString::fromUtf8("删掉单元文件 %1").arg(QString::fromUtf8(Nas::kDocsUnitPath));
+    rm1.destructive = false;
+    steps.append(rm1);
+
+    Step rm2;
+    rm2.program = "rm";
+    rm2.args = { "-f", QString::fromUtf8(Nas::kDocsConfigPath) };
+    rm2.needsRoot = true;
+    rm2.describe = QString::fromUtf8("删掉配置 %1（这一格记的是共享根与端口，不留残留）")
+                       .arg(QString::fromUtf8(Nas::kDocsConfigPath));
+    rm2.destructive = false;
+    steps.append(rm2);
+
+    Step reload;
+    reload.program = "systemctl";
+    reload.args = { "daemon-reload" };
+    reload.needsRoot = true;
+    reload.describe = "systemctl daemon-reload";
+    reload.destructive = false;
+    steps.append(reload);
+
+    // 收回端口放在最后：拆除的对象是这一格自己开的那一条规则（只删这一条）。
+    // 端口是从配置里读出来的（页面在拆除前读），配置已经没了时端口是 0，
+    // 不生成任何防火墙命令 —— 没有依据时不该猜一个端口去删。
+    steps.append(firewallPlanSteps(port, fw, false));
+
+    return bundlePrivRuns(steps, QString::fromUtf8("拆除网页文档服务"));
 }
 
 NasController::MirrorStatus

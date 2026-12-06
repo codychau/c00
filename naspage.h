@@ -162,7 +162,35 @@ private:
     void onJellyfinInstallClicked();
     void onJellyfinStartStopClicked();
     void onJellyfinOpenClicked();
+
+    // ── 网页版文档管理（nasrs docs serve）──
+    // 三个动作分开：安装并启动（写配置+单元、enable --now）、停止（只停，
+    // 单元与配置留着）、拆除（禁用+删单元+删配置）。"停一下"与"以后开机
+    // 别自己起"是两件事，合在一个按钮里必然有一半的动作是隐式的。
+    void onDocsInstallClicked();
+    void onDocsStopClicked();
+    void onDocsRemoveClicked();
+    void onDocsOpenClicked();
+    // 起页面时、以及每次安装/停止/拆除之后都读一次真状态（systemctl is-active
+    // 与配置里的端口）。状态不缓存：缓存的状态在用户自己 systemctl 之后就是假话。
+    void refreshDocsStatus();
+    // 读一次 systemd 版本（非提权，能读）。读不到就把 0 传下去，让单元正文走
+    // 240 以前那套，并在格子里说明"读不到"—— 不是猜一个版本。
+    void readSystemdVersion();
+    // 探测这台机器用哪套防火墙（firewalld / ufw / iptables / 都没有）与
+    // iptables 的持久化位置。判据是"装了"与"在跑"两条：装了没跑的 firewalld
+    // 加规则不生效，这一层只能真探测，写死结论会骗人。
+    void readFirewallEnv();
+    // 共享根下拉的数据源：只列 /mnt 下的挂载点（从已枚举的盘位里取，不另读挂载表）。
+    void fillDocsCombo();
+    // "有浏览器就起它，否则退 xdg-open，都没有就把地址报出来"收一份，
+    // Jellyfin 与网页文档共用。两份各写一遍迟早会写出两种"打不开"的说法。
+    void openLocalUrl(const QString &url, const QString &successNote);
     void onJellyfinCheckClicked();
+    // 放开 Jellyfin 的 8096/tcp。走的是和文档服务同一条公共组件（见
+    // Nas::firewallOpenRule 的注释）：这条格子里再写一份 ufw/iptables 细节，
+    // 两份的 --reload/持久化一定会有不一致。
+    void onJellyfinFirewallClicked();
     // 把 m_env 里的 Jellyfin 那几个字段翻译成徽标与按钮显隐。refresh() 与
     // 安装收尾都调它，两处必须同一份判据（否则徽标说"在跑"、按钮还亮着）。
     void refreshJellyfinBox();
@@ -334,7 +362,8 @@ private:
     // 整个藏起来（见 updateSummary）。
     enum class RunKind { None, MirrorSync, MirrorCreate, MergerMount,
                          SmbExport, SmbRemove, SmbPasswd,
-                         JellyfinStart, JellyfinStop, JellyfinCheck };
+                         JellyfinStart, JellyfinStop, JellyfinCheck,
+                         DocsInstall, DocsStop, DocsRemove, FirewallOpen };
     RunKind m_pendingRun = RunKind::None;
     // 最近一步失败的进程输出：完成时弹诊断框要用（"哪条命令、报了什么"）。
     QString m_lastStepFail;
@@ -404,6 +433,36 @@ private:
     // 一个条目的库。这份是扫描的副产品，不额外扫盘。
     QStringList m_tvDirs;
 
+    // ── 网页版文档管理（nasrs docs serve）──
+    // 共享根只能从下拉里选（只列 /mnt 下的挂载点），不给自由文本输入：
+    // "必须落在 /mnt 下"这条只有做成"人只能照做的形状"才守得住。
+    QComboBox   *m_docsRoot = nullptr;
+    QSpinBox    *m_docsPort = nullptr;
+    // 三个认证模式都摆出来，是为了把"后面要接哪一种"写清楚；只有第一项真被
+    // 实现，另两项是灰的 —— 点了会生效的灰按钮是假的安全感。
+    QRadioButton *m_docsAuthNone = nullptr;
+    QRadioButton *m_docsAuthSystem = nullptr;
+    QRadioButton *m_docsAuthLocal = nullptr;
+    QLabel      *m_docsAuthNote = nullptr;   // 文案与后端实际模式同源（refreshDocsStatus 写）
+    QLabel      *m_docsPill = nullptr;       // 未安装 / 运行中 / 已停止：读 systemctl is-active
+    QLabel      *m_docsStatus = nullptr;
+    QPushButton *m_docsInstallBtn = nullptr;
+    QPushButton *m_docsStopBtn = nullptr;
+    QPushButton *m_docsRemoveBtn = nullptr;
+    QPushButton *m_docsOpenBtn = nullptr;
+    // 这次的共享根与端口：完成时点名它们，不读输入框现值（SMB/Jellyfin 同一套理由：
+    // 进程跑着的时候用户换了目录，说明就会指向没被执行过的那一个）。
+    QString m_pendingDocsRoot;
+    int m_pendingDocsPort = 0;
+    // 这台机器上真跑着的 systemd 版本（起页面时读 systemd-analyze --version）。
+    // 0 = 读不到。沙盒指令分版本引进（见 Nas::docsUnitText 的注释），所以单元正文
+    // 必须由它裁 —— 拿默认值猜出来的单元在老 systemd 上会让上传悄悄失败。
+    int m_docsSystemdVersion = 0;
+    int m_docsConfigPort = 0;     // 配置里读到的真端口（拆除时收回这一条；读不到是 0）
+    Nas::FirewallEnv m_fwEnv;   // 安装时顺带放开端口要用（拆除时收回同一条）
+    QLabel *m_docsFw = nullptr; // 把"用哪套防火墙、重启后保不保持"写在格子里
+    QLabel *m_docsSysd = nullptr;   // 把版本号写在格子里，安装前就看得见
+
     // ── Jellyfin（接外部媒体服务那一格）──
     // 徽标与状态分开：徽标只说"能不能用"，状态行说"缺的是哪一样、在哪"。
     QLabel     *m_jfPill = nullptr;
@@ -414,9 +473,11 @@ private:
     QPushButton *m_jfStartStopBtn = nullptr;
     QPushButton *m_jfOpenBtn = nullptr;
     QPushButton *m_jfCheckBtn = nullptr;
+    QPushButton *m_jfFwBtn = nullptr;   // 放开 8096/tcp（公共组件）
     // 这次读检的路径。完成时要点名它，不能读输入框/面板的现值：进程跑着的时候
     // 用户换了分区，说明就会指向没检查过的那个目录（SMB 那几条同一套理由）。
     QString m_pendingJellyfinPath;
+    int m_pendingFwPort = 0;      // 本次要放开的端口（结果文案里要点名）
 
     // ── RAID FS（把 RAID 卷挂到 /mnt 下的目录）──
     // mergerfs 的合并目录输入框（= 挂载点），摆在①「并成一个目录」那一行。用户自定义，

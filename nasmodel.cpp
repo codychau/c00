@@ -1216,6 +1216,142 @@ QString smbUnitName(const QStringList &unitDirs)
     return QString();
 }
 
+QString validateDocsRoot(const QString &path)
+{
+    const QString p = path.trimmed();
+    if (p.isEmpty()) return QString::fromUtf8("共享根是空的（先在上方点选一个分区）");
+    if (!p.startsWith('/')) return QString::fromUtf8("共享根必须是绝对路径");
+    if (p.contains(QLatin1Char('\n')) || p.contains(QLatin1Char('\r')))
+        return QString::fromUtf8("共享根含换行（配置是一行一条，换行会把一行拆成两行）");
+    // cleanPath 把 /mnt/vol1// 和 /mnt/vol1/../ 这类写法收成一个形状，后面的
+    // startsWith 才有意义。不 cleanPath 的话 "/mnt/vol1/.." 会被当成 "/mnt 下"。
+    const QString canon = QDir::cleanPath(p);
+    if (canon == QLatin1String("/mnt"))
+        return QString::fromUtf8("/mnt 本身不能当共享根：那是挂载容器，以后挂上的 U 盘会一起被共享");
+    if (!canon.startsWith(QLatin1String("/mnt/")))
+        return QString::fromUtf8("共享根必须在 /mnt 下（这是页面上的硬规定）。这一条算出来是 %1").arg(canon);
+    return QString();
+}
+
+QString validateServicePort(int port)
+{
+    if (port < 1024 || port > 65535)
+        return QString::fromUtf8("端口要在 1024–65535（1–1023 是系统保留端口，这一层不往那儿放）");
+    return QString();
+}
+
+QString validateDocsPort(int port)
+{
+    // 网页文档与 Jellyfin、防火墙放开用的是同一个范围判据：两处各写一份的话，
+    // "网页用 80、Jellyfin 用 8096"这种不一致迟早出现（80 落在保留段里，
+    // 放开那一步会照写，服务起不来，界面显示安装成功）。
+    return validateServicePort(port);
+}
+
+QString docsConfigText(const QString &root, int port, const QString &auth,
+                       const QString &wallpaper)
+{
+    // 拼接，不用 .arg：路径里出现 % 会被 .arg 当占位符吃掉（家庭 NAS 上
+    // "%备份" 这种目录名真存在）。值里的换行在 validateDocsRoot 里已经挡掉。
+    QString t = QStringLiteral("# server-toolbox 网页文档管理（nasrs docs serve）\n");
+    t += QStringLiteral("root = ") + root + QLatin1Char('\n');
+    t += QStringLiteral("port = ") + QString::number(port) + QLatin1Char('\n');
+    t += QStringLiteral("auth = ") + auth + QLatin1Char('\n');
+    t += QStringLiteral("wallpaper = ") + wallpaper + QLatin1Char('\n');
+    return t;
+}
+
+int parseSystemdVersion(const QString &text)
+{
+    // "systemd 255 (v255-69.oe2609)" 这一行的第一个整数就是版本号。
+    const QRegularExpression re(QStringLiteral("systemd (\\d+)"));
+    const auto m = re.match(text);
+    return m.hasMatch() ? m.captured(1).toInt() : 0;
+}
+
+bool engineSupportsDocs(const QString &output)
+{
+    // 只认那句 usage。不用退出码当判据：验引擎时传的是一个不存在的配置，认 docs 的
+    // 引擎在"读不到配置"这一条上也退非零。把退出码掺进来会把"新引擎 + 没配置"
+    // 判成不支持，那是把真引擎排除掉。
+    //
+    // 为什么要认这句话：引擎找法先找 /usr/local/bin。那台机器上若留着旧 nasrs，
+    // 它"存在且可执行"就被选中，补拷贝那一步不会生成（src == bin），单元 ExecStart
+    // 指向一个不认 docs 的二进制 —— 界面显示安装成功，网页永远打不开，没有报错。
+    return !output.contains(QStringLiteral("第一个参数必须是 mirror"));
+}
+
+QString docsUnitText(const QString &bin, const QString &root, int systemdVersion)
+{
+    if (bin.isEmpty()) return QString();
+    if (!validateDocsRoot(root).isEmpty()) return QString();   // 页面那条判据，这里再挡一次
+
+    QString t;
+    t += QStringLiteral("[Unit]\n");
+    t += QStringLiteral("Description=server-toolbox 网页文档管理（nasrs docs serve）\n");
+    t += QStringLiteral("After=network-online.target\n");
+    t += QStringLiteral("Wants=network-online.target\n\n");
+
+    t += QStringLiteral("[Service]\n");
+    t += QStringLiteral("Type=simple\n");
+    t += QStringLiteral("ExecStart=") + bin + QStringLiteral(" docs serve --config ")
+       + QString::fromUtf8(kDocsConfigPath) + QLatin1Char('\n');
+    // root 跑：这一版要读得到共享里的东西，将来「跟随系统账密」要读 /etc/shadow，
+    // 那一条只有 root 做得到。代价写清楚：上传落盘的文件属主是 root。
+    t += QStringLiteral("User=root\nGroup=root\n");
+    // 沙盒这一条不是装饰。这一版**没有认证**：同网段知道端口的人就能读写共享目录，
+    // 服务被利用时能写整台机器。ProtectSystem=strict 把系统目录变只读，
+    // ReadWritePaths 只放开共享目录那一支 —— 把"能写哪儿"收到共享目录里。
+    // 这两条必须成对，而 ReadWritePaths 要 systemd 240+（见 nasmodel.h 上的注释）：
+    // 240 以前 strict 会把共享目录一起锁成只读，服务起得来、上传全失败，
+    // 而界面显示"安装成功"。所以那一段按这台机器的真版本号裁，不猜。
+    const int v = systemdVersion;
+    const bool strictPair  = (v >= 240);            // ReadWritePaths 与 strict 成对
+    const bool restrictFam = (v >= 231);
+    const bool restrictRt  = (v >= 237);
+    const bool restrictSg  = (v >= 239);
+    const bool denyWx      = (v >= 231);
+    const bool noNewPriv   = (v >= 223);
+
+    if (strictPair) {
+        t += QStringLiteral("ProtectSystem=strict\n");
+        t += QStringLiteral("ReadWritePaths=") + root + QLatin1Char('\n');
+    } else {
+        t += QStringLiteral("ProtectSystem=yes\n");
+        t += QStringLiteral("# 这台机器的 systemd 是 %1（读不到就写 0）。"
+                            "ProtectSystem=strict 要配上 ReadWritePaths 才能把共享目录"
+                            "留成可写，而 ReadWritePaths 是 240 才有的。这里退回 "
+                            "ProtectSystem=yes：只锁 /usr /boot /efi，共享目录仍可写 —— "
+                            "少一道防护，比上传悄悄失败好。\n")
+           .arg(v);
+    }
+    t += QStringLiteral("ProtectHome=yes\nPrivateTmp=yes\n");
+    if (noNewPriv) t += QStringLiteral("NoNewPrivileges=yes\n");
+    // 只准监听 IPv4/IPv6。给 AF_UNIX/raw socket 没有用处（本服务只在一个 TCP 端口上服务）。
+    if (restrictFam) t += QStringLiteral("RestrictAddressFamilies=AF_INET AF_INET6\n");
+    if (restrictRt)  t += QStringLiteral("RestrictRealtime=yes\n");
+    if (restrictSg)  t += QStringLiteral("RestrictSUIDSGID=yes\n");
+    if (denyWx)      t += QStringLiteral("MemoryDenyWriteExecute=yes\n");
+    t += QStringLiteral("LimitNOFILE=4096\n");
+    t += QStringLiteral("Restart=on-failure\n");
+    t += QStringLiteral("RestartSec=3\n\n");
+
+    t += QStringLiteral("[Install]\nWantedBy=multi-user.target\n");
+    return t;
+}
+
+QStringList docsRootCandidates(const QStringList &mountPoints)
+{
+    QStringList out;
+    for (const QString &m : mountPoints) {
+        const QString canon = QDir::cleanPath(m);
+        if (!validateDocsRoot(canon).isEmpty()) continue;   // 不是 /mnt 下的真子目录：不进候选
+        if (!out.contains(canon)) out << canon;
+    }
+    out.sort();
+    return out;
+}
+
 // 逐行看 include 关键字，值按空白分词后找 indexPath。不认通配符的写法
 // （include = /etc/samba/smb.d/*.conf）：那一条**不算数** —— 实测 Samba 读不出
 // 片段，认了就是骗界面"环境就绪"。
@@ -2119,5 +2255,169 @@ bool isSafePackageName(const QString &name)
     // . + ~ : 与多架构后缀 :amd64）都在这个集合里。
     static const QRegularExpression re("^[A-Za-z0-9][A-Za-z0-9._+~:-]{0,63}$");
     return re.match(name).hasMatch();
+}
+
+// ── 防火墙（公共组件）────────────────────────────────────
+FirewallKind firewallKind(bool firewalldRunning, bool ufwPresent, bool iptablesPresent)
+{
+    // 顺序按"加完规则之后，改动真的会生效"排：
+    //   firewalld 在跑：加进区域配置再 reload，运行时与开机后都生效。
+    //   ufw：规则写进 /etc/ufw 并立即作用到当前内核（在跑时）。
+    //   iptables：改的是当前内核的表，重启就没了（要另存，见 iptablesPersistPath）。
+    // "装了 firewalld 但没跑"不进第一档：给它加规则写的是区域配置文件，运行时
+    // 根本不拦，加与不加外部都能连上 —— 界面显示"已放开"却什么都没改。
+    if (firewalldRunning) return FirewallKind::Firewalld;
+    if (ufwPresent)       return FirewallKind::Ufw;
+    if (iptablesPresent)  return FirewallKind::Iptables;
+    return FirewallKind::None;   // 没有防火墙，端口本来就通
+}
+
+// iptables 的持久化位置由发行版决定，写错地方的表现是"规则在跑、重启全丢"：
+// openEuler/RHEL 系认 /etc/sysconfig/iptables（配套 iptables.service 读它），
+// Debian 系认 /var/lib/iptables/rules-save（配套 netfilter-persistent）。
+// 两个都不存在时返回空：宁可不承诺持久化，也不把规则写进没人读的文件。
+QString iptablesPersistPath(bool sysconfigExists, bool debianDirExists)
+{
+    if (sysconfigExists)  return QStringLiteral("/etc/sysconfig/iptables");
+    if (debianDirExists)  return QStringLiteral("/var/lib/iptables/rules-save");
+    return QString();
+}
+
+static QPair<QString, QStringList> cmd(const QString &program, const QStringList &args)
+{
+    return qMakePair(program, args);
+}
+
+// 这一套里唯一带 shell 字符串的是两条：ufw 没有"这条规则在不在"的命令（只能读
+// status 的输出），iptables 的保存是标准输出重定向。argv 里只塞这一个参数，
+// 端口是数字、路径来自白名单，没有可被改写的输入。
+FirewallOp firewallOpenRule(FirewallKind kind, int port, const QString &persistPath)
+{
+    FirewallOp op;
+    if (port < 1 || port > 65535) return op;   // 越界端口不生成任何命令
+    const QString spec = QString::number(port) + QStringLiteral("/tcp");
+
+    switch (kind) {
+    case FirewallKind::Firewalld:
+        // --permanent 只写区域配置；不 --reload 就不进运行时。这一条是这一层
+        // 最容易漏的：规则写进去、界面说已放开、外部连不上，没有任何报错。
+        op.guard = cmd(QStringLiteral("firewall-cmd"),
+                       { QStringLiteral("--query-port=") + spec });
+        op.run.append(cmd(QStringLiteral("firewall-cmd"),
+                          { QStringLiteral("--permanent"), QStringLiteral("--add-port=") + spec }));
+        op.run.append(cmd(QStringLiteral("firewall-cmd"), { QStringLiteral("--reload") }));
+        break;
+    case FirewallKind::Ufw:
+        // 先判已在，避免重复加同一条规则：ufw 允许重复条目，重复三份的表现是
+        // 收回时删一条还剩两条，界面显示已收回、端口仍通。
+        // grep 的是 ufw status 真那一行的开头（`8097/tcp   ALLOW  Anywhere`）。
+        // 这里只用端口号 + /tcp 一次：spec 已经带着 /tcp，再拼一遍会变成
+        // `^8097/tcp/tcp` —— 这条 guard 永远不命中，于是每次都重加一条规则。
+        // （bash -n 把脚本打出来才看见的：语法过、语义是错的。）
+        op.guard = cmd(QStringLiteral("sh"), { QStringLiteral("-c"),
+                     QStringLiteral("ufw status | grep -q '^") + QString::number(port)
+                     + QStringLiteral("/tcp ") });
+        op.run.append(cmd(QStringLiteral("ufw"), { QStringLiteral("allow"), spec }));
+        break;
+    case FirewallKind::Iptables:
+        // -C 问"这条在不在"（iptables 1.8 起有）。极老版本不认 -C：guard 那一步
+        // 非零退出，按"不在"处理，于是照加 —— 加一条重复规则比漏加好。
+        op.guard = cmd(QStringLiteral("iptables"),
+                       { QStringLiteral("-C"), QStringLiteral("INPUT"), QStringLiteral("-p"),
+                         QStringLiteral("tcp"), QStringLiteral("--dport"), QString::number(port) });
+        op.run.append(cmd(QStringLiteral("iptables"),
+                          { QStringLiteral("-A"), QStringLiteral("INPUT"), QStringLiteral("-p"),
+                            QStringLiteral("tcp"), QStringLiteral("--dport"), QString::number(port),
+                            QStringLiteral("-j"), QStringLiteral("ACCEPT") }));
+        if (!persistPath.isEmpty())
+            op.run.append(cmd(QStringLiteral("sh"),
+                              { QStringLiteral("-c"),
+                                QStringLiteral("iptables-save > ") + persistPath }));
+        break;
+    case FirewallKind::None:
+        break;   // 没有防火墙：不生成任何命令，也绝不能假装生成过
+    }
+    return op;
+}
+
+FirewallOp firewallCloseRule(FirewallKind kind, int port, const QString &persistPath)
+{
+    FirewallOp op;
+    if (port < 1 || port > 65535) return op;
+    const QString spec = QString::number(port) + QStringLiteral("/tcp");
+
+    switch (kind) {
+    case FirewallKind::Firewalld:
+        op.guard = cmd(QStringLiteral("firewall-cmd"),
+                       { QStringLiteral("--query-port=") + spec });
+        op.run.append(cmd(QStringLiteral("firewall-cmd"),
+                          { QStringLiteral("--permanent"), QStringLiteral("--remove-port=") + spec }));
+        op.run.append(cmd(QStringLiteral("firewall-cmd"), { QStringLiteral("--reload") }));
+        break;
+    case FirewallKind::Ufw:
+        op.guard = cmd(QStringLiteral("sh"), { QStringLiteral("-c"),
+                     QStringLiteral("ufw status | grep -q '^") + QString::number(port)
+                     + QStringLiteral("/tcp ") });
+        op.run.append(cmd(QStringLiteral("ufw"),
+                          { QStringLiteral("delete"), QStringLiteral("allow"), spec }));
+        break;
+    case FirewallKind::Iptables:
+        op.guard = cmd(QStringLiteral("iptables"),
+                       { QStringLiteral("-C"), QStringLiteral("INPUT"), QStringLiteral("-p"),
+                         QStringLiteral("tcp"), QStringLiteral("--dport"), QString::number(port) });
+        // 只删这一条，不整表重置：这台机器上别人开的端口不能替人收掉
+        op.run.append(cmd(QStringLiteral("iptables"),
+                          { QStringLiteral("-D"), QStringLiteral("INPUT"), QStringLiteral("-p"),
+                            QStringLiteral("tcp"), QStringLiteral("--dport"), QString::number(port),
+                            QStringLiteral("-j"), QStringLiteral("ACCEPT") }));
+        if (!persistPath.isEmpty())
+            op.run.append(cmd(QStringLiteral("sh"),
+                              { QStringLiteral("-c"),
+                                QStringLiteral("iptables-save > ") + persistPath }));
+        break;
+    case FirewallKind::None:
+        break;
+    }
+    return op;
+}
+
+// 界面探测到的环境，压成一个结构体传给计划（计划自己不读机器状态：判据在界面读、
+// 在这里合成，计划才能拿假环境做单测 —— 探针里那几条"没防火墙/没持久化目录"的
+// 情形，只能靠假环境摆出来。
+FirewallEnv makeFirewallEnv(bool firewalldRunning, bool ufwPresent, bool iptablesPresent,
+                            bool sysconfigExists, bool debianDirExists)
+{
+    FirewallEnv env;
+    env.kind = firewallKind(firewalldRunning, ufwPresent, iptablesPresent);
+    env.persistPath = (env.kind == FirewallKind::Iptables)
+                    ? iptablesPersistPath(sysconfigExists, debianDirExists) : QString();
+    return env;
+}
+
+// 计划步骤的说明文字。写成一句人话是因为提权脚本的日志里这行是用户唯一能读到
+// 的"这一步要干什么"，`firewall-cmd --permanent --add-port=8097/tcp` 那种写法
+// 只说工具名，不说明"重启后还在不在"这一层差别。
+QString firewallOpenLabel(FirewallKind kind, int port)
+{
+    const QString p = QString::number(port);
+    switch (kind) {
+    case FirewallKind::Firewalld:  return QString::fromUtf8("放开端口 %1/tcp（firewalld 区域配置 + reload，重启后保持）").arg(p);
+    case FirewallKind::Ufw:        return QString::fromUtf8("放开端口 %1/tcp（ufw 规则，重启后保持）").arg(p);
+    case FirewallKind::Iptables:   return QString::fromUtf8("放开端口 %1/tcp（iptables 当前规则，并保存到本机认的持久文件）").arg(p);
+    case FirewallKind::None:       return QString::fromUtf8("本机没有防火墙工具，端口 %1 本来就能连，不改防火墙").arg(p);
+    }
+    return QString();
+}
+
+QString firewallCloseLabel(FirewallKind kind, int port)
+{
+    const QString p = QString::number(port);
+    switch (kind) {
+    case FirewallKind::Firewalld:  return QString::fromUtf8("收回端口 %1/tcp（只删这一条，重启后保持）").arg(p);
+    case FirewallKind::Ufw:        return QString::fromUtf8("收回端口 %1/tcp（只删这一条）").arg(p);
+    case FirewallKind::Iptables:   return QString::fromUtf8("收回端口 %1/tcp（只删这一条，并保存）").arg(p);
+    case FirewallKind::None:       return QString::fromUtf8("本机没有防火墙工具，无需收回端口 %1").arg(p);
+    }
+    return QString();
 }
 } // namespace Nas

@@ -1,0 +1,60 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>共享文档 · 桌面</title>
+<!-- 样式和脚本都由同一个 Rust 服务在 /desktop.css、/desktop.js 提供。
+     页面里没有一处外部源：没有 CDN、没有构建产物、断网也能跑。 -->
+<link rel="stylesheet" href="/desktop.css">
+</head>
+<body>
+
+<!-- 登录页：未登录时整个桌面都不出现，也不请求任何文件 API。
+     提示行写认证模式，失败行原样显示后端给的 why。 -->
+<div id="login">
+  <div class="card">
+    <div class="brand">共享文档</div>
+    <div class="sub">挂载在共享目录里的文件，登录后在这里浏览</div>
+    <form id="loginForm" autocomplete="off">
+      <label for="lu">用户名</label>
+      <input id="lu" name="u" autocomplete="off" spellcheck="false" placeholder="用户名">
+      <label for="lp">口令</label>
+      <input id="lp" name="p" type="password" autocomplete="off" placeholder="口令">
+      <div id="loginWhy"></div>
+      <button type="submit" id="loginBtn">登录</button>
+    </form>
+    <div id="loginHint" class="hint"></div>
+    <div class="note">口令只送给后端校验，前端不保存、不缓存。</div>
+  </div>
+</div>
+
+<!-- 桌面三层从下到上：壁纸、图标网格、窗口层；任务栏永远压在窗口上面。 -->
+<div id="desk" hidden>
+  <div id="wall"></div>
+  <div id="icons"></div>
+  <div id="windows"></div>
+
+  <div id="taskbar">
+    <button id="startBtn" title="打开应用列表">开始</button>
+    <div id="tasks"></div>
+    <div id="tray">
+      <span id="who"></span>
+      <span id="clock"></span>
+    </div>
+  </div>
+
+  <div id="startMenu" hidden>
+    <div class="smHead"><span id="smUser"></span> · 应用</div>
+    <div id="startApps"></div>
+    <button class="smLogout" id="startLogout">注销登录</button>
+  </div>
+
+  <div id="ctxMenu" hidden></div>
+</div>
+
+<!-- 窗口、确认条、菜单全部由 desktop.js 用 DOM 建，页面里没有隐藏的
+     template、也没有浏览器原生 dialog 的残留。 -->
+<script src="/desktop.js"></script>
+</body>
+</html>

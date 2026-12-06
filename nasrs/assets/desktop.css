@@ -1,0 +1,231 @@
+/* nasrs 桌面的样式。
+   目标：朴素克制的 Windows 10/11 窗口感，高对比、可读，没有花哨动画。
+   只有三处"结构上"的决定值得说明：
+     · 桌面是绝对定位的三层（壁纸 → 图标 → 窗口），窗口层底部让出任务栏的高度，
+       所以最大化窗口铺满桌面时任务栏仍在上层，不需要 JS 算窗口高度。
+     · 图标标签用 text-shadow：壁纸是任意的（可能是浅色图片），纯白字在浅壁纸上读不出来。
+     · 图标名两行截断：共享目录里的文件名可能很长，截断比换行更稳。
+*/
+
+* { box-sizing: border-box; }
+html, body { margin: 0; height: 100%; overflow: hidden; }
+body {
+  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC",
+              "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
+  font-size: 14px; color: #1f1f1f; background: #10182b;
+  -webkit-font-smoothing: antialiased;
+}
+button, input, select { font: inherit; }
+
+/* ── 登录页 ─────────────────────────────────────── */
+#login { position: absolute; inset: 0; display: grid; place-items: center; background: #141a26; z-index: 2000; }
+#login .card {
+  width: 380px; max-width: 92vw; background: #fff; border-radius: 8px;
+  padding: 24px 26px 18px; box-shadow: 0 20px 60px rgba(0, 0, 0, .5);
+  border: 1px solid #c9d0d8;
+}
+#login .brand { font-size: 20px; font-weight: 650; letter-spacing: .4px; }
+#login .sub { font-size: 12.5px; color: #5b636d; margin: 4px 0 16px; }
+#login label { display: block; font-size: 12.5px; color: #333941; margin: 8px 0 4px; }
+#login input {
+  width: 100%; padding: 8px 10px; border: 1px solid #b9c2cc; border-radius: 4px;
+  background: #fff; color: #1f1f1f;
+}
+#login input:focus { border-color: #0078d4; outline: none; }
+#login .hint { margin-top: 14px; font-size: 12.5px; color: #333941; line-height: 1.55; }
+#login .note { margin-top: 6px; font-size: 12px; color: #6b737c; }
+#loginWhy { font-size: 12.5px; color: #a02020; margin-top: 8px; min-height: 17px; line-height: 1.45; }
+#login button {
+  margin-top: 14px; width: 100%; padding: 9px 12px; border: 1px solid #0078d4;
+  background: #0078d4; color: #fff; border-radius: 4px; cursor: pointer;
+}
+#login button:hover { background: #1084de; }
+#login button:disabled { background: #7fb0d8; border-color: #7fb0d8; cursor: default; }
+
+/* `hidden` 属性只带 UA 的 display:none；我们的 display 规则（grid/flex）优先级更高，
+   会把 hidden 盖掉，让"已隐藏"的容器照样显示。带 display 的容器补一条 [hidden]。 */
+#login[hidden] { display: none; }
+.pbar[hidden] { display: none; }
+
+/* ── 桌面三层 ───────────────────────────────────── */
+#desk { position: absolute; inset: 0; }
+#wall { position: absolute; inset: 0; z-index: 1; background: #20262f center/cover no-repeat; }
+#icons {
+  position: absolute; inset: 0 0 48px 0; z-index: 2; padding: 10px;
+  display: grid; grid-template-columns: repeat(auto-fill, 96px); grid-auto-rows: min-content;
+  grid-auto-flow: row; align-content: start;   /* 图标从左上开始排 */
+}
+#windows { position: absolute; inset: 0 0 48px 0; z-index: 10; }  /* 底部 48px 让给任务栏 */
+
+.icon {
+  width: 96px; padding: 6px 4px; border-radius: 4px; text-align: center;
+  color: #fff; cursor: default; user-select: none;
+}
+.icon:hover { background: rgba(255, 255, 255, .16); }
+.icon.sel { background: rgba(0, 120, 215, .45); }
+.icon svg { width: 44px; height: 44px; fill: none; stroke: #e8eef7; stroke-width: 1.4; stroke-linejoin: round; }
+.icon .lbl {
+  margin-top: 4px; font-size: 12.5px; line-height: 1.3; word-break: break-all;
+  /* 阴影是给任意壁纸准备的：白字没有阴影时，浅色壁纸上直接读不出来 */
+  text-shadow: 0 1px 2px rgba(0, 0, 0, .85), 0 0 6px rgba(0, 0, 0, .45);
+  display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden;
+}
+.icon .tip { font-size: 11px; color: #d7dfe8; margin-top: 2px; text-shadow: 0 1px 2px rgba(0, 0, 0, .85); }
+
+/* ── 窗口 ───────────────────────────────────────── */
+.win {
+  position: absolute; display: flex; flex-direction: column; min-width: 240px; min-height: 120px;
+  background: #fff; border: 1px solid #97a2b0; border-radius: 8px; overflow: hidden;
+  box-shadow: 0 12px 34px rgba(0, 0, 0, .45);
+}
+.win.active { border-color: #0078d4; box-shadow: 0 16px 44px rgba(0, 0, 0, .55); }
+.win.min { display: none; }
+/* 最大化用类，不用 JS 算尺寸：窗口层的 inset 已经让出任务栏，
+   100% 宽高的窗口天然铺满桌面且不会盖住任务栏。 */
+.win.max { left: 0 !important; top: 0 !important; width: 100% !important; height: 100% !important; }
+
+.wbar {
+  flex: none; height: 32px; display: flex; align-items: center; gap: 8px;
+  padding-left: 10px; background: #e9eef4; border-bottom: 1px solid #d7dde5;
+  user-select: none; cursor: move;   /* 标题栏就是拖动手柄 */
+}
+.win.active .wbar { background: #f5f8fb; }
+.wname { flex: 1; min-width: 0; font-size: 13px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.wbtns { display: flex; flex: none; }
+.wbtn { width: 44px; height: 31px; border: 0; background: transparent; color: #333941; font-size: 14px; cursor: pointer; }
+.wbtn:hover { background: #dbe0e6; }
+.wbtn.close:hover { background: #c72b2b; color: #fff; }
+.wbody { flex: 1; overflow: auto; min-height: 0; }
+
+/* 文件浏览器窗口：工具条 / 面包屑 / 列表 / 确认条 / 状态行，自上而下 */
+/* 窗口的内容区是纵向排满的：工具条/面包屑固定，列表吃掉剩余高度，状态行常驻底部 */
+.fb, .pl, .pv { flex: 1; min-height: 0; display: flex; flex-direction: column; }
+.fbar {
+  flex: none; display: flex; flex-wrap: wrap; gap: 6px; align-items: center;
+  padding: 8px 10px; background: #f4f6f8; border-bottom: 1px solid #dfe3e8;
+}
+.fbtn {
+  border: 1px solid #c9d0d8; background: #fff; padding: 5px 9px; border-radius: 4px;
+  font-size: 13px; cursor: pointer; color: #1f1f1f;
+}
+.fbtn:hover { background: #eef1f4; }
+.fbtn:disabled { color: #99a2ad; cursor: not-allowed; border-color: #dfe3e8; }
+.fsort { border: 1px solid #c9d0d8; border-radius: 4px; padding: 4px 6px; background: #fff; font-size: 13px; }
+
+.crumbs {
+  flex: none; display: flex; flex-wrap: wrap; align-items: center; gap: 2px;
+  padding: 6px 10px; background: #fff; border-bottom: 1px solid #dfe3e8; font-size: 13px;
+}
+.cbtn { border: 0; background: transparent; color: #0078d4; cursor: pointer; padding: 2px 5px; border-radius: 3px; }
+.cbtn:hover { background: #eaf2fa; }
+.cbtn.cur { color: #1f1f1f; cursor: default; font-weight: 600; }
+.cbtn.cur:hover { background: transparent; }
+.csep { color: #8b949e; }
+
+.list { flex: 1; overflow: auto; min-height: 0; }
+table.files { width: 100%; border-collapse: collapse; font-size: 13px; }
+table.files th {
+  text-align: left; font-size: 12px; font-weight: 600; color: #5b636d;
+  padding: 6px 10px; background: #f4f6f8; border-bottom: 1px solid #dfe3e8; position: sticky; top: 0;
+}
+table.files td { padding: 5px 10px; border-bottom: 1px solid #eef1f4; }
+table.files tr.dir, table.files tr.file { cursor: default; }
+table.files tr:hover { background: #f2f6fa; }
+table.files tr.sel { background: #cce8ff; }
+td.name::before { content: ""; display: inline-block; width: 13px; height: 10px; margin-right: 6px; border-radius: 2px; }
+tr.dir td.name::before { background: linear-gradient(160deg, #f6c37c, #d19a4f); }
+tr.file td.name::before { background: linear-gradient(160deg, #e9eef4, #b9c2cc); }
+td.sz, td.tm { font-variant-numeric: tabular-nums; white-space: nowrap; }
+td.sz { width: 90px; text-align: right; }
+td.tm { width: 200px; }
+td.empty { color: #6b737c; padding: 16px 10px; }
+
+/* 确认条在窗口内，不用原生 confirm：原生弹窗不受窗口样式约束，会抢走整页焦点，
+   也放不下"共享目录里的数据会被删除，不可恢复"这种必须让人看清的文案。 */
+.pbar {
+  flex: none; display: flex; gap: 8px; align-items: center;
+  padding: 8px 10px; background: #fff6dc; border-top: 1px solid #e3c98a; font-size: 13px;
+}
+.pbar .ptext { flex: 1; min-width: 0; }
+.pbar input { border: 1px solid #b9c2cc; border-radius: 4px; padding: 5px 8px; min-width: 180px; }
+.pbar .pok { border: 1px solid #0078d4; background: #0078d4; color: #fff; border-radius: 4px; padding: 5px 10px; cursor: pointer; }
+.pbar .pcancel { border: 1px solid #c9d0d8; background: #fff; border-radius: 4px; padding: 5px 10px; cursor: pointer; }
+
+/* 状态行：后端的 why 原样落在这里。窗口底部常驻，不弹出去。 */
+.stat {
+  flex: none; min-height: 26px; padding: 6px 10px; font-size: 12.5px; color: #333941;
+  background: #f4f6f8; border-top: 1px solid #dfe3e8; line-height: 1.45; word-break: break-all;
+}
+.stat.err { color: #a02020; }
+
+/* 预览窗口 */
+.pvview { flex: 1; overflow: auto; min-height: 0; padding: 10px; background: #f7f8fa; }
+.pvview img { max-width: 100%; height: auto; display: block; }
+.pvview pre {
+  margin: 0; font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 12.5px; line-height: 1.5; white-space: pre-wrap; word-break: break-all;
+  background: #fff; border: 1px solid #dfe3e8; border-radius: 4px; padding: 10px;
+}
+.pvview .nopv { color: #5b636d; padding: 14px 0; }
+
+/* 个性化 */
+.pl .tip { flex: none; font-size: 12.5px; color: #5b636d; padding: 10px; line-height: 1.5; }
+.wplist { flex: 1; overflow: auto; min-height: 0; padding: 0 10px; }
+.wp {
+  display: flex; align-items: center; gap: 10px; width: 100%; text-align: left;
+  border: 1px solid #dfe3e8; background: #fff; border-radius: 4px; padding: 6px; cursor: pointer;
+  margin-bottom: 6px; color: #1f1f1f; font-size: 13px;
+}
+.wp:hover { background: #f2f6fa; }
+.wp .sw { width: 64px; height: 34px; border-radius: 3px; border: 1px solid #c9d0d8; flex: none; }
+
+/* ── 任务栏 ─────────────────────────────────────── */
+#taskbar {
+  position: absolute; left: 0; right: 0; bottom: 0; height: 48px; z-index: 1000;
+  display: flex; align-items: center; gap: 6px; padding: 0 8px;
+  background: #1f2430; color: #e8eef7;
+}
+#startBtn {
+  flex: none; height: 34px; padding: 0 14px; border: 1px solid #2a6ea8; border-radius: 4px;
+  background: #0078d4; color: #fff; cursor: pointer;
+}
+#startBtn:hover { background: #1084de; }
+#startBtn.on { background: #2a6ea8; }
+#tasks { flex: 1; min-width: 0; display: flex; gap: 6px; overflow: hidden; }
+.task {
+  flex: none; max-width: 180px; height: 34px; padding: 0 10px; border: 1px solid #3a4250;
+  border-radius: 4px; background: #2a3140; color: #e8eef7; cursor: pointer;
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 13px;
+}
+.task:hover { background: #35404f; }
+.task.active { background: #0078d4; border-color: #2a6ea8; color: #fff; }
+.task.mini { background: #2a3140; color: #99a2ad; border-style: dashed; }
+#tray { flex: none; margin-left: auto; display: flex; align-items: center; gap: 12px; font-size: 12.5px; }
+#who { color: #b7c1cc; }
+#clock { color: #fff; font-variant-numeric: tabular-nums; white-space: nowrap; }
+
+/* ── 开始菜单 / 右键菜单 ─────────────────────────── */
+#startMenu {
+  position: absolute; left: 8px; bottom: 56px; width: 296px; z-index: 1100;
+  background: #1f2430; color: #e8eef7; border-radius: 8px; padding: 10px;
+  box-shadow: 0 16px 44px rgba(0, 0, 0, .55); border: 1px solid #3a4250;
+}
+#startMenu .smHead { font-size: 12.5px; color: #99a2ad; margin: 2px 4px 8px; }
+#startApps { display: flex; flex-direction: column; }
+#startMenu button {
+  display: block; width: 100%; text-align: left; background: transparent; border: 0;
+  color: #e8eef7; padding: 9px 10px; border-radius: 4px; cursor: pointer; font-size: 13.5px;
+}
+#startMenu button:hover { background: #35404f; }
+#startMenu .smLogout { color: #ffd7d7; border-top: 1px solid #3a4250; margin-top: 4px; }
+
+#ctxMenu {
+  position: absolute; z-index: 1100; min-width: 196px; background: #2a3140; color: #e8eef7;
+  border-radius: 6px; padding: 4px; box-shadow: 0 14px 40px rgba(0, 0, 0, .5); border: 1px solid #3a4250;
+}
+#ctxMenu button {
+  display: block; width: 100%; text-align: left; background: transparent; border: 0;
+  color: #e8eef7; padding: 7px 10px; border-radius: 4px; cursor: pointer; font-size: 13px;
+}
+#ctxMenu button:hover { background: #35404f; }
+#ctxMenu .tip2 { font-size: 11.5px; color: #99a2ad; padding: 4px 10px 6px; }

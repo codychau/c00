@@ -176,6 +176,10 @@ public:
     // 刻意不遍历整张挂载表：网络挂载 stat 一下就可能把界面卡住。
     QVector<Nas::ExistingArray> existingArrays(const QStringList &localMountPoints) const;
     static QString nasrsBinaryPath();     // 打包/源码两种布局都找一遍
+    // 同一套布局的**候选表**（顺序与 nasrsBinaryPath 一致）。分开一份是为了
+    // 「文档服务」能在候选里挑第一个真认 docs 的，而不是拿到第一个"存在且可执行"
+    // 就用 —— 那一条在机器上留着旧 nasrs 时会选中旧引擎（见 engineSupportsDocs 的注释）。
+    static QStringList nasrsCandidates();
     // mergerfs 是发行版装的第三方二进制，找法与 nasrs 同一套：程序旁边
     // （AppImage 里是 usr/bin）→ ../lib → /usr/local/bin → /usr/bin → PATH。
     // 与 nasrs 共用一份发现逻辑是错的：mergerfs 由包管理器装到系统目录，
@@ -247,6 +251,26 @@ QVector<Step> planRaidfsUnmount(const QString &mountPoint) const;
 
     // 拆除常驻服务（停 + 禁用 + 删单元 + daemon-reload）。
     QVector<Step> planMirrorServiceRemove(const QString &volumeName) const;
+
+    // 网页版文档管理（nasrs docs serve）：写配置 → 写 systemd 单元 →
+    // daemon-reload → enable --now → is-active。全程连续 needsRoot，一次授权。
+    // 与镜像服务同一套形状（见 planMirrorService 的注释：单元要一个稳定、能被
+    // systemd 执行的引擎路径）。auth 由页面传：这一版只有 "none" 真被实现，
+    // 传别的值服务会如实打印"未实现"，不假装生效。
+    // 顺带放开端口：端口是这台机器上的公共资源，开与收都走同一个公共组件
+    // （见 Nas::firewallOpenRule 的注释）。防火墙种类与持久化位置由界面探测后
+    // 传进来 —— 计划自己不读机器状态，这样"没有防火墙"这种情形能被单测摆出来。
+    QVector<Step> planDocsInstall(const QString &root, int port, const QString &auth,
+                                  int systemdVersion, const Nas::FirewallEnv &fw) const;
+    // 只停服务（单元与配置留着，重开网页不用重装）。
+    QVector<Step> planDocsStop() const;
+    // 拆除：禁用并停止 + 删单元 + 删配置 + daemon-reload。
+    // 拆除并收回这一格开的那一条端口规则（只删这一条）。端口由界面从配置里读，
+    // 读不到时是 0：没有依据就不生成防火墙命令，不猜端口去删别人的规则。
+    QVector<Step> planDocsUninstall(int port, const Nas::FirewallEnv &fw) const;
+
+    // 单独放开一个端口（Jellyfin 那一格用；端口数字先过范围判据）。
+    QVector<Step> planFirewallOpen(int port, const Nas::FirewallEnv &fw) const;
 
     // 状态查询（只读，与 probe() 同类：不提权、不改任何东西）。
     struct MirrorStatus

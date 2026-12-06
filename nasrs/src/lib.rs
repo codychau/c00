@@ -16,3 +16,6 @@
 pub mod mirror;
 pub mod sync;
 pub mod meta;
+pub mod sha512;
+pub mod crypt;
+pub mod webdocs;

@@ -1025,6 +1025,9 @@ void NasPage::refresh()
     // 自己的成员列表，所以合并卷那套先落位（引擎、挂载点、策略），镜像再覆盖引擎。
     restoreMergerFromMeta();
     restoreMirrorFromMeta();
+
+    // 共享根的下拉要在 m_disks 建好之后填：挂载点是它的唯一来源。
+    fillDocsCombo();
 }
 
 // 盘位下面的彩线：哪些分区已经在某个阵列/合并卷里。
@@ -2344,6 +2347,28 @@ void NasPage::onAllFinished(bool success)
     // jellyfin 能不能读这个目录。答话的是 jellyfin 自己的身份（su + test -r），
     // 不是从权限模式推的 —— jellyfin 属于哪些组不是能从模式算出来的（见
     // planJellyfinReadCheck 的注释：本机 vol3 的媒体文件正是这种）。
+    if (kind == RunKind::FirewallOpen) {
+        const int port = m_pendingFwPort;
+        if (success) {
+            const QString persist = (m_fwEnv.kind == Nas::FirewallKind::Iptables)
+                ? (m_fwEnv.persistPath.isEmpty()
+                    ? "这一台没有 iptables 认的持久位置，重启后这条规则会丢（上面那行是实话）。"
+                    : QString::fromUtf8("已保存到 %1，重启后保持。").arg(m_fwEnv.persistPath))
+                : "重启后保持。";
+            setStatus(QString::fromUtf8("✅ 已放开 %1/tcp。%2").arg(port).arg(persist), false);
+        } else {
+            setStatus(QString::fromUtf8("❌ 放开 %1/tcp 没有成功").arg(port), true);
+            QMessageBox::warning(this, QString::fromUtf8("放开端口失败"),
+                QString::fromUtf8("放开 %1/tcp 没有成功。\n\n%2\n\n失败输出：\n%3\n\n"
+                                  "防火墙工具的写法由它自己的版本决定，这一步的输出就是它"
+                                  "说的话，不要按\u201c一般防火墙\u201d去猜。")
+                    .arg(port)                              // 数字与字符串不能混在同一次多参数 .arg 里
+                    .arg(failureDiagnosis(m_lastStepFail))
+                    .arg(m_lastStepFail.isEmpty() ? QString::fromUtf8("（无输出）") : m_lastStepFail));
+        }
+        return;
+    }
+
     if (kind == RunKind::JellyfinCheck) {
         const QString path = m_pendingJellyfinPath;
         const QString out = success ? m_lastStepOut : m_lastStepFail;
@@ -2376,6 +2401,43 @@ void NasPage::onAllFinished(bool success)
                                   "**本工具不会自动改媒体目录的权限** —— 那是你的文件，改属主影响的不"
                                   "止 Jellyfin 一家（SMB 映射用户、其他服务都跟着变）。")
                     .arg(path, modeLine.isEmpty() ? QString::fromUtf8("（没读到 ls -ld 的输出）") : modeLine));
+        }
+    }
+
+    // 网页文档服务：完成时点名"哪个目录、哪个端口"，并说清这一版没有认证。
+    // 徽标在这里重新问一次 systemd —— 那批命令退出码 0 只意味着 is-active 那条
+    // 当时过了，重开页面时它未必还在跑（别人会 systemctl）。
+    if (kind == RunKind::DocsInstall || kind == RunKind::DocsStop
+        || kind == RunKind::DocsRemove) {
+        refreshDocsStatus();
+        const QString verb = (kind == RunKind::DocsInstall) ? QString::fromUtf8("安装并启动")
+                         : (kind == RunKind::DocsStop)      ? QString::fromUtf8("停止")
+                                                            : QString::fromUtf8("拆除");
+        if (success) {
+            QString note;
+            if (kind == RunKind::DocsInstall)
+                note = QString("共享根 %1，端口 %2。本机地址 http://127.0.0.1:%2，"
+                               "局域网里换成 本机IP:%2。\n这一版没有认证：同网段知道端口的人"
+                               "就能读写这个目录。上传落盘的文件属主是 root。")
+                       .arg(m_pendingDocsRoot).arg(m_pendingDocsPort);
+            else if (kind == RunKind::DocsStop)
+                note = "服务已停。单元与配置留着，重开不用重装；开机自启仍然开着，重启会"
+                       "自己起来。要连自启一起关掉，点「拆除」。";
+            else
+                note = "单元与配置已删（daemon-reload 已跑）。共享目录里的文件一个都没动。";
+            setStatus(QString::fromUtf8("✅ %1网页文档服务：\n%2").arg(verb, note), false);
+        } else {
+            setStatus(QString::fromUtf8("❌ %1网页文档服务没有成功").arg(verb), true);
+            const QString out = m_lastStepFail;
+            QMessageBox::warning(this, QString::fromUtf8("网页文档服务操作失败"),
+                QString::fromUtf8("%1 网页文档服务没有成功。\n\n%2\n\n失败输出：\n%3\n\n"
+                                  "服务起不来先看 journalctl -u %4。单元文件在 %5，配置在 %6 —— "
+                                  "这两条是本程序写下去的，可以直接看。")
+                    .arg(verb, failureDiagnosis(out),
+                         out.isEmpty() ? QString::fromUtf8("（无输出）") : out,
+                         QString::fromUtf8(Nas::kDocsUnitName),
+                         QString::fromUtf8(Nas::kDocsUnitPath),
+                         QString::fromUtf8(Nas::kDocsConfigPath)));
         }
     }
 
@@ -3847,6 +3909,112 @@ QWidget *NasPage::buildExtensionsTab()
     intro->setWordWrap(true);
     v->addWidget(intro);
 
+    // ── 网页版文档管理 ──
+    // 位置在电视墙上面：这一格是"装一个常驻服务"，电视墙是"扫一次目录"，
+    // 前者的后果（写 /etc、起 root 进程、开一个网络端口）比后者重。
+    auto *docs = new QGroupBox("网页版文档管理 · 浏览器里的共享目录");
+    auto *docsv = new QVBoxLayout(docs);
+
+    auto *dDesc = new QLabel(
+        "在浏览器里用一个仿 Windows 的桌面浏览共享目录：浏览、预览、下载、上传、"
+        "新建文件夹、重命名、删除，壁纸可换。范围只在所选目录之内 —— 越界（`..`、"
+        "绝对路径、符号链接逃逸）由**服务端**拒，不是靠界面守。服务由 systemd 管，"
+        "以 root 跑，所以上传落盘的文件属主是 root。");
+    dDesc->setWordWrap(true);
+    dDesc->setProperty("role", "mute");
+    docsv->addWidget(dDesc);
+
+    auto *dRow = new QHBoxLayout();
+    dRow->addWidget(new QLabel("共享目录"));
+    m_docsRoot = new QComboBox();
+    m_docsRoot->setToolTip("只列 /mnt 下的挂载点。/mnt 本身不能当共享根：那是挂载容器，"
+                           "以后挂上的 U 盘会一起被共享。");
+    dRow->addWidget(m_docsRoot, 1);
+    dRow->addWidget(new QLabel("端口"));
+    m_docsPort = new QSpinBox();
+    m_docsPort->setRange(1024, 65535);
+    m_docsPort->setValue(Nas::kDocsDefaultPort);
+    m_docsPort->setToolTip("1024–65535。这一版没有认证，端口只在内网里暴露。");
+    dRow->addWidget(m_docsPort);
+    docsv->addLayout(dRow);
+
+    // 三个模式都摆出来，是为了把"后面要接哪一种"写清楚。只有第一项被实现，
+    // 另两项是灰的 —— 一个点了会生效、而实际不生效的按钮是假的安全感。
+    m_docsAuthNone = new QRadioButton("暂时不认证（占位）");
+    m_docsAuthNone->setChecked(true);
+    m_docsAuthSystem = new QRadioButton("跟随系统账密（验 /etc/shadow 里的 SHA-512 crypt）");
+    m_docsAuthSystem->setEnabled(false);
+    m_docsAuthSystem->setToolTip("未实现。算法在 nasrs 里已经对着 openssl 验过，"
+                                 "登录链路还没接。这一项点了不会生效，所以是灰的。");
+    m_docsAuthLocal = new QRadioButton("本工具自研账密（nasrs 自己保存哈希）");
+    m_docsAuthLocal->setEnabled(false);
+    m_docsAuthLocal->setToolTip("未实现。同上。");
+    docsv->addWidget(m_docsAuthNone);
+    docsv->addWidget(m_docsAuthSystem);
+    docsv->addWidget(m_docsAuthLocal);
+
+    m_docsAuthNote = new QLabel();
+    m_docsAuthNote->setWordWrap(true);
+    m_docsAuthNote->setTextFormat(Qt::RichText);
+    m_docsAuthNote->setProperty("role", "note");
+    docsv->addWidget(m_docsAuthNote);   // 文案由 refreshDocsStatus 写：必须与后端真跑的模式同源
+
+    auto *dMeta = new QHBoxLayout();
+    m_docsStatus = new QLabel("尚未安装。安装会写一个 systemd 单元并启动它。");
+    m_docsStatus->setWordWrap(true);
+    m_docsStatus->setProperty("role", "mute");
+    m_docsPill = new QLabel("未安装");
+    m_docsPill->setProperty("role", "pill");
+    dMeta->addWidget(m_docsStatus, 1);
+    dMeta->addSpacing(8);
+    dMeta->addWidget(m_docsPill);
+    docsv->addLayout(dMeta);
+
+    // systemd 版本写在安装之前看得见：这一格的单元正文是按它裁的，
+    // 老 systemd 上少的那一道防护要提前说，不能等上传失败再倒推。
+    m_docsSysd = new QLabel("正在读 systemd 版本…");
+    m_docsSysd->setWordWrap(true);
+    m_docsSysd->setTextFormat(Qt::RichText);
+    m_docsSysd->setProperty("role", "mute");
+    docsv->addWidget(m_docsSysd);
+
+    // 防火墙这一行写"用哪套、重启后保不保持"，在安装之前就能看见：开端口是
+    // 这台机器上的公共改动，不是这一格私有的事。三种工具的持久化语义各不相同
+    // （firewalld 要 --reload、ufw 自带、iptables 要另存到本机认的路径），
+    // 写死任何一种都会在换机器时变成假话。
+    m_docsFw = new QLabel("正在探测本机防火墙…");
+    m_docsFw->setWordWrap(true);
+    m_docsFw->setTextFormat(Qt::RichText);
+    m_docsFw->setProperty("role", "mute");
+    docsv->addWidget(m_docsFw);
+
+    auto *dBtn = new QHBoxLayout();
+    m_docsInstallBtn = new QPushButton("安装并启动");
+    m_docsInstallBtn->setToolTip("写配置与单元、daemon-reload、enable --now、is-active。"
+                                 "一次授权，按序执行，任何一步失败就停。");
+    m_docsStopBtn = new QPushButton("停止");
+    m_docsStopBtn->setToolTip("只停服务。单元与配置留着，重开不用重装。");
+    m_docsRemoveBtn = new QPushButton("拆除");
+    m_docsRemoveBtn->setToolTip("禁用并停止 + 删单元 + 删配置 + daemon-reload。不碰共享目录里的文件。");
+    m_docsOpenBtn = new QPushButton("打开网页");
+    m_docsOpenBtn->setToolTip("用本机浏览器打开这一格填的端口。地址在局域网里同样能用。");
+    dBtn->addWidget(m_docsInstallBtn);
+    dBtn->addWidget(m_docsStopBtn);
+    dBtn->addWidget(m_docsRemoveBtn);
+    dBtn->addWidget(m_docsOpenBtn);
+    dBtn->addStretch(1);
+    docsv->addLayout(dBtn);
+
+    connect(m_docsInstallBtn, &QPushButton::clicked, this, &NasPage::onDocsInstallClicked);
+    connect(m_docsStopBtn, &QPushButton::clicked, this, &NasPage::onDocsStopClicked);
+    connect(m_docsRemoveBtn, &QPushButton::clicked, this, &NasPage::onDocsRemoveClicked);
+    connect(m_docsOpenBtn, &QPushButton::clicked, this, &NasPage::onDocsOpenClicked);
+    // 这一格要真的摆进布局。只建 QGroupBox 和它的内部布局、不 addWidget，
+    // 它就是一个没有父的顶层控件 —— 页面上根本不存在，而代码看起来"写完了"。
+    // （我第一版就是这样，探针里 10 条断言全挂，包括"徽标不存在"这种看着像
+    // 断言写坏了的现象。）
+    v->addWidget(docs);
+
     // ── 电视墙 ──
     auto *tv = new QGroupBox("电视墙 · 影视库只读索引");
     auto *tvv = new QVBoxLayout(tv);
@@ -3980,6 +4148,16 @@ QWidget *NasPage::buildExtensionsTab()
                              "目录是 660 而 jellyfin 不在那个组时，只看属主是看不出问题的。");
     jfBtns->addWidget(m_jfCheckBtn);
     connect(m_jfCheckBtn, &QPushButton::clicked, this, &NasPage::onJellyfinCheckClicked);
+
+    // 放开 8096 走的是和文档服务同一条公共组件。Jellyfin 装完之后局域网连不上，
+    // 十有八九是这一条 —— 而这一格原来只说"局域网里 http://本机:8096"，把
+    // 防火墙的事留给用户自己猜。
+    m_jfFwBtn = new QPushButton("放开 8096/tcp（本机防火墙）");
+    m_jfFwBtn->setToolTip("按本机真有的防火墙工具加一条规则：firewalld 加区域配置并 reload，"
+                           "ufw 加规则，iptables 加规则并保存到本机认的持久文件。"
+                           "只加这一条端口，不整表重置。");
+    jfBtns->addWidget(m_jfFwBtn);
+    connect(m_jfFwBtn, &QPushButton::clicked, this, &NasPage::onJellyfinFirewallClicked);
     jfv->addLayout(jfBtns);
 
     auto *jfnote = new QLabel(
@@ -3996,6 +4174,12 @@ QWidget *NasPage::buildExtensionsTab()
     v->addStretch(1);
     refreshTvDeps();
     refreshJellyfinBox();
+    // 起页面时读一次真状态（不缓存），并填一次共享根候选。这两条放在最后：
+    // 徽标与状态行这时已经建好，读到的东西才有落点。
+    fillDocsCombo();
+    readSystemdVersion();
+    readFirewallEnv();
+    refreshDocsStatus();
     // 滚动包一层。不包的话扩展页内容多高就占多高（实测 700px），而标签页
     // 必须同高，导出页（258px）下面就只剩一片空白。包了之后窗口给多高用
     // 多高，超出才出滚动条 —— 标签页高度不再被最高那页顶起来。
@@ -4395,18 +4579,23 @@ void NasPage::onJellyfinStartStopClicked()
 // 打开 Jellyfin 自己的界面。首次初始化就在这一格里跑（建管理员、建库）。
 void NasPage::onJellyfinOpenClicked()
 {
-    const QString url = NasController::jellyfinLocalUrl();
+    openLocalUrl(NasController::jellyfinLocalUrl(),
+                 QString::fromUtf8("第一次用要在里面跑初始化向导（建管理员、建库）。"));
+}
 
-    // ① 有浏览器就直接起它，不经过 mime 数据库（那条在没配置过的机器上静默失败）
+// 打开本机服务。这一份被 Jellyfin 与网页文档共用：两条路的"打不开"必须说同一套话。
+// ① 有浏览器就直接起它，不经过 mime 数据库（那条在没配置过的机器上静默失败）
+// ② 退到 xdg-open，收它的 stderr —— 失败必须说出来，不能点了没动静
+// ③ 两条都没有就把地址报出来：粘到任何一台能连这台机器的电脑上都一样用。
+void NasPage::openLocalUrl(const QString &url, const QString &successNote)
+{
     const QString browser = browserExe();
     if (!browser.isEmpty() && QProcess::startDetached(browser, { url })) {
-        setStatus(QString::fromUtf8("已用 %1 打开：%2。第一次用要在里面跑初始化向导"
-                                    "（建管理员、建库）。").arg(QFileInfo(browser).fileName(), url),
-                  false);
+        setStatus(QString::fromUtf8("已用 %1 打开：%2。%3")
+                      .arg(QFileInfo(browser).fileName(), url, successNote), false);
         return;
     }
 
-    // ② 退到 xdg-open，收它的 stderr —— 失败必须说出来，不能点了没动静
     const QString launcher = QStandardPaths::findExecutable("xdg-open");
     if (!launcher.isEmpty()) {
         auto *p = new QProcess(this);
@@ -4431,8 +4620,312 @@ void NasPage::onJellyfinOpenClicked()
 
     QMessageBox::warning(this, QString::fromUtf8("这台机器没有浏览器"),
         QString::fromUtf8("本机找不到浏览器，也没有 xdg-open。地址是 %1，"
-                          "粘到你自己电脑的浏览器里就能用（局域网地址是 http://本机IP:8096）。")
+                          "粘到你自己电脑的浏览器里就能用（局域网里同一个地址换成 本机IP:端口）。")
             .arg(url));
+}
+
+// ── 网页版文档管理：下拉数据源 / 状态 / 安装 / 停止 / 拆除 / 打开 ─────
+//
+// 这一格守的一条：共享根**只能**是 /mnt 下的挂载点。所以界面不给自由文本输入框，
+// 只给下拉 —— 判据只有做成"人只能照做的形状"才守得住（服务端 canon_root 再判
+// 一次，因为配置文件是人在终端里改得动的东西）。
+
+void NasPage::fillDocsCombo()
+{
+    QStringList mps;
+    for (const NasBoardWidget::Disk &d : m_disks)
+        if (!d.mountpoint.isEmpty()) mps << Container::hostViewPath(d.mountpoint);
+    const QStringList cands = Nas::docsRootCandidates(mps);
+
+    // 保留当前选择：refresh 在安装/停止之后会再跑，把用户刚选的目录弹回第一项，
+    // 等于在点安装之前偷偷改掉"我选的是哪个"。
+    const QString keep = m_docsRoot->currentData().toString();
+    m_docsRoot->blockSignals(true);
+    m_docsRoot->clear();
+    for (const QString &c : cands)
+        m_docsRoot->addItem(c, c);
+    if (!keep.isEmpty()) {
+        const int k = m_docsRoot->findData(keep);
+        if (k >= 0) m_docsRoot->setCurrentIndex(k);
+    }
+    m_docsRoot->blockSignals(false);
+
+    if (cands.isEmpty() && m_docsStatus)
+        m_docsStatus->setText("没有 /mnt 下的挂载点可选。先在「文件挂载」页挂载一个分区 —— "
+                              "这一格的下拉只有 /mnt 下的挂载点（/mnt 本身不能当共享根）。");
+}
+
+// 服务状态：问 systemd，不缓存。缓存的状态在用户自己 systemctl 之后就是假话。
+void NasPage::refreshDocsStatus()
+{
+    auto *p = new QProcess(this);
+    connect(p, QOverload<int, QProcess::ExitStatus>::of(&QProcess::finished), this,
+            [this, p](int code, QProcess::ExitStatus status) {
+                const QString out = QString::fromUtf8(p->readAllStandardOutput()).trimmed();
+                p->deleteLater();
+                if (status != QProcess::NormalExit) {
+                    m_docsPill->setText("读不到");
+                    setRole(m_docsPill, "pill-warn");
+                    m_docsStatus->setText("systemctl 没有答话（授权被拒？没有 systemd？）。"
+                                          "这一格不猜服务状态。");
+                    return;
+                }
+                // 判据不是 is-active 的输出。本机实测：对**不存在**的单元，
+                // is-active 也回 "inactive"（退出码 4）。所以"没装过"与"装过、
+                // 停着"在 is-active 里是同一个词 —— 而这两个的下一步动作不一样
+                // （重装 vs 启动）。用 LoadState 分：not-found = 单元不在，
+                // loaded 才看 ActiveState。
+                QString load, active, frag;
+                for (const QString &l : out.split(QChar('\n'))) {
+                    const QString t = l.trimmed();
+                    if (t.startsWith("LoadState="))     load = t.mid(10);
+                    if (t.startsWith("ActiveState="))   active = t.mid(12);
+                    if (t.startsWith("FragmentPath="))  frag = t.mid(13);
+                }
+                if (load == QLatin1String("not-found")) {
+                    m_docsPill->setText("未安装");
+                    setRole(m_docsPill, "pill");
+                } else if (active == QLatin1String("active")) {
+                    m_docsPill->setText("运行中");
+                    setRole(m_docsPill, "pill-ok");
+                } else if (active == QLatin1String("inactive")) {
+                    m_docsPill->setText("已停止（单元还在）");
+                    setRole(m_docsPill, "pill-warn");
+                } else {
+                    // activating / failed / 读不出的一律原样写出来，不套进上面三种
+                    m_docsPill->setText("状态：" + (active.isEmpty() ? "读不到" : active));
+                    setRole(m_docsPill, "pill-warn");
+                }
+
+                // 配置里的实际值：0640、root 组 —— 普通用户读不到。读不到就明说，
+                // 绝不显示"配置里的端口是 8097"（那是编出来的）。
+                QFile f(QString::fromUtf8(Nas::kDocsConfigPath));
+                const bool readable = f.open(QIODevice::ReadOnly | QIODevice::Text);
+                m_docsConfigPort = 0;   // 读不到就是"没有依据"，拆除时不生成收回端口的命令
+                if (readable) {
+                    const QString cfg = QString::fromUtf8(f.readAll());
+                    f.close();
+                    QString real, pr, au;
+                    for (const QString &l : cfg.split(QChar('\n'))) {
+                        const QString t = l.trimmed();
+                        if (t.startsWith("root =")) real = t.mid(6).trimmed();
+                        if (t.startsWith("port =")) pr = t.mid(6).trimmed();
+                        if (t.startsWith("auth =")) au = t.mid(6).trimmed();
+                    }
+                    // 拆除时要收回的是配置里这一条端口规则，不是界面填的那个数
+                    // （装完之后改过界面端口不重启服务，配置才是真相）。
+                    m_docsConfigPort = pr.toInt();
+                    m_docsStatus->setText(QString("配置里实际生效的：共享根 %1，端口 %2，认证 %3。"
+                                                  "这一份是从 %4 读出来的，不是从界面填的值推的。")
+                                              .arg(real).arg(pr)
+                                              .arg(au).arg(QString::fromUtf8(Nas::kDocsConfigPath)));
+                    // 后端真跑的模式只认配置这一个来源。界面那三个单选是说明
+                    // "后面要接哪一种"，不能拿它当"当前是什么"。
+                    m_docsAuthNote->setText(au == QLatin1String("none")
+                        ? QString("<b>这一版没有认证（auth = none）。</b>同网段里知道这个端口的人"
+                                  "就能读写共享目录。<br>「跟随系统账密」用的 SHA-512 crypt 已对着 "
+                                  "openssl 逐字符验过（nasrs 的 cargo test），登录链路还没接，"
+                                  "所以那两项是灰的。")
+                        : QString("配置写的认证模式是 %1。<b>本服务只实现 none（不认证）</b>，"
+                                  "服务起时会如实打印「未实现，按 none 跑」。").arg(au));
+                } else {
+                    const QString root = m_docsRoot->currentData().toString();
+                    m_docsStatus->setText(QString("这一格现在填的：共享根 %1，端口 %2。配置文件 %3 是 "
+                                                  "0640（root 组），普通用户读不到 —— 实际生效的根与端口"
+                                                  "这里读不到，我不编。")
+                                              .arg(root).arg(m_docsPort->value())
+                                              .arg(QString::fromUtf8(Nas::kDocsConfigPath)));
+                    m_docsAuthNote->setText(
+                        "<b>这一版没有认证（后端只实现 auth = none）。</b>同网段里知道这个端口的人"
+                        "就能读写共享目录。<br>「跟随系统账密」用的 SHA-512 crypt 已对着 openssl "
+                        "逐字符验过（nasrs 的 cargo test 全过），登录链路还没接，所以那两项是灰的。");
+                }
+            });
+    // 一次 show 拿齐三个属性（is-active 的单词分不出"没装过"与"停着"，见上）
+    p->start("systemctl", { "show", QString::fromUtf8(Nas::kDocsUnitName),
+                            "-p", "LoadState", "-p", "ActiveState", "-p", "FragmentPath" });
+}
+
+// 读这台机器真跑着的 systemd 版本。非提权命令（systemd-analyze --version 普通用户
+// 就能跑），失败就说读不到，不猜一个版本号。
+void NasPage::readSystemdVersion()
+{
+    auto *p = new QProcess(this);
+    connect(p, QOverload<int, QProcess::ExitStatus>::of(&QProcess::finished), this,
+            [this, p](int code, QProcess::ExitStatus status) {
+                const QString out = QString::fromUtf8(p->readAllStandardOutput());
+                p->deleteLater();
+                m_docsSystemdVersion = Nas::parseSystemdVersion(out);
+                if (m_docsSystemdVersion >= 240)
+                    m_docsSysd->setText(QString("systemd 版本 %1（本机读出）。单元里的沙盒："
+                                                "系统目录只读 + <b>只放开共享目录那一支</b>。")
+                                            .arg(m_docsSystemdVersion));
+                else if (m_docsSystemdVersion > 0)
+                    m_docsSysd->setText(QString("systemd 版本 %1（本机读出）。"
+                                                "<b>ReadWritePaths 是 240 才有的</b> —— "
+                                                "strict 配上它才会把共享目录留成可写，"
+                                                "这一版没有，所以退成 ProtectSystem=yes"
+                                                "（只锁 /usr /boot /efi）。少一道防护，"
+                                                "比服务起得来、上传悄悄失败好。")
+                                            .arg(m_docsSystemdVersion));
+                else
+                    m_docsSysd->setText("读不到 systemd 版本（systemd-analyze 不在，或没答话）。"
+                                        "<b>不猜版本</b>：单元退成 ProtectSystem=yes 那一套"
+                                        "（只锁 /usr /boot /efi，共享目录仍可写）。");
+            });
+    p->start("systemd-analyze", { "--version" });
+}
+
+// 本机用哪套防火墙。"装了"与"在跑"必须分开读 —— 装了 firewalld 而没跑时给它
+// 加规则，规则进的是区域配置文件，运行时根本不拦，加与不加外部都能连上，
+// 界面会显示已放开而什么都没改。is-active 对普通用户就能跑（本机实测），
+// 退出码 0 = 在跑。
+void NasPage::readFirewallEnv()
+{
+    const bool fwRunning = (QProcess::execute("systemctl",
+                             { "is-active", "firewalld" }) == 0);
+    const bool ufwPresent  = !QStandardPaths::findExecutable("ufw").isEmpty();
+    const bool iptPresent  = !QStandardPaths::findExecutable("iptables").isEmpty();
+    const bool sysconfig   = QFileInfo(QString::fromUtf8("/etc/sysconfig/iptables")).exists();
+    const bool debianDir   = QFileInfo(QString::fromUtf8("/var/lib/iptables")).isDir();
+    m_fwEnv = Nas::makeFirewallEnv(fwRunning, ufwPresent, iptPresent, sysconfig, debianDir);
+
+    QString text;
+    switch (m_fwEnv.kind) {
+    case Nas::FirewallKind::Firewalld:
+        text = "防火墙：firewalld 在跑（本机读出）。安装时顺带把这一格填的端口加进"
+               "<b>区域配置并 --reload</b> —— 只 --permanent 不 reload，规则不进运行时："
+               "界面说已放开而外部连不上、没有任何报错，就是这一条。重启后保持。";
+        break;
+    case Nas::FirewallKind::Ufw:
+        text = "防火墙：ufw（firewalld 没在跑）。加一条规则，立即作用，重启后保持。";
+        break;
+    case Nas::FirewallKind::Iptables:
+        text = m_fwEnv.persistPath.isEmpty()
+            ? QString("防火墙：iptables（firewalld 没在跑、ufw 没装）。规则是<b>运行时的</b>，"
+                      "而本机没有 iptables 认的持久化位置（/etc/sysconfig/iptables 与 "
+                      "/var/lib/iptables 都不存在）—— <b>不承诺重启后保持</b>，"
+                      "也不把规则写进没人读的文件。")
+            : QString("防火墙：iptables（firewalld 没在跑、ufw 没装）。加规则并保存到 %1"
+                      "（本机认的那个持久位置）。重启后保持。").arg(m_fwEnv.persistPath);
+        break;
+    case Nas::FirewallKind::None:
+        text = "防火墙：本机没有防火墙工具（firewalld / ufw / iptables 都没找到）。"
+               "端口本来就能连，<b>安装时不改防火墙</b>。";
+        break;
+    }
+    if (m_fwEnv.kind != Nas::FirewallKind::Firewalld &&
+        !QStandardPaths::findExecutable("firewall-cmd").isEmpty())
+        text += QString(" 注：firewalld 装着<b>但没在跑</b> —— 给它加规则进的是区域配置，"
+                        "运行时根本不拦，加与不加一样。所以这一格选的是上面那套。");
+    m_docsFw->setText(text);
+}
+
+void NasPage::onDocsInstallClicked()
+{
+    const QString root = m_docsRoot->currentData().toString();
+    const int port = m_docsPort->value();
+    const QString rErr = Nas::validateDocsRoot(root);
+    if (!rErr.isEmpty()) { setStatus("共享目录：" + rErr, true); return; }
+    const QString pErr = Nas::validateDocsPort(port);
+    if (!pErr.isEmpty()) { setStatus("端口：" + pErr, true); return; }
+    if (!m_env.nasrsBinary) {
+        setStatus("找不到 nasrs 引擎（本程序的自研引擎，镜像那页用它）。"
+                  "这一格不能凭空起服务 —— 先把引擎装上。", true);
+        return;
+    }
+    // 传给控制器的是 none。页面就算点了 system 也不传 system：那会写一份
+    // "界面上写着跟随系统账密、服务按不认证跑"的配置 —— 假的安全，比没有安全更糟。
+    const QString auth = "none";
+    const QVector<NasController::Step> steps =
+        m_ctl.planDocsInstall(root, port, auth, m_docsSystemdVersion, m_fwEnv);
+    if (steps.isEmpty()) {
+        setStatus("计划没生成（引擎找不到，或共享根/端口不合法），已中止。", true);
+        return;
+    }
+    // 确认框的标题里带着"没有认证"这一句：这一格开的是整一个网络端口，
+    // 授权闸上写的必须是真状态，不能只写在页面上面一行小字里。
+    const auto go = confirmSteps(steps, "安装并启动网页文档服务（这一版没有认证）");
+    if (go.isEmpty()) return;
+    m_pendingDocsRoot = root;
+    m_pendingDocsPort = port;
+    m_pendingRun = RunKind::DocsInstall;
+    m_docsPill->setText("安装中…");
+    setRole(m_docsPill, "pill-warn");
+    runPrivPlan(go, privLabel(go));
+}
+
+void NasPage::onDocsStopClicked()
+{
+    const auto steps = m_ctl.planDocsStop();
+    if (steps.isEmpty()) { setStatus("计划没生成，已中止。", true); return; }
+    m_pendingRun = RunKind::DocsStop;
+    m_docsPill->setText("停止中…");
+    setRole(m_docsPill, "pill-warn");
+    runPrivPlan(steps, privLabel(steps));
+}
+
+// 拆除要确认：它删的是这一格自己写的两个文件（单元 + 配置）。共享目录里的
+// 文件一个都不动 —— 这一句写在确认框里，不写在按钮的 tooltip 里。
+void NasPage::onDocsRemoveClicked()
+{
+    // 顺带收回这一格开的那一条端口规则。端口从配置读（m_docsConfigPort）：
+    // 配置读不到时是 0，计划不生成任何防火墙命令 —— 没有依据时猜一个端口去删，
+    // 删掉的是别人开的规则。这一句写在确认框里，人在按"是"之前要看到它。
+    const bool hasPort = m_docsConfigPort >= 1024;
+    const QString fwLine = (m_fwEnv.kind == Nas::FirewallKind::None)
+        ? QString::fromUtf8("本机没有防火墙工具，端口本来就能连，不改防火墙。")
+        : (hasPort
+            ? QString::fromUtf8("顺带收回端口 %1/tcp（只删这一条，不整表重置）。").arg(m_docsConfigPort)
+            : QString::fromUtf8("配置读不到（0640，root 组），<b>端口不收回</b>："
+                                "没有依据就不猜端口去删，那条规则留在机器上，"
+                                "要收就手动防火墙命令删它。"));
+
+    const auto r = QMessageBox::question(this, QString::fromUtf8("拆除网页文档服务"),
+        QString("将停用并停止 %1，删掉单元文件与配置文件，然后 daemon-reload。\n\n"
+                "只删这一格自己写的两个文件（%2 与 %3），不碰共享目录里的任何文件。\n"
+                "上传落盘的文件属主是 root，拆除服务不会把它们删掉。\n%4")
+            .arg(QString::fromUtf8(Nas::kDocsUnitName),
+                 QString::fromUtf8(Nas::kDocsUnitPath),
+                 QString::fromUtf8(Nas::kDocsConfigPath), fwLine),
+        QMessageBox::Yes | QMessageBox::No, QMessageBox::No);
+    if (r != QMessageBox::Yes) return;
+    const auto steps = m_ctl.planDocsUninstall(m_docsConfigPort, m_fwEnv);
+    if (steps.isEmpty()) { setStatus("计划没生成，已中止。", true); return; }
+    m_pendingRun = RunKind::DocsRemove;
+    m_docsPill->setText("拆除中…");
+    setRole(m_docsPill, "pill-warn");
+    runPrivPlan(steps, privLabel(steps));
+}
+
+// Jellyfin 的 8096。计划走公共组件（Nas::firewallOpenRule），这一格不重写
+// ufw/iptables 的细节：三份各自实现的话，第三份的 --reload/持久化一定与
+// 前面两份不一致（这是把开端口做成公共组件的全部理由）。
+void NasPage::onJellyfinFirewallClicked()
+{
+    const int port = 8096;   // Jellyfin 的默认端口。这一格只讲 Jellyfin，写死
+    const auto steps = m_ctl.planFirewallOpen(port, m_fwEnv);
+    if (steps.isEmpty()) {
+        setStatus(m_fwEnv.kind == Nas::FirewallKind::None
+            ? QString::fromUtf8("本机没有防火墙工具，8096 本来就能连，没有可加的规则。")
+            : QString::fromUtf8("计划没生成（端口不合法？），已中止。"), true);
+        return;
+    }
+    const auto go = confirmSteps(steps, QString::fromUtf8("放开 8096/tcp（%1）")
+                                        .arg(Nas::firewallOpenLabel(m_fwEnv.kind, port)));
+    if (go.isEmpty()) return;
+    m_pendingRun = RunKind::FirewallOpen;
+    m_pendingFwPort = port;
+    runPrivPlan(go, privLabel(go));
+}
+
+void NasPage::onDocsOpenClicked()
+{
+    // 地址用这一格填的端口。实际生效的端口读不到（配置 0640），所以这一句要说清
+    // 是"这一格填的"，不能让人以为打不开是服务的问题。
+    const QString url = QString("http://127.0.0.1:%1").arg(m_docsPort->value());
+    openLocalUrl(url, QString::fromUtf8("这一版没有认证。端口是这一格填的值；"
+                                        "局域网里换成 本机IP:同样的端口。"));
 }
 
 // jellyfin 能不能读建库要填的那个目录。以 jellyfin 自己的身份问内核，

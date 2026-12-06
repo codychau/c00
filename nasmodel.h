@@ -237,6 +237,116 @@ constexpr int kMergerMinMembers = 2;
 // validateMountPoint 收）并且和这一格说的一句话一致。
 constexpr const char kMergerDefaultMount[] = "/mnt/mfs";
 
+// ── 网页版文档管理（nasrs docs serve）────────────────────
+//
+// 单元名、单元路径、配置路径这三条是**界面与后端共用的字面量**：Rust 侧
+// nasrs/src/webdocs.rs 的 CONFIG_PATH 是同一条。改一处必须改另一处 —— 两边各读
+// 各的，服务就会对一个"界面以为写了、实际没写"的配置起，页面上的端口与实际
+// 监听的端口不一致（这一类不一致没有任何报错，只有"网页打不开"）。
+constexpr const char kDocsUnitName[]  = "nasrs-docs";
+constexpr const char kDocsUnitPath[]  = "/etc/systemd/system/nasrs-docs.service";
+constexpr const char kDocsConfigPath[] = "/etc/nasrs-docs.conf";
+constexpr int        kDocsDefaultPort  = 8097;
+
+// 共享根的硬规定：**必须是 /mnt 下的真子目录**。返回拒绝原因，空串 = 合法。
+// /mnt 本身不行：那是挂载容器，把 /mnt 共享出去等于把机器上所有挂载点（包括
+// 以后插上的 U 盘）一起挂到网上。
+// 这一条在服务里再判一次（webdocs.rs 的 canon_root）：配置文件是人在终端里
+// 改得动的东西，界面的判据护不住它。两边的判据必须是同一条。
+QString validateDocsRoot(const QString &path);
+
+// 端口范围。1–1023 是系统保留端口（这一层不往那儿放）。
+// 服务端口的范围判据（网页文档、Jellyfin、放开端口共用一份）。
+QString validateServicePort(int port);
+QString validateDocsPort(int port);
+
+// 配置正文（key = value 一行一条，与 Rust 侧 parse_cfg 的键一一对应）。
+// 用拼接而不是 .arg：路径里出现 % 会被 .arg 当占位符吃掉。
+QString docsConfigText(const QString &root, int port, const QString &auth,
+                       const QString &wallpaper);
+
+// systemd 版本号（"systemd 255 (v255-69.oe2609)" 里的 255）。读不到返回 0。
+int parseSystemdVersion(const QString &text);
+
+// 这个引擎认不认 `docs`。判据是它自己的 usage 输出（旧版打"第一个参数必须是
+// mirror"）。签名收输出而不是自己跑进程：这一层因此可单测，探针可以把真机器上
+// 真跑出来的两个引擎的输出直接喂进来。判"退出码"是不行的：验引擎时没有配置可读，
+// 新引擎也退非零（见 nascontroller.cpp 的 candidateSupportsDocs）。
+// 为什么需要这一条：见 candidateSupportsDocs 上的注释（旧引擎会赢，服务起不来，
+// 界面显示安装成功，没有报错）。
+bool engineSupportsDocs(const QString &output);
+
+// systemd 单元正文（root 跑，沙盒只放开共享目录那一支）。bin 为空返回空串。
+// systemdVersion 是这台机器上真跑着的 systemd 版本（页面读 systemd-analyze --version
+// 得到，读不到传 0）。沙盒那几条是**分版本引进**的，不是全都一直存在：
+//   ProtectSystem 227 / RestrictAddressFamilies 231 / MemoryDenyWriteExecute 231
+//   RestrictRealtime 237 / RestrictSUIDSGID 239 / ReadWritePaths 240
+// 最要紧的是这一对：ProtectSystem=strict 会把 / 下的一切变只读，"只放开共享目录
+// 那一支"靠 ReadWritePaths，而那一条 240 才有。**在 240 以前的机器上写 strict
+// 而不写 ReadWritePaths，服务起得来、上传全失败**（strict 把共享目录也锁了），
+// 界面还会显示安装成功。所以 strict 只在 240+ 用，240 以前退回 ProtectSystem=yes
+// （只锁 /usr /boot /efi，/mnt 仍可写）—— 少一道防护，比上传悄悄坏掉好。
+// 未识别的指令 systemd 只是警告并忽略（实测本机 255 的 verify 不报这类），
+// 所以按版本号裁指令不会因为"写了新指令"把服务弄起不来。
+QString docsUnitText(const QString &bin, const QString &root, int systemdVersion);
+
+// 共享根候选：只从挂载点里取 /mnt 下的真子目录（界面下拉框的数据源）。
+// 下拉而不给自由文本，是把"必须落在 /mnt 下"这条变成人只能照做的形状。
+QStringList docsRootCandidates(const QStringList &mountPoints);
+
+// ── 防火墙（公共组件，不只给文档服务）───────────────────
+//
+// 三个工具各一套写法（照官方手册，不凭记忆）：
+//   firewalld：--permanent 只写进区域配置，**不 --reload 就不生效**。这是这一层
+//     最容易被跳过的一条：规则写了、界面说"已放开"、外部连不上，没有任何报错。
+//   ufw：allow 立即生效，规则留在 /etc/ufw/applications.d 与 rules.v2，不需要
+//     单独的持久化动作。
+//   iptables：规则是运行时的，重启就没了。要持久必须 iptables-save 到发行版
+//     自己认的那个路径（openEuler/RHEL 是 /etc/sysconfig/iptables，Debian 系是
+//     /var/lib/iptables/rules-save —— 写错地方的表现是"规则在跑、重启全丢"）。
+//
+// 为什么做成公共组件：开端口这件事每个常驻服务都要做（网页文档、Jellyfin、SMB），
+// 各写一份的话，第三个服务出现时三份的 --reload/持久化细节一定已经有两份不一致。
+//
+// 判据（which + systemctl is-active）由界面读，这里只做选择与生成，因此可单测。
+enum class FirewallKind { None, Firewalld, Ufw, Iptables };
+
+// 界面探测到的环境压成结构体，计划自己不读机器状态（判据在界面读，计划才能拿
+// 假环境做单测："没防火墙"、"iptables 没有持久化目录"这两条只能摆出来测）。
+struct FirewallEnv
+{
+    FirewallKind kind = FirewallKind::None;
+    QString persistPath;   // 只有 iptables 用；空 = 本机没有可持久化的位置
+};
+FirewallEnv makeFirewallEnv(bool firewalldRunning, bool ufwPresent, bool iptablesPresent,
+                            bool sysconfigExists, bool debianDirExists);
+
+// 选哪一种：firewalld 在跑就用它（它是这台机器上唯一"会替你持久化"的那套）；
+// 没跑则退 ufw；再没有退 iptables；三个都没有 = None（没有防火墙，端口本来就通）。
+// 注意"装了但没跑"不算：对没跑的 firewalld 加规则，规则进的是区域配置，运行时
+// 根本不拦，加与不加一样 —— 这种情况选 iptables 才真的改到东西。
+FirewallKind firewallKind(bool firewalldRunning, bool ufwPresent, bool iptablesPresent);
+
+// iptables 的持久化位置由发行版决定（写错地方的表现是"规则在跑、重启全丢"）。
+// 两个位置都不存在时返回空：宁可不承诺持久化，也不写进没人读的文件。
+QString iptablesPersistPath(bool sysconfigExists, bool debianDirExists);
+
+// 一条规则的操作：guard 是"这条规则现在在不在"的问法（退出码 0 = 在），
+// run 是要跑的命令。计划把它写成 `if ! guard; then run; fi` —— 已经在的
+// 端口不重复加，是要在界面上重复点"安装并启动"时不把规则堆成三份。
+struct FirewallOp
+{
+    QPair<QString, QStringList> guard;             // 程序 + argv；argv 为空 = 没有这种判法
+    QVector<QPair<QString, QStringList>> run;       // 加规则 + 让它生效/持久化
+    bool isEmpty() const { return run.isEmpty(); }
+};
+FirewallOp firewallOpenRule(FirewallKind kind, int port, const QString &persistPath);
+FirewallOp firewallCloseRule(FirewallKind kind, int port, const QString &persistPath);
+// 计划步骤的说明文字（提权脚本日志里这一行是用户唯一能读到的"这一步干什么"）。
+QString firewallOpenLabel(FirewallKind kind, int port);
+QString firewallCloseLabel(FirewallKind kind, int port);
+
+
 // source 就是分区的挂载点，这里只做纯字符串把关：它会进 argv，而 mergerfs
 // 用 ':' 分隔 source —— 挂载点里带冒号会被解析成两个 source，把一份数据
 // 当两份用。返回空串 = 合法，否则返回拒绝原因（与 validateMirrorDir 同一风格）。

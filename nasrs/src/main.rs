@@ -15,6 +15,7 @@
 use nasrs::mirror::{self, Plan};
 use nasrs::meta;
 use nasrs::sync;
+use nasrs::webdocs;
 use std::ffi::CString;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -24,12 +25,81 @@ fn main() {
     let argv: Vec<String> = std::env::args().collect();
     // 第一个参数必须是 mirror。其它写法（含旧的 `serve`）一律退 2：
     // 这里不"兼容"旧参数，兼容会让一句已删除的用法悄悄继续存在。
-    if argv.get(1).map(|s| s.as_str()) != Some("mirror") {
-        eprint!("{MIRROR_USAGE}");
-        eprintln!("\n本程序只做镜像：第一个参数必须是 mirror。");
-        std::process::exit(2);
+    // 两个子命令：mirror（镜像，跑完退出）与 docs（网页文档服务，常驻）。
+    // 旧写法一律退 2：这里不"兼容"旧参数，兼容会让一句已删除的用法悄悄继续存在。
+    match argv.get(1).map(|s| s.as_str()) {
+        Some("docs") => std::process::exit(cmd_docs(&argv[2..])),
+        Some("mirror") => std::process::exit(cmd_mirror(&argv[2..])),
+        _ => {
+            eprint!("{MIRROR_USAGE}");
+            eprint!("{DOCS_USAGE}");
+            eprintln!("\n第一个参数必须是 mirror 或 docs。");
+            std::process::exit(2);
+        }
     }
-    std::process::exit(cmd_mirror(&argv[2..]));
+}
+
+const DOCS_USAGE: &str = "\
+nasrs docs —— 网页版文档管理（一个仿 Windows 桌面的共享目录浏览器）
+
+用法：
+  nasrs docs serve --config /etc/nasrs-docs.conf      常驻，交给 systemd 管
+  nasrs docs check --config /etc/nasrs-docs.conf      只读检查：打印共享根与端口
+  nasrs docs hash                                       从 stdin 读口令，打印 $6$ 哈希
+
+配置（key = value 一行一条）：
+  root = /mnt/mfs        共享根。**必须是 /mnt 下的目录**（/mnt 本身不行）
+  port = 8097            监听端口
+  auth = none            认证。当前只有 none（不认证）实现了
+  wallpaper = builtin:blue   壁纸：builtin:* 是内置渐变，f:<相对路径> 是共享里的图片
+  user = 名字:$6$哈希     给真认证留着（当前没人读它）
+
+网页：http://这台机器:端口 —— 桌面、任务栏、`文档管理` 图标、窗口（JS/CSS）。
+\n";
+
+fn cmd_docs(args: &[String]) -> i32 {
+    let sub = args.first().map(|s| s.as_str()).unwrap_or("");
+    // --config 的取值是路径，不是口令：这一层没有把用户输入拼进命令的地方
+    let cfg_path = args.iter().position(|a| a == "--config")
+        .and_then(|i| args.get(i + 1))
+        .cloned()
+        .unwrap_or_else(|| webdocs::CONFIG_PATH.to_string());
+    match sub {
+        "hash" => webdocs::hash_from_stdin(),
+        "check" => {
+            match webdocs::load_cfg(&cfg_path) {
+                Ok(c) => {
+                    println!("配置：{cfg_path}");
+                    println!("  port = {}", c.port);
+                    println!("  auth = {}（只有 none 实现了）", c.auth);
+                    println!("  wallpaper = {}", c.wallpaper);
+                    match webdocs::canon_root(&c.root) {
+                        Ok(p) => println!("  root = {}（合法：/mnt 下的真目录）", p.display()),
+                        Err(e) => {
+                            println!("  root = {}（不合法：{e}）", c.root);
+                            return 3;
+                        }
+                    }
+                    0
+                }
+                Err(e) => {
+                    eprintln!("{e}");
+                    2
+                }
+            }
+        }
+        "serve" => match webdocs::load_cfg(&cfg_path) {
+            Ok(c) => webdocs::serve(c, &cfg_path),
+            Err(e) => {
+                eprintln!("[nasrs docs] {e}");
+                2
+            }
+        },
+        _ => {
+            eprint!("{DOCS_USAGE}");
+            2
+        }
+    }
 }
 
 fn human(b: u64) -> String {
