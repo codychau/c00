@@ -55,7 +55,11 @@ button, input, select { font: inherit; }
   display: grid; grid-template-columns: repeat(auto-fill, 96px); grid-auto-rows: min-content;
   grid-auto-flow: row; align-content: start;   /* 图标从左上开始排 */
 }
-#windows { position: absolute; inset: 0 0 48px 0; z-index: 10; }  /* 底部 48px 让给任务栏 */
+/* 窗口层默认 pointer-events:none：空态时它铺满桌面但 z-index 高于图标层，
+   不关指针事件的话图标双击监听器收不到事件（窗口层拦截），openBrowser 不跑，
+   窗口不出来。关了指针事件，空态时事件穿过窗口层落到图标层；窗口挂进去后
+   .win 显式 pointer-events:auto，窗口照常可点/可拖。 */
+#windows { position: absolute; inset: 0 0 48px 0; z-index: 10; pointer-events: none; }  /* 底部 48px 让给任务栏 */
 
 .icon {
   width: 96px; padding: 6px 4px; border-radius: 4px; text-align: center;
@@ -77,6 +81,7 @@ button, input, select { font: inherit; }
   position: absolute; display: flex; flex-direction: column; min-width: 240px; min-height: 120px;
   background: #fff; border: 1px solid #97a2b0; border-radius: 8px; overflow: hidden;
   box-shadow: 0 12px 34px rgba(0, 0, 0, .45);
+  pointer-events: auto;   /* 窗口层默认 pointer-events:none，窗口子元素显式恢复 auto */
 }
 .win.active { border-color: #0078d4; box-shadow: 0 16px 44px rgba(0, 0, 0, .55); }
 .win.min { display: none; }
