@@ -562,7 +562,7 @@ pub fn list_json(root: &Path, rel: &str) -> String {
         format!("\"{}\"", json_esc(&p))
     };
     format!(
-        "{{\"d\":\"{}\",\"parent\":{parent},\"entries\":[{}]}}",
+        "{{\"ok\":true,\"d\":\"{}\",\"parent\":{parent},\"entries\":[{}]}}",
         json_esc(rel),
         items
     )
@@ -632,7 +632,7 @@ pub fn wallpaper_json(root: &Path) -> String {
         items.pop();
     }
     let presets: Vec<String> = PRESETS.iter().map(|p| format!("\"{p}\"")).collect();
-    format!("{{\"list\":[{}],\"files\":[{}]}}", presets.join(","), items)
+    format!("{{\"ok\":true,\"list\":[{}],\"files\":[{}]}}", presets.join(","), items)
 }
 
 // ── 服务 ────────────────────────────────────────────────
