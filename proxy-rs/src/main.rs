@@ -71,6 +71,8 @@ struct AppState {
     gpu_guard_needs_cooldown: std::sync::atomic::AtomicBool,
     // 温度缓存：(最近读取时刻, 对应 slot, 温度°C)
     gpu_temp_cache: Mutex<(Instant, Option<String>, Option<f64>)>,
+    // "读不到温度"已经提醒过没有：一段失效只说一次，恢复正常后允许再提醒
+    gpu_temp_warned: AtomicBool,
     // 输出模式："buffered" 一次性输出 / "stream" 跟随上游逐块转发
     output_mode: String,
 }
@@ -563,8 +565,47 @@ fn perform_switch_blocking(
 }
 
 /// 读取指定 GPU（按 PCI slot 如 "03:00.0"）的当前温度（摄氏）。
-/// 通过 /sys/class/drm/cardN/device/hwmon/hwmonX/temp*_input 读取。
+///
+/// 两条路：注册了 hwmon 的驱动（amdgpu 等）走 sysfs；**NVIDIA 的卡不给 GPU 建
+/// hwmon**（`/sys/bus/pci/devices/<槽位>/hwmon` 压根不存在），只能问 nvidia-smi。
+/// 早先只有前一条，于是 NVIDIA 上这里恒为 None，而调用方是 `if let Some(t) = …`：
+/// 温度保护在界面上开着、阈值填着，实际一次都不会触发 —— 静默失效。
 fn read_gpu_temp_celsius(slot: &str) -> Option<f64> {
+    read_gpu_temp_sysfs(slot).or_else(|| read_gpu_temp_nvidia_smi(slot))
+}
+
+/// nvidia-smi 的输出解析：`--format=csv,noheader,nounits` 下就是一个数字。
+/// 给不到时它回 "[N/A]" / "[Not Supported]"，不是数字：按 None 处理，
+/// 绝不能当成 0°C —— 那等于"这块卡永远不会高温"，保护被一个字符串骗过去。
+fn parse_nvidia_temp(out: &str) -> Option<f64> {
+    let s = out.trim();
+    if s.is_empty() || s.starts_with('[') {
+        return None;
+    }
+    s.lines().next()?.trim().parse::<f64>().ok()
+}
+
+/// NVIDIA：问 nvidia-smi。它认 lspci 那种短地址（"04:00.0"），不用自己补
+/// 8 位 PCI 域。单次约 20ms，而采样是 5 秒一次，够便宜。
+fn read_gpu_temp_nvidia_smi(slot: &str) -> Option<f64> {
+    if slot.trim().is_empty() {
+        return None;
+    }
+    let out = std::process::Command::new("nvidia-smi")
+        .arg("-i")
+        .arg(slot)
+        .arg("--query-gpu=temperature.gpu")
+        .arg("--format=csv,noheader,nounits")
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    parse_nvidia_temp(&String::from_utf8_lossy(&out.stdout))
+}
+
+/// 走 sysfs：/sys/class/drm/cardN/device/hwmon/hwmonX/temp*_input（毫摄氏度）。
+fn read_gpu_temp_sysfs(slot: &str) -> Option<f64> {
     let drm_dir = Path::new("/sys/class/drm");
     let entries = std::fs::read_dir(drm_dir).ok()?;
 
@@ -590,10 +631,13 @@ fn read_gpu_temp_celsius(slot: &str) -> Option<f64> {
         if let Ok(hwmons) = std::fs::read_dir(&hwmon_dir) {
             for hw in hwmons.flatten() {
                 let hwmon_path = hw.path();
-                // 读取 name 确认是 amdgpu
+                // name 认 amdgpu 与 nvidia：前者的 hwmon 在 PCI 设备下，
+                // 后者目前多数版本不给 GPU 建 hwmon（走 nvidia-smi 那条路），
+                // 但真有驱动建了，读 sysfs 比每次起一个进程便宜。
                 let name_file = hwmon_path.join("name");
                 if let Ok(n) = std::fs::read_to_string(&name_file) {
-                    if n.trim() != "amdgpu" {
+                    let n = n.trim();
+                    if n != "amdgpu" && n != "nvidia" {
                         continue;
                     }
                 }
@@ -603,8 +647,12 @@ fn read_gpu_temp_celsius(slot: &str) -> Option<f64> {
                         let fname = f.file_name().to_string_lossy().to_string();
                         if fname.starts_with("temp") && fname.ends_with("_input") {
                             if let Ok(val) = std::fs::read_to_string(f.path()) {
-                                let v: f64 = val.trim().parse().ok()?;
-                                return Some(v / 1000.0);
+                                // 解不开就试下一个 temp*：这块卡的 temp1 读不出
+                                // 不等于这块卡没有温度（早先这里用 ?，会把整块卡的
+                                // 扫描一起结束掉）
+                                if let Ok(v) = val.trim().parse::<f64>() {
+                                    return Some(v / 1000.0);
+                                }
                             }
                         }
                     }
@@ -675,6 +723,18 @@ async fn get_gpu_temp_cached(state: &AppState, slot: &str) -> Option<f64> {
     let fresh = read_gpu_temp_celsius(slot);
     if let Some(t) = fresh {
         update_gpu_guard_state(state, t);
+        // 读得到了：清掉"已提醒"，下次再连续读不到时还能提醒一次
+        state
+            .gpu_temp_warned
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+    } else if !state.gpu_temp_warned.swap(true, std::sync::atomic::Ordering::SeqCst) {
+        // 这一句必须说：读不到温度**不是**"温度正常"，是这项保护没在干活。
+        // 静默失效是安全阀最坏的失效方式 —— 它出事的时候不会说话。
+        eprintln!(
+            "[proxy] ⚠ gpu_temp_guard 已开启，但读不到 PCI {} 的温度：保护不会生效。\
+             检查驱动是否加载、nvidia-smi 是否可用、槽位是否写对。",
+            slot
+        );
     }
     let mut cache = state.gpu_temp_cache.lock().await;
     *cache = (Instant::now(), Some(slot.to_string()), fresh);
@@ -1159,6 +1219,15 @@ async fn main() {
     }
     if gpu_temp_guard {
         println!("  gpu_temp_guard: true on {} (>={}°C)", gpu_temp_guard_slot.as_deref().unwrap_or("?"), gpu_temp_guard_threshold);
+        // 开着保护却读不到温度 = 根本没有保护。启动时就当场试一次说清楚，
+        // 别等到机器烧起来才发现这个开关一直是空的。
+        match gpu_temp_guard_slot.as_deref().and_then(read_gpu_temp_celsius) {
+            Some(t) => println!("    温度读取正常：当前 {:.0}°C", t),
+            None => println!(
+                "    ⚠ 现在读不到这块卡的温度，保护不会生效：检查驱动是否加载、\
+                 nvidia-smi 是否可用、槽位是否写对"
+            ),
+        }
     }
 
     let initial_model = model_name.unwrap_or_default();
@@ -1182,6 +1251,7 @@ async fn main() {
         gpu_guard_cool_streak: std::sync::atomic::AtomicI32::new(0),
         gpu_guard_needs_cooldown: std::sync::atomic::AtomicBool::new(false),
         gpu_temp_cache: Mutex::new((Instant::now(), None, None)),
+        gpu_temp_warned: AtomicBool::new(false),
         output_mode,
     });
 
@@ -1248,6 +1318,7 @@ mod tests {
             gpu_guard_cool_streak: std::sync::atomic::AtomicI32::new(0),
             gpu_guard_needs_cooldown: std::sync::atomic::AtomicBool::new(false),
             gpu_temp_cache: Mutex::new((Instant::now(), None, None)),
+            gpu_temp_warned: AtomicBool::new(false),
             output_mode: "buffered".into(),
         }
     }
@@ -1280,6 +1351,33 @@ mod tests {
         assert!(update_gpu_guard_state(&s, 100.0) || true);
         assert!(update_gpu_guard_state(&s, 50.0));
         assert!(!update_gpu_guard_state(&s, 50.0));
+    }
+
+    /// nvidia-smi 拿不到某项时回的是 "[N/A]" / "[Not Supported]"，不是数字。
+    /// 这类字符串**绝不能**被当成 0°C：那等于"这块卡永远不会高温"，
+    /// 保护会被一个字符串骗过去，而且看上去一切正常。
+    #[test]
+    fn parses_nvidia_smi_temp() {
+        assert_eq!(parse_nvidia_temp("70\n"), Some(70.0));
+        assert_eq!(parse_nvidia_temp("  71.5  "), Some(71.5));
+        assert_eq!(parse_nvidia_temp("[N/A]"), None);
+        assert_eq!(parse_nvidia_temp("[Not Supported]\n"), None);
+        assert_eq!(parse_nvidia_temp(""), None);
+        assert_eq!(parse_nvidia_temp("not-a-number"), None);
+    }
+
+    /// 槽位为空时不能去起 nvidia-smi：漏掉 -i 它会回**第一块卡**的温度，
+    /// 那就变成拿别人的温度给这块卡做保护判断。
+    #[test]
+    fn nvidia_smi_skips_empty_slot() {
+        assert!(read_gpu_temp_nvidia_smi("").is_none());
+        assert!(read_gpu_temp_nvidia_smi("   ").is_none());
+    }
+
+    /// 不存在的槽位要给出 None 而不是 panic，也不能把别的卡的温度当成它的。
+    #[test]
+    fn unknown_slot_yields_none() {
+        assert!(read_gpu_temp_celsius("99:99.9").is_none());
     }
 
     #[test]

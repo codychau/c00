@@ -74,6 +74,22 @@ private:
     void limitGpuFreq(const GpuInfo &g, const QString &maxMhz);  // 写入频率上限
     void resetGpuFreq(const GpuInfo &g);          // 恢复默认（不限制）
 
+    // NVIDIA 的卡不导出 amdgpu 那套 sysfs：PCI 设备下没有 hwmon 子目录，也没有
+    // mem_info_vram_* / pp_od_clk_voltage。温度、显存这些只能问 nvidia-smi。
+    // 早先只读 sysfs，所以 NVIDIA 上"卡认得出（走 lspci，不需要驱动）、数全空"。
+    struct NvMetrics {
+        QString temp;
+        QString sclk;
+        QString fan;
+        QString vram;
+    };
+    // 解析 nvidia-smi 一次查询的输出（csv,noheader,nounits），按归一化后的槽位
+    // 索引。没装 nvidia-smi 或输出不对时返回空表 —— 那时逐卡退回读 sysfs。
+    static QHash<QString, NvMetrics> parseNvidiaSmi(const QString &csv);
+    // "00000000:04:00.0" 和 "04:00.0" 归一成同一个槽位：nvidia-smi 给 8 位 PCI
+    // 域、lspci 默认不给，不归一化就永远配不上对
+    static QString pciSlotOf(const QString &busId);
+
     // 系统信息标签（常量先声明，供数组使用）
     static constexpr int kLineCount = 12;
     QLabel *m_labels[kLineCount];

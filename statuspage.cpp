@@ -732,6 +732,58 @@ void StatusPage::fetchAllTemps()
 
 // ── GPU 温度自动检测（GPU0..GPUx） ──
 
+QString StatusPage::pciSlotOf(const QString &busId)
+{
+    // nvidia-smi 的 bus_id 形如 "00000000:04:00.0"（8 位 PCI 域），lspci 默认给
+    // "04:00.0"。两边都收成"总线:设备.功能"再比 —— 不归一化的话域宽一不同就永远
+    // 配不上对，表现就是卡明明列出来了、指标一栏全空。
+    const QString s = busId.trimmed().toLower();
+    const auto parts = s.split(':');
+    if (parts.size() == 3) return parts[1] + ':' + parts[2];
+    return s;
+}
+
+// nvidia-smi --query-gpu=pci.bus_id,temperature.gpu,fan.speed,
+//             clocks.current.graphics,memory.used,memory.total
+//       --format=csv,noheader,nounits
+// 一行一张卡，形如："00000000:04:00.0, 70, [N/A], 1312, 14385, 16384"。
+// 某一项给不了时它回 "[N/A]" 或 "[Not Supported]"：SXM2 形态的 V100 就没有风扇。
+QHash<QString, StatusPage::NvMetrics> StatusPage::parseNvidiaSmi(const QString &csv)
+{
+    QHash<QString, NvMetrics> out;
+    const auto lines = csv.split('\n', Qt::SkipEmptyParts);
+    for (const auto &line : lines) {
+        // 这里不用 SkipEmptyParts：字段为空时要留着占位，
+        // 不然后面几列会整体左移，把温度当成显存读
+        const auto f = line.split(',');
+        if (f.size() < 6) continue;
+        // 带中括号的一律当"这张卡给不了这一项"，沿用 sysfs 那条路的写法
+        auto val = [](const QString &s) {
+            const QString t = s.trimmed();
+            return t.startsWith('[') ? QString() : t;
+        };
+        NvMetrics m;
+        const QString temp = val(f[1]);
+        m.temp = temp.isEmpty() ? QStringLiteral("N/A") : QString("%1°C").arg(temp);
+        const QString fan = val(f[2]);
+        m.fan = fan.isEmpty() ? QStringLiteral("—") : QString("%1 RPM").arg(fan);
+        const QString clk = val(f[3]);
+        m.sclk = clk.isEmpty() ? QStringLiteral("N/A") : QString("~%1 MHz").arg(clk);
+        // 显存：nvidia-smi 给的是 MiB。这一列与 sysfs 那条路统一写成 GiB ——
+        // 主板画板的使用率是从这个字符串反推的（ratioOf），格式不能随手改
+        bool okUsed = false, okTotal = false;
+        const double used = val(f[4]).toDouble(&okUsed);
+        const double total = val(f[5]).toDouble(&okTotal);
+        m.vram = (okUsed && okTotal && total > 0.0)
+                     ? QString("%1 / %2 GiB")
+                           .arg(used / 1024.0, 0, 'f', 2)
+                           .arg(total / 1024.0, 0, 'f', 2)
+                     : QStringLiteral("—");
+        out.insert(pciSlotOf(f[0]), m);
+    }
+    return out;
+}
+
 void StatusPage::readGpuTemperature(GpuInfo &g)
 {
     // 通过 hwmon 按 PCI 槽位段（如 "0000:03:00.0"）匹配
@@ -1140,24 +1192,47 @@ void StatusPage::fetchGpuTemps()
             m_gpuTable->setItem(i, 6, new QTableWidgetItem("…"));
         }
 
-        // 第二步：逐块读温度与频率，并检测限频能力
-        for (int i = 0; i < gpus.size(); ++i) {
-            GpuInfo g = gpus[i];
-            readGpuTemperature(g);
-            checkGpuTools(g); // 期间会读显存
-            if (auto *item = m_gpuTable->item(i, 6))
-                item->setText(g.temp);
-            if (auto *sclkItem = m_gpuTable->item(i, 3))
-                sclkItem->setText(g.sclk);
-            if (auto *fanItem = m_gpuTable->item(i, 5))
-                fanItem->setText(g.fan);
-            if (auto *vramItem = m_gpuTable->item(i, 4))
-                vramItem->setText(g.vram);
-            if (i == 0)
-                setLine(11, g.temp);
-            m_gpus[i] = g;
-        }
-        syncBoard();   // 主板上的 PCIe 槽位
+        // 第二步：取指标。amdgpu 那类注册了 hwmon 的走 sysfs；NVIDIA 的卡问
+        // nvidia-smi（它的 PCI 设备下没有 hwmon，也没有 mem_info_vram_*）。
+        // 整轮只起一次 nvidia-smi：单次约 20ms，逐卡起会把这一轮刷新拖成 N 倍。
+        // 没装 nvidia-smi、或这张卡不在它的列表里 → 查不到就退回读 sysfs，
+        // 所以 AMD 的机器行为一点不变。
+        runCmd("nvidia-smi",
+               {"--query-gpu=pci.bus_id,temperature.gpu,fan.speed,"
+                "clocks.current.graphics,memory.used,memory.total",
+                "--format=csv,noheader,nounits"},
+               [this, gpus](const QString &smiOut) {
+            const QHash<QString, NvMetrics> nv = parseNvidiaSmi(smiOut);
+            for (int i = 0; i < gpus.size(); ++i) {
+                GpuInfo g = gpus[i];
+                const QString key = pciSlotOf(g.slot);
+                if (nv.contains(key)) {
+                    const NvMetrics &m = nv.value(key);
+                    g.temp = m.temp;
+                    g.sclk = m.sclk;
+                    g.fan  = m.fan;
+                    g.vram = m.vram;
+                    // 限频不给：canLimit 保持 false。NVIDIA 没有
+                    // pp_od_clk_voltage / pp_dpm_sclk 可写，右键菜单里不能摆一个
+                    // 做不到的选项（那比没有这个选项更坏）。
+                } else {
+                    readGpuTemperature(g);
+                    checkGpuTools(g); // 期间会读显存
+                }
+                if (auto *item = m_gpuTable->item(i, 6))
+                    item->setText(g.temp);
+                if (auto *sclkItem = m_gpuTable->item(i, 3))
+                    sclkItem->setText(g.sclk);
+                if (auto *fanItem = m_gpuTable->item(i, 5))
+                    fanItem->setText(g.fan);
+                if (auto *vramItem = m_gpuTable->item(i, 4))
+                    vramItem->setText(g.vram);
+                if (i == 0)
+                    setLine(11, g.temp);
+                m_gpus[i] = g;
+            }
+            syncBoard();   // 主板上的 PCIe 槽位
+        });
     });
 }
 
