@@ -205,6 +205,12 @@ pub fn resolve(root: &Path, rel: &str) -> Result<PathBuf, String> {
 
 /// 段名（上传、新建、重命名的目标名）：只准是名字，路径分隔符一律拒。
 pub fn safe_name(name: &str) -> Result<String, String> {
+    // 空名字单独给一句：不写的话它会掉进 safe_seg 的空段分支，回"路径里有空段
+    // （连续两个 /，或以 / 开头/结尾）"—— 界面把后端的 why 原样显示，用户对着
+    // 一个空名字看到"连续两个 /"只会更糊涂。
+    if name.trim().is_empty() {
+        return Err("名字是空的".to_string());
+    }
     // 结尾的空格/点在**trim 之前**判：先 trim 会把 "a " 变成 "a"，于是"以空格
     // 结尾的名字"被悄悄接受 —— 那类名字在 shell 与 Samba 里都出过事（名字看起来
     // 一样，行为不一样），这一层的规矩是"这种名字不收"，不是"帮你改好"。
@@ -1598,6 +1604,14 @@ mod tests {
         assert!(safe_name("a/b").is_err());
         assert!(safe_name("..").is_err());
         assert!(safe_name("").is_err());
+        // 空名字的话要对着"名字"说：界面把后端的 why 原样显示，
+        // "路径里有空段（连续两个 /）"这种说法对用户没有意义
+        assert_eq!(
+            safe_name("").unwrap_err(),
+            "名字是空的",
+            "空名字的 why 不能掉进路径那个分支"
+        );
+        assert_eq!(safe_name("   ").unwrap_err(), "名字是空的", "全空格同样算空名字");
         assert!(safe_name("a ").is_err());
         assert!(safe_name(".hidden").is_ok(), "隐藏文件合法（.nfo 这类）");
     }
