@@ -17,6 +17,9 @@ const S = {
   zTop: 10,            // z-order 计数器，只增不减
   seq: 0,              // 窗口编号，用来决定新窗口的落点
   top: null,           // 当前活动窗口
+  // 剪贴板：复制/剪切的是"共享里的哪一条"，粘贴时才知道往哪儿放。
+  // 存在页面里而不是后端：这一版没有会话、没有登录，后端存不住"是谁剪的"。
+  clip: null,          // {mode:'copy'|'cut', dir:相对目录, n:名字}
 };
 
 function $(id) { return document.getElementById(id); }
@@ -32,7 +35,11 @@ function jreq(method, url, body, ctype) {
   const opt = { method: method, headers: {} };
   if (body !== undefined) {
     opt.headers['Content-Type'] = ctype || 'application/json';
-    opt.body = body;
+    // 对象要自己变成 JSON 字符串。fetch 只认字符串/Blob/FormData：给它一个
+    // 普通对象，它会 String(obj) 成 "[object Object]" 发出去 —— 后端收到的
+    // 是一句废话，所有 POST 全废。
+    // 上传那一条传的是 File（已经是合法的 body），别动它。
+    opt.body = (typeof body === 'string' || body instanceof Blob) ? body : JSON.stringify(body);
   }
   return fetch(url, opt).then(function (r) {
     // 200 的字节流（/api/get）不会进这一层：那里只用 img.src 和 a.href。
@@ -320,7 +327,7 @@ function openBrowser(dir) {
   const reload = fbtn('刷新', '重新读取当前目录');
   const upload = fbtn('上传', '选一个或多个文件上传到当前目录');
   const mkdirB = fbtn('新建文件夹', '在当前目录建文件夹');
-  const dlB = fbtn('下载', '下载选中的文件');
+  const dlB = fbtn('下载', '下载选中的项（目录会打包成 tar）');
   const renB = fbtn('重命名', '重命名选中的条目');
   const delB = fbtn('删除', '删除选中的条目（不可恢复）');
   const sortSel = document.createElement('select');
@@ -379,6 +386,14 @@ function openBrowser(dir) {
     renderList(w);
   });
 
+  // 右键列表的空白处：只有"粘贴"能用（粘到当前这一层）。行的右键是
+  // 行自己处理的（stopPropagation），所以这里只管空白。
+  list.addEventListener('contextmenu', function (ev) {
+    ev.preventDefault();
+    ev.stopPropagation();
+    openFileMenu(w, null, ev.clientX, ev.clientY);
+  });
+
   syncSel(w);
   browse(w, dir);
   return w;
@@ -387,7 +402,7 @@ function openBrowser(dir) {
 function syncSel(w) {
   // 下载 / 重命名 / 删除都作用在选中项上，没选中时把按钮禁用，比"点了才报错"干净
   const has = !!w.sel;
-  w.dlB.disabled = !has || w.selDir;   // 目录不能当文件取
+  w.dlB.disabled = !has;   // 目录也能下：走 /api/tar 打包
   w.renB.disabled = !has;
   w.delB.disabled = !has;
 }
@@ -473,6 +488,8 @@ function renderList(w) {
     const tr = document.createElement('tr');
     tr.className = e.d ? 'dir' : 'file';
     tr.dataset.n = e.n;
+    // 剪掉的条目画成灰的：Windows 的习惯，让人一眼看出"这条待会儿会消失"
+    if (isCut(w.dir, e.n)) tr.classList.add('cut');
     const t1 = document.createElement('td'); t1.className = 'name'; t1.textContent = e.n;
     const t2 = document.createElement('td'); t2.className = 'sz';
     // 目录不给大小：后端对目录给的字节数没有含义，显示出来会被读成"目录里文件的总量"
@@ -484,23 +501,218 @@ function renderList(w) {
       if (e.d) browse(w, joinp(w.dir, e.n));
       else openPreview(w, e);
     });
+    // 右键这一条：Windows 的习惯是"右键哪儿就操作哪儿"，所以菜单是按
+    // 右键的那一条给的，不是按当前选中项给的（选中项可能在上一次点击的
+    // 另一行上）。
+    tr.addEventListener('contextmenu', function (ev) {
+      ev.preventDefault();
+      ev.stopPropagation();
+      openFileMenu(w, e, ev.clientX, ev.clientY);
+    });
     tb.appendChild(tr);
   });
 }
 
-function downloadSel(w) {
-  const e = entryOf(w);
-  if (!e) { setStatus(w, '先选中一个文件再下载', true); return; }
-  if (e.d) { setStatus(w, '目录不能直接下载（后端只按文件给字节）', true); return; }
-  download(joinp(w.dir, e.n));
-  setStatus(w, '已触发下载：' + e.n);
+// 触发下载。工具栏的按钮和右键菜单都走这里，两条路不会各说各话。
+// 目录打包成 tar：后端 /api/tar 是流式生成的，653 GB 的目录也不会把服务
+// 撑爆（整块读进内存的那种做法会）。
+function startDownload(w, ent) {
+  if (!ent) { setStatus(w, '先选中一项再下载', true); return; }
+  if (ent.d) {
+    downloadTar(joinp(w.dir, ent.n));
+    setStatus(w, '已触发打包下载：' + ent.n + '.tar');
+  } else {
+    download(joinp(w.dir, ent.n));
+    setStatus(w, '已触发下载：' + ent.n);
+  }
 }
+
+function downloadSel(w) {
+  startDownload(w, entryOf(w));
+}
+
+// ── 右键菜单（文件/文件夹）─────────────────────────────
+//
+// 菜单挂在**窗口**里，不在页面里：窗口能被拖、能最小化，菜单跟着窗口走
+// 才对。桌面那一层已经有自己的右键菜单（#ctxMenu），这里另开一个，
+// 两边互不干扰。
+//
+// 复制/剪切是"记下这一条"，粘贴才真的动数据。所以剪贴板存在页面里
+// （S.clip），后端是无状态的：没有会话、没有登录，后端存不住"是谁剪的"。
+
+const FILE_MENU = [
+  { id: 'copy', label: '复制', tip: '复制这一条（之后在目标目录里粘贴）' },
+  { id: 'cut', label: '剪切', tip: '剪切这一条（之后在目标目录里粘贴）' },
+  { id: 'paste', label: '粘贴', tip: '把剪贴板里的内容放进这一层' },
+  { id: 'sep' },
+  { id: 'download', label: '下载', tip: '把这一条下载到本机' },
+  { id: 'open', label: '打开', tip: '打开这一条' },
+  { id: 'sep' },
+  { id: 'rename', label: '重命名', tip: '给这一条改个名字' },
+  { id: 'delete', label: '删除', tip: '删掉这一条（不可恢复）' },
+];
+
+// 菜单里哪些项在什么情况下可用。分开写是因为"能不能粘贴"取决于剪贴板，
+// "能不能打开"取决于是不是目录，"能不能下载"取决于是不是右点了东西。
+function menuEnabled(id, w, ent) {
+  if (id === 'paste') return !!S.clip;
+  if (id === 'download') return !!ent;
+  if (id === 'open') return !!(ent && ent.d);
+  if (id === 'copy' || id === 'cut') return !!ent;
+  if (id === 'rename' || id === 'delete') return !!ent;
+  return true;
+}
+
+// 菜单项的动作。ent 是被右键的那一条（没有就是右键了空白处）。
+function menuAction(id, w, ent) {
+  switch (id) {
+    case 'copy':
+      if (!ent) return;
+      S.clip = { mode: 'copy', dir: w.dir, n: ent.n };
+      setStatus(w, '已复制「' + ent.n + '」，到目标目录里右键“粘贴”');
+      return;
+    case 'cut':
+      if (!ent) return;
+      S.clip = { mode: 'cut', dir: w.dir, n: ent.n };
+      setStatus(w, '已剪切「' + ent.n + '」，到目标目录里右键“粘贴”');
+      repaintCut();
+      return;
+    case 'paste':
+      return pasteInto(w);
+    case 'download':
+      startDownload(w, ent);
+      return;
+    case 'open':
+      if (!ent || !ent.d) return;
+      browse(w, joinp(w.dir, ent.n));
+      return;
+    case 'rename':
+      if (!ent) return;
+      w.sel = ent.n; w.selDir = !!ent.d; syncSel(w); markSel(w);
+      renameSel(w);
+      return;
+    case 'delete':
+      if (!ent) return;
+      w.sel = ent.n; w.selDir = !!ent.d; syncSel(w); markSel(w);
+      deleteSel(w);
+      return;
+  }
+}
+
+// 剪贴板里是不是正指着这条（剪切时列表要画成灰的）。
+function isCut(dir, name) {
+  return !!(S.clip && S.clip.mode === 'cut' && S.clip.dir === dir && S.clip.n === name);
+}
+
+// 剪切状态变了，所有开着这个目录的窗口都要重画（灰的那条要跟着变）。
+// 不重画的话：剪完之后列表还是正常色，粘到别处之后源文件还在那儿显示
+// 着 —— 看着像没剪掉。
+function repaintCut() {
+  for (const w of S.wins) {
+    if (!w.tbody || !w.entries) continue;
+    renderList(w);
+  }
+}
+
+// 把剪贴板里的东西放进 w 这一层。
+function pasteInto(w) {
+  const c = S.clip;
+  if (!c) { setStatus(w, '剪贴板是空的（先右键“复制”或“剪切”）', true); return; }
+  if (c.dir === w.dir && c.mode === 'cut') {
+    // 剪到它自己所在的这一层：等于不动。Windows 也是这么处理的。
+    setStatus(w, '这一条就在这一层里，剪切到原地没有意义', true);
+    return;
+  }
+  if (c.mode === 'copy' && c.dir === w.dir) {
+    // 复制到同一层：后端会自动改成 "x (2).txt" 之类，不覆盖原文件
+    setStatus(w, '正在复制「' + c.n + '」到这一层…');
+  } else {
+    setStatus(w, (c.mode === 'cut' ? '正在移动' : '正在复制') + '「' + c.n + '」…');
+  }
+  const api = c.mode === 'cut' ? '/api/move' : '/api/copy';
+  return jreq('POST', api, { d: c.dir, n: c.n, t: w.dir }).then(function (res) {
+    if (!res.ok) { setStatus(w, res.why, true); return; }
+    // 剪切成功 = 剪贴板空了（Windows 的行为）；复制成功 = 剪贴板还在
+    if (c.mode === 'cut') { S.clip = null; repaintCut(); }
+    const name = res.name || c.n;
+    const what = c.mode === 'cut' ? '已移动' : '已复制';
+    setStatus(w, what + '「' + name + '」到这一层');
+    // 移动之后，**源目录**里那一条也没了：开着源目录的窗口要一起刷。
+    // 只刷目标窗口的话，源窗口还显示着一条已经不在那儿的东西。
+    if (c.mode === 'cut') {
+      for (const o of S.wins) {
+        if (o === w || !o.tbody) continue;
+        if (o.dir === c.dir) browse(o, o.dir);
+      }
+    }
+    return browse(w, w.dir);
+  });
+}
+
+// 打开窗口里的右键菜单。ent 为空 = 右键了空白处。
+function openFileMenu(w, ent, clientX, clientY) {
+  const old = w.menu;
+  if (old) old.remove();
+  const m = document.createElement('div');
+  m.className = 'fmenu';
+  FILE_MENU.forEach(function (it) {
+    if (it.id === 'sep') {
+      const s = document.createElement('div'); s.className = 'fsep'; m.appendChild(s);
+      return;
+    }
+    const b = document.createElement('button');
+    b.textContent = it.label;
+    b.title = it.tip;
+    if (!menuEnabled(it.id, w, ent)) {
+      b.disabled = true;
+    } else {
+      b.addEventListener('click', function () {
+        m.remove();
+        w.menu = null;
+        menuAction(it.id, w, ent);
+      });
+    }
+    m.appendChild(b);
+  });
+  w.el.appendChild(m);
+  // 贴着鼠标放，但不能超出窗口（窗口有 overflow:hidden，出去的部分会被裁掉）
+  const r = w.el.getBoundingClientRect();
+  const mw = m.offsetWidth, mh = m.offsetHeight;
+  let x = clientX - r.left;
+  let y = clientY - r.top;
+  if (x + mw > r.width - 4) x = Math.max(4, r.width - mw - 4);
+  if (y + mh > r.height - 4) y = Math.max(4, r.height - mh - 4);
+  m.style.left = x + 'px';
+  m.style.top = y + 'px';
+  w.menu = m;
+}
+
+// 点窗口的别处 = 收起菜单。放在 window 上（捕获阶段）才能在菜单的
+// 点击处理器之前把菜单关掉 —— 不然"复制"之后菜单还杵在那儿。
+window.addEventListener('pointerdown', function (e) {
+  for (const w of S.wins) {
+    if (!w.menu) continue;
+    if (w.menu.contains(e.target)) continue;
+    w.menu.remove();
+    w.menu = null;
+  }
+}, true);
+
 
 // 用 a.href 触发，不用 window.open：window.open 常被弹窗拦截，
 // 而且"是不是下载"由后端的 Content-Disposition（dl=1）决定，前端只负责触发。
 function download(path) {
   const a = document.createElement('a');
   a.href = '/api/get?d=' + qs(path) + '&dl=1';
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+}
+
+// 目录下载：打成 tar。后端流式生成，不在内存里攒。
+function downloadTar(path) {
+  const a = document.createElement('a');
+  a.href = '/api/tar?d=' + qs(path);
   document.body.appendChild(a);
   a.click();
   a.remove();

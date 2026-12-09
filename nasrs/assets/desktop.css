@@ -234,3 +234,24 @@ td.empty { color: #6b737c; padding: 16px 10px; }
 }
 #ctxMenu button:hover { background: #35404f; }
 #ctxMenu .tip2 { font-size: 11.5px; color: #99a2ad; padding: 4px 10px 6px; }
+
+/* 窗口里的右键菜单（文件/文件夹）。
+   跟桌面那个 #ctxMenu 分开：桌面的是深色浮在桌面上，这个是浅色浮在
+   窗口里（窗口本身就是白底）。放在窗口里 = 跟着窗口拖动、被窗口裁掉，
+   这跟 Windows 的行为一致。 */
+.fmenu {
+  position: absolute; z-index: 50; min-width: 148px; padding: 4px;
+  background: #fff; border: 1px solid #b9c2cc; border-radius: 5px;
+  box-shadow: 0 8px 22px rgba(0, 0, 0, .22);
+}
+.fmenu button {
+  display: block; width: 100%; text-align: left; background: transparent;
+  border: 0; color: #1f1f1f; padding: 6px 12px; border-radius: 3px;
+  cursor: pointer; font-size: 13px; white-space: nowrap;
+}
+.fmenu button:hover:not(:disabled) { background: #e8f2fb; }
+.fmenu button:disabled { color: #a8b0b8; cursor: default; }
+.fmenu .fsep { height: 1px; margin: 4px 6px; background: #e2e6ea; }
+
+/* 剪切掉的条目：画成灰的，让人一眼看出"这条待会儿会消失" */
+table.files tr.cut td { color: #9aa3ad; font-style: italic; }
