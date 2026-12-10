@@ -423,7 +423,7 @@ AppImage 已內建該字型，不受本節影響。
 
 ```bash
 ./packaging/build-appimage.sh
-# → dist/server-toolbox-1.0.0-x86_64.AppImage
+# → dist/server-toolbox-1.1.0-x86_64.AppImage
 VERSION=1.2.0 ./packaging/build-appimage.sh     # 自訂版本號
 ```
 

@@ -18,7 +18,7 @@ ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 cd "$ROOT"
 
 APP=server-toolbox
-VERSION="${VERSION:-1.0.0}"
+VERSION="${VERSION:-1.1.0}"
 BUILD_DIR="${BUILD_DIR:-build}"
 APPDIR="dist/AppDir"
 OUT="dist/${APP}-${VERSION}-x86_64.AppImage"

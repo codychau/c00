@@ -405,7 +405,7 @@ nasrs 现在只做这一件事。
 
 ```bash
 ./packaging/build-appimage.sh
-# → dist/server-toolbox-1.0.0-x86_64.AppImage
+# → dist/server-toolbox-1.1.0-x86_64.AppImage
 VERSION=1.2.0 ./packaging/build-appimage.sh     # 自定义版本号
 ```
 

@@ -50,7 +50,7 @@ AboutPage::AboutPage(QWidget *parent)
     p.start("uname", {"-a"});
     p.waitForFinished(2000);
     QString uname = QString::fromUtf8(p.readAllStandardOutput()).trimmed();
-    sysInfo->setText(QString("系统: %1\nQt: %2\n应用版本: 1.0.0")
+    sysInfo->setText(QString("系统: %1\nQt: %2\n应用版本: 1.1.0")
                          .arg(uname, QT_VERSION_STR));
     layout->addWidget(sysInfo);
 
