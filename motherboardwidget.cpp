@@ -34,7 +34,9 @@ MotherboardWidget::MotherboardWidget(QWidget *parent)
 {
     setMouseTracking(true);
     setMinimumSize(430, 340);
-    setToolTip("把鼠标移到主板部件上查看信息");
+    // 这里原来有一句 setToolTip("把鼠标移到主板部件上查看信息")：它是整个画布的
+    // 提示，鼠标停在任意部件上都会弹出来，正好盖住部件旁边那行温度。悬停信息本来
+    // 就画在底部的信息条里（drawInfoStrip），这句纯属重复，还挡事。
 }
 
 QRectF MotherboardWidget::boardRect() const
