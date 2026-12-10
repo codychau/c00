@@ -1153,9 +1153,12 @@ void VMPage::configureQemuSudoers(const QString &vmName)
     QMessageBox msgBox(this);
     msgBox.setWindowTitle("QEMU 权限配置");
     msgBox.setIcon(QMessageBox::Information);
+    // 原来写的是"系统将弹出系统认证窗口"—— 那是 pkexec 的说法。提权改走 sudo 之后
+    // 弹的是本程序自己的密码框，而且免密的机器根本不会弹，话要说准。
     msgBox.setText("检测到 QEMU 可能因映像文件权限问题启动失败。\n\n"
                    "为了解决这个问题，需要为 QEMU 命令添加 sudo 免密权限。\n\n"
-                   "系统将弹出系统认证窗口，请输入您的密码以配置 sudoers 文件。\n\n"
+                   "接下来会要求输入你自己的登录密码（sudo）。"
+                   "已经配好免密 sudo 的机器不会再问。\n\n"
                    "配置后将允许以下命令免密执行：\n"
                    "- qemu-system-x86_64\n"
                    "- qemu-system-aarch64\n"
@@ -1187,37 +1190,83 @@ void VMPage::configureQemuSudoers(const QString &vmName)
     sudoersContent += "%sudo ALL=(ALL) NOPASSWD: /usr/bin/systemctl start vm-*, /usr/bin/systemctl stop vm-*, /usr/bin/systemctl daemon-reload\n";
     sudoersContent += "%wheel ALL=(ALL) NOPASSWD: /usr/bin/systemctl start vm-*, /usr/bin/systemctl stop vm-*, /usr/bin/systemctl daemon-reload\n";
 
-    QString sudoersFile = "/etc/sudoers.d/vm-manager-qemu";
+    const QString sudoersFile = "/etc/sudoers.d/vm-manager-qemu";
+    // 临时文件放 /etc 而不是 /etc/sudoers.d 里面：sudo 只读 sudoers.d 这个目录，
+    // 放外面就不必赌"带点的文件名会被忽略"这条规则（本机没装 sudoers 的 man 页，
+    // 规则无据可查，不该拿它当安全前提）。/etc 与 /etc/sudoers.d 是同一个文件系统
+    // （实测设备号相同，/etc 不是独立挂载点），所以 mv 是 rename —— 要么旧文件
+    // 要么新文件，不存在"读到半截"的窗口。
+    const QString tmpFile = "/etc/.vm-manager-qemu.tmp";
 
-    QProcess pkexecProc;
-    QString script = QString(
-        "echo '%1' > '%2' && "
-        "chmod 0440 '%2' && "
-        "visudo -cf '%2' > /dev/null 2>&1 || echo 'visudo check failed'"
-    ).arg(sudoersContent.replace("'", "'\\''")).arg(sudoersFile);
+    // ── 为什么不能像原来那样直接写到位再检查 ──
+    // 原来是 `echo '...' > /etc/sudoers.d/vm-manager-qemu && chmod ... && visudo -cf ...
+    // || echo 'visudo check failed'`。两个毛病，实测过：
+    // 1) 顺序倒了：文件先落地，语法检查在后，检查失败只 echo 一句、**坏文件留在原地**。
+    //    sudoers.d 里一个语法错不是"这一段不生效"，是 sudo 整个罢工 —— 包括本程序
+    //    之后所有的提权。写坏的是自己那把钥匙。
+    // 2) 失败检测是死代码：`A && B && C || echo ...` 只要 echo 跑成功，整条命令的
+    //    退出码就是 0；而 echo 走 stdout，调用方判的却是 readAllStandardError()。
+    //    于是"exitCode == 0 且 stderr 里没有失败字样"恒成立 —— 写坏了也弹"配置成功"。
+    // 现在：写临时 → chmod/chown → visudo 语法检查 → 过了才 rename 到位；
+    // 没过就删掉临时文件、原因走 stderr、退出码 1。
+    // 内容用 heredoc 的引号形式（<<'EOF'）原样喂给 cat：用户名之类不再需要自己
+    // 转义单引号。占位符用 replace 而不是 arg()，免得内容里真出现 "%1" 时被二次替换。
+    // %3 后面那个 \n 是必须的：内容按 trimmed 插入（结尾没有换行），少了它结束符就会
+    // 跟最后一行挤在一起，heredoc 永不闭合，脚本卡在读输入上 —— 而那时它已经以 root
+    // 身份跑起来了，界面上只有一个"执行超时"。
+    // set -e + EXIT trap：cat / chmod / chown 任何一步没成都算失败（原来这几步是
+    // `A && B && C || echo`，中间任何一步失败都只被那个 echo 掩盖掉），临时文件
+    // 无论走哪条路都不会留下。
+    QString script = QStringLiteral(
+        "set -e\n"
+        "T='%1'\n"
+        "F='%2'\n"
+        "trap 'rm -f \"$T\"' EXIT\n"
+        "cat > \"$T\" <<'VMQ_SUDOERS_EOF'\n"
+        "%3\n"
+        "VMQ_SUDOERS_EOF\n"
+        "chmod 0440 \"$T\"\n"
+        "chown root:root \"$T\"\n"
+        "if ! visudo -cf \"$T\" > /dev/null 2>&1; then\n"
+        "    echo 'sudoers 语法检查未通过：没有写入，原文件未改动' >&2\n"
+        "    exit 1\n"
+        "fi\n"
+        "mv -f \"$T\" \"$F\"\n"
+        // mv 不会重新打 SELinux 标签。本机 /etc 与 /etc/sudoers.d 都是 etc_t，落地后
+        // 标签本来就对（实测 ls -lZ），但那是策略的细节，别的机器不一定如此 —— 标签不
+        // 对时 sudo 读不到这个文件，而界面已经报了「配置成功」。有 restorecon 就顺手
+        // 过一次，没有（非 SELinux 系统）就跳过，它失败也不该把已经写好的配置判死。
+        "if command -v restorecon > /dev/null 2>&1; then restorecon \"$F\" > /dev/null 2>&1 || :; fi\n"
+        "exit 0\n");
+    script.replace("%1", tmpFile).replace("%2", sudoersFile)
+          .replace("%3", sudoersContent.trimmed());
 
-    pkexecProc.start("pkexec", {"bash", "-c", script});
-    if (pkexecProc.waitForFinished(10000)) {
-        QString output = QString::fromUtf8(pkexecProc.readAllStandardError()).trimmed();
-        if (pkexecProc.exitCode() == 0 && !output.contains("visudo check failed")) {
-            QMessageBox::information(this, "配置成功",
-                "QEMU sudoers 配置已成功完成。\n\n"
-                "请重新启动虚拟机。");
-            Logger::log("VM", QString("✅ QEMU sudoers 配置成功: %1").arg(sudoersFile));
-        } else {
-            QMessageBox::warning(this, "配置失败",
-                "sudoers 配置失败或语法检查未通过。\n\n"
-                "错误信息:\n" + (output.isEmpty() ? "未知错误" : output));
-            Logger::log("VM", QString("❌ QEMU sudoers 配置失败: exit=%1, err=%2")
-                .arg(pkexecProc.exitCode()).arg(output));
+    // 提权走本项目统一的 AdminHelper（同文件里另外四处提权早就是这套了）：免密的机器
+    // 不弹框、取消就不跑、密码错重输。原来这里是 pkexec + 10 秒超时 —— 一个要人输
+    // 密码的授权框，10 秒本来就不够；而机器上没有 polkit agent 时 pkexec 连框都弹
+    // 不出来（本机实测：No authentication agent found.）。
+    QString out, err;
+    if (!AdminHelper::runAsRootScript(script, this, &out, &err)) {
+        if (err == QStringLiteral("已取消")) {
+            // 是用户自己按了取消，不是失败，别报成"配置失败"
+            Logger::log("VM", "⏹ QEMU sudoers 配置已取消（未提供密码）");
+            return;
         }
-    } else {
-        QMessageBox::warning(this, "配置超时",
-            "sudoers 配置超时或用户取消了认证。\n\n"
-            "请手动配置 sudoers 文件：\n"
-            "/etc/sudoers.d/vm-manager-qemu");
-        Logger::log("VM", "⏰ QEMU sudoers 配置超时或取消");
+        const QString why = err.isEmpty()
+            ? (out.isEmpty() ? QStringLiteral("未知错误") : out)
+            : err;
+        QMessageBox::warning(this, "配置失败",
+                             "QEMU sudoers 配置未完成。\n\n"
+                             + sudoersFile + " 没有被改动（新内容先做语法检查，"
+                             "过不了就不落地）。\n\n原因:\n" + why);
+        Logger::log("VM", QString("❌ QEMU sudoers 配置失败: %1").arg(why.left(500)));
+        return;
     }
+
+    QMessageBox::information(this, "配置成功",
+        "QEMU sudoers 配置已成功完成。\n\n"
+        "请重新启动虚拟机。");
+    Logger::log("VM", QString("✅ QEMU sudoers 配置成功: %1").arg(sudoersFile));
 }
 
 void VMPage::saveConfig()
