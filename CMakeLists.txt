@@ -7,105 +7,110 @@ set(CMAKE_AUTOMOC ON)
 
 find_package(Qt6 REQUIRED COMPONENTS Core Widgets Network)
 
+# 头文件统一放在 include/ 目录，加入头文件搜索路径后，
+# 源码里的 #include "xxx.h" 保持原样不用改。
+include_directories(include)
+
 # 共享源文件清单（不含各自的 main 文件）。
 # 三个可执行目标 —— server-toolbox、app_shot、page_probe —— 需要同样的页面集合；
 # 之前各写一份，加一页就得改三处，漏一处就是链接期 undefined reference。
 # 现在只在 APP_SOURCES 里声明一次，新页面漏加的可能性归零。
+# 源码按模块分目录：core/ pages/ dialogs/ widgets/ nas/ vm/ portal/，头文件在 include/。
 set(APP_SOURCES
-    theme.cpp
-    theme.h
-    containerdetect.cpp
-    containerdetect.h
-    glasspanel.cpp
-    glasspanel.h
-    mainwindow.cpp
-    mainwindow.h
-    statuspage.cpp
-    statuspage.h
-    motherboardwidget.cpp
-    motherboardwidget.h
-    scenepage.cpp
-    scenepage.h
-    scenedialog.cpp
-    scenedialog.h
-    sceneconfig.cpp
-    sceneconfig.h
-    storagepage.cpp
-    storagepage.h
-    storagedevicepage.cpp
-    storagedevicepage.h
-    mountpage.cpp
-    mountpage.h
-    naspage.cpp
-    naspage.h
-    portscan.cpp
-    portscan.h
-    portalconfig.cpp
-    portalconfig.h
-    portalservice.cpp
-    portalservice.h
-    portalgate.cpp
-    portalgate.h
-    portalactions.cpp
-    portalactions.h
-    portalwebserver.cpp
-    portalwebserver.h
-    qemudetect.cpp
-    qemudetect.h
-    portalpage.cpp
-    portalpage.h
-    nasboardwidget.cpp
-    nasboardwidget.h
-    nasmodel.cpp
-    nasmodel.h
-    nascontroller.cpp
-    nascontroller.h
-    vmpage.cpp
-    vmpage.h
-    vmconfig.cpp
-    vmconfig.h
-    vmdialog.cpp
-    vmdialog.h
-    qemuargs.cpp
-    qemuargs.h
-    virtualbox.cpp
-    virtualbox.h
-    pcidialog.cpp
-    pcidialog.h
-    smartdialog.cpp
-    smartdialog.h
-    formatdialog.cpp
-    formatdialog.h
-    entertainmentpage.cpp
-    entertainmentpage.h
-    desktoppage.cpp
-    desktoppage.h
-    keybindingconfig.cpp
-    keybindingconfig.h
-    aipage.cpp
-    aipage.h
-    servicepage.cpp
-    servicepage.h
-    serviceeditdialog.cpp
-    serviceeditdialog.h
-    aboutpage.cpp
-    aboutpage.h
-    logger.cpp
-    logger.h
-    logpage.cpp
-    logpage.h
-    shutdowndialog.cpp
-    shutdowndialog.h
-    healthmonitor.cpp
-    healthmonitor.h
-    adminhelper.cpp
-    adminhelper.h
-    watchdoginstalldialog.cpp
-    watchdoginstalldialog.h
+    core/theme.cpp
+    include/theme.h
+    nas/containerdetect.cpp
+    include/containerdetect.h
+    widgets/glasspanel.cpp
+    include/glasspanel.h
+    core/mainwindow.cpp
+    include/mainwindow.h
+    pages/statuspage.cpp
+    include/statuspage.h
+    widgets/motherboardwidget.cpp
+    include/motherboardwidget.h
+    pages/scenepage.cpp
+    include/scenepage.h
+    dialogs/scenedialog.cpp
+    include/scenedialog.h
+    pages/sceneconfig.cpp
+    include/sceneconfig.h
+    pages/storagepage.cpp
+    include/storagepage.h
+    pages/storagedevicepage.cpp
+    include/storagedevicepage.h
+    pages/mountpage.cpp
+    include/mountpage.h
+    pages/naspage.cpp
+    include/naspage.h
+    nas/portscan.cpp
+    include/portscan.h
+    portal/portalconfig.cpp
+    include/portalconfig.h
+    portal/portalservice.cpp
+    include/portalservice.h
+    portal/portalgate.cpp
+    include/portalgate.h
+    portal/portalactions.cpp
+    include/portalactions.h
+    portal/portalwebserver.cpp
+    include/portalwebserver.h
+    vm/qemudetect.cpp
+    include/qemudetect.h
+    pages/portalpage.cpp
+    include/portalpage.h
+    widgets/nasboardwidget.cpp
+    include/nasboardwidget.h
+    nas/nasmodel.cpp
+    include/nasmodel.h
+    nas/nascontroller.cpp
+    include/nascontroller.h
+    pages/vmpage.cpp
+    include/vmpage.h
+    vm/vmconfig.cpp
+    include/vmconfig.h
+    dialogs/vmdialog.cpp
+    include/vmdialog.h
+    vm/qemuargs.cpp
+    include/qemuargs.h
+    vm/virtualbox.cpp
+    include/virtualbox.h
+    dialogs/pcidialog.cpp
+    include/pcidialog.h
+    dialogs/smartdialog.cpp
+    include/smartdialog.h
+    dialogs/formatdialog.cpp
+    include/formatdialog.h
+    pages/entertainmentpage.cpp
+    include/entertainmentpage.h
+    pages/desktoppage.cpp
+    include/desktoppage.h
+    core/keybindingconfig.cpp
+    include/keybindingconfig.h
+    pages/aipage.cpp
+    include/aipage.h
+    pages/servicepage.cpp
+    include/servicepage.h
+    dialogs/serviceeditdialog.cpp
+    include/serviceeditdialog.h
+    pages/aboutpage.cpp
+    include/aboutpage.h
+    core/logger.cpp
+    include/logger.h
+    pages/logpage.cpp
+    include/logpage.h
+    dialogs/shutdowndialog.cpp
+    include/shutdowndialog.h
+    core/healthmonitor.cpp
+    include/healthmonitor.h
+    core/adminhelper.cpp
+    include/adminhelper.h
+    dialogs/watchdoginstalldialog.cpp
+    include/watchdoginstalldialog.h
 )
 
 add_executable(server-toolbox
-    main.cpp
+    core/main.cpp
     ${APP_SOURCES}
 )
 

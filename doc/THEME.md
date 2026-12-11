@@ -98,7 +98,7 @@ QWidget#sidebar (208px)  │  QWidget#topbar（页面标题 + 副标题）
 checkable `QPushButton`（文字天然水平），点击时手动清掉其它项的选中态实现互斥。
 页面索引存在按钮的 `stackIndex()` 以及 `plainText` / `subText` 属性里，切换不依赖文本匹配。
 
-侧栏样式在 [theme.cpp](../theme.cpp) 的 `QPushButton#navItem` 段，
+侧栏样式在 [theme.cpp](../core/theme.cpp) 的 `QPushButton#navItem` 段，
 选中态用 `border-left: 2px solid @accent@` 复刻 demo 的 `inset 2px 0 0 var(--accent)`
 （QSS 无 `box-shadow`）；hover 的 `translateX(2px)` 无法实现，降级为变色。
 
@@ -108,7 +108,7 @@ checkable `QPushButton`（文字天然水平），点击时手动清掉其它项
 含义是"永不显示横向滚动条"。配合 `widgetResizable`，Qt 会把内容压到可视宽度，
 超出部分**既不滚动也不提示，直接被裁**。概览页右列（内核名、磁盘容量）就是这么没的。
 
-修法（[statuspage.cpp](../statuspage.cpp) 等 5 个页面都已加）：
+修法（[statuspage.cpp](../pages/statuspage.cpp) 等 5 个页面都已加）：
 
 ```cpp
 scroll->setHorizontalScrollBarPolicy(Qt::ScrollBarAsNeeded);
@@ -123,7 +123,7 @@ scroll->setMinimumWidth(1000);   // 不锁最小宽的话上面的策略形同�
 demo 01 的 `.topbar` 用的是 `backdrop-filter: blur(10px)`。**Qt 的 QSS 完全没有
 backdrop-filter / filter**，样式表里写这个属性会被直接忽略，所以只能自己画。
 
-实现在 [glasspanel.cpp](../glasspanel.cpp)（自包含控件，不含业务）：
+实现在 [glasspanel.cpp](../widgets/glasspanel.cpp)（自包含控件，不含业务）：
 
 1. 从背景源控件抓取面板矩形内的像素（`render()` 带 `QRegion` 裁剪）
 2. 降采样到 0.5 倍 → **盒模糊 3 次** → 放大回来
