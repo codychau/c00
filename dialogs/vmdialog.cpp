@@ -871,13 +871,16 @@ VMDialog::VMDialog(QWidget *parent)
     m_kvmCb = new QCheckBox("启用 KVM 加速");
     m_kvmCb->setChecked(true);
     advForm->addRow("", m_kvmCb);
-    auto *vgaNicForm = new QFormLayout();
     m_vgaCombo = new QComboBox();
     m_vgaCombo->addItem("virtio",   "virtio");
     m_vgaCombo->addItem("cirrus",   "cirrus");
     m_vgaCombo->addItem("qxl",      "qxl");
     m_vgaCombo->addItem("virtio-gpu", "virtio-gpu");
+    m_vgaCombo->addItem("virtio-vga-gl", "virtio-vga-gl");
     m_vgaCombo->addItem("none",     "none");
+    m_vgaCombo->setToolTip(
+        "以 -gl 结尾的类型走 -device，并自动追加 -display gtk,gl=on。\n"
+        "需要 QEMU 编译时开启 OpenGL；未开启时 QEMU 报 \"does not have OpenGL support\"。");
     advForm->addRow("VGA 类型:", m_vgaCombo);
     m_venusCb = new QCheckBox("Venus 显卡扩展 (-device virtio-gpu,venus=on)");
     m_venusCb->setToolTip(
