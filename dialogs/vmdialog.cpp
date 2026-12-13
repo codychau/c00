@@ -882,9 +882,10 @@ VMDialog::VMDialog(QWidget *parent)
         "以 -gl 结尾的类型走 -device，并自动追加 -display gtk,gl=on。\n"
         "需要 QEMU 编译时开启 OpenGL；未开启时 QEMU 报 \"does not have OpenGL support\"。");
     advForm->addRow("VGA 类型:", m_vgaCombo);
-    m_venusCb = new QCheckBox("Venus 显卡扩展 (-device virtio-gpu,venus=on)");
+    m_venusCb = new QCheckBox("Venus 显卡扩展 (venus=on)");
     m_venusCb->setToolTip(
-        "勾选后在 -device 中追加 virtio-gpu,venus=on。\n"
+        "VGA 类型是 -device 形式 (如 virtio-vga-gl / virtio-gpu) 时，venus=on 直接追加在该设备上。\n"
+        "VGA 类型是 -vga 别名 (virtio/cirrus/qxl/std/none) 时，追加独立的 -device virtio-gpu,venus=on。\n"
         "需要 QEMU 支持 venus 属性；标准 QEMU 会报 \"Property 'venus' not found\"。");
     advForm->addRow("", m_venusCb);
     m_vncSpin = new QSpinBox();

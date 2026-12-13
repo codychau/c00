@@ -68,13 +68,13 @@ QStringList buildQemuArgs(const VMConfig &vm, const QString &sockPath)
         args << "-device" << QString("%1,netdev=net0").arg(vm.nicModel);
     }
     static const QStringList vgaAliases = {"none", "std", "virtio", "cirrus", "qxl"};
-    if (vgaAliases.contains(vm.vga)) {
-        args << "-vga" << vm.vga;
-    } else if (!vm.vga.isEmpty()) {
-        args << "-device" << vm.vga;
+    const bool vgaIsDevice = !vm.vga.isEmpty() && !vgaAliases.contains(vm.vga);
+    if (vgaIsDevice) {
+        args << "-device" << QString("%1%2").arg(vm.vga).arg(vm.venus ? ",venus=on" : QString());
+    } else {
+        if (!vm.vga.isEmpty()) args << "-vga" << vm.vga;
+        if (vm.venus) args << "-device" << "virtio-gpu,venus=on";
     }
-    if (vm.venus)
-        args << "-device" << "virtio-gpu,venus=on";
     const bool wantGl = vm.vga.endsWith("-gl");
     if (vm.displayNone && vm.vnc < 0) {
         args << "-display" << "none";
