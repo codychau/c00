@@ -430,6 +430,7 @@ void VMDialog::updateVmTypeUI()
     m_cpuTypeCombo->setVisible(!vbox);
     m_kvmCb->setVisible(!vbox);
     m_vgaCombo->setVisible(!vbox);
+    m_venusCb->setVisible(!vbox);
     m_vncSpin->setVisible(!vbox);
     // 高级参数组 (右列): VirtualBox 时整组隐藏，窗口更短。
     syncGroup(m_advGroup, !vbox);
@@ -878,6 +879,11 @@ VMDialog::VMDialog(QWidget *parent)
     m_vgaCombo->addItem("virtio-gpu", "virtio-gpu");
     m_vgaCombo->addItem("none",     "none");
     advForm->addRow("VGA 类型:", m_vgaCombo);
+    m_venusCb = new QCheckBox("Venus 显卡扩展 (-device virtio-gpu,venus=on)");
+    m_venusCb->setToolTip(
+        "勾选后在 -device 中追加 virtio-gpu,venus=on。\n"
+        "需要 QEMU 支持 venus 属性；标准 QEMU 会报 \"Property 'venus' not found\"。");
+    advForm->addRow("", m_venusCb);
     m_vncSpin = new QSpinBox();
     m_vncSpin->setRange(-1, 99);
     m_vncSpin->setValue(-1);
@@ -1420,6 +1426,7 @@ void VMDialog::setVMConfig(const VMConfig &vm)
     m_kvmCb->setChecked(vm.kvm);
     int vIdx = m_vgaCombo->findData(vm.vga);
     if (vIdx >= 0) m_vgaCombo->setCurrentIndex(vIdx);
+    m_venusCb->setChecked(vm.venus);
     int nIdx = m_netCombo->findData(vm.net);
     if (nIdx >= 0) m_netCombo->setCurrentIndex(nIdx);
     m_nicCombo->setCurrentText(vm.nicModel);
@@ -1450,6 +1457,7 @@ VMConfig VMDialog::vmConfig() const
     vm.cpuType    = m_cpuTypeCombo->currentText();
     vm.kvm        = m_kvmCb->isChecked();
     vm.vga        = m_vgaCombo->currentData().toString();
+    vm.venus      = m_venusCb->isChecked();
     vm.net        = m_netCombo->currentData().toString();
     vm.nicModel   = m_nicCombo->currentText();
     vm.ramfb      = m_ramfbCb->isChecked();

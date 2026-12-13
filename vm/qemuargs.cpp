@@ -68,6 +68,8 @@ QStringList buildQemuArgs(const VMConfig &vm, const QString &sockPath)
         args << "-device" << QString("%1,netdev=net0").arg(vm.nicModel);
     }
     args << "-vga" << vm.vga;
+    if (vm.venus)
+        args << "-device" << "virtio-gpu,venus=on";
     if (vm.displayNone && vm.vnc < 0) {
         args << "-display" << "none";
     } else if (vm.vnc >= 0) {

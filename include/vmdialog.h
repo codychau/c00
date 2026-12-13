@@ -35,6 +35,7 @@ private:
     QComboBox      *m_cpuTypeCombo;
     QCheckBox      *m_kvmCb;
     QComboBox      *m_vgaCombo;
+    QCheckBox      *m_venusCb;
     QComboBox      *m_netCombo;
     QComboBox      *m_nicCombo;
     QSpinBox       *m_vncSpin;

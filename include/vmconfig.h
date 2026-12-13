@@ -32,6 +32,7 @@ struct VMConfig {
     QString cpuType  = "host";
     bool    kvm       = true;
     QString vga       = "virtio";
+    bool    venus     = false;
     QString graphicsController = "vmsvga";
     QString net       = "user";
     QString nicModel  = "virtio-net-pci";
