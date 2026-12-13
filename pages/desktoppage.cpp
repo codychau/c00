@@ -1,6 +1,5 @@
 #include "desktoppage.h"
 #include "theme.h"
-
 #include <QVBoxLayout>
 #include <QHBoxLayout>
 #include <QGroupBox>
@@ -19,47 +18,33 @@
 #include <QJsonDocument>
 #include <QJsonParseError>
 #include <QProcessEnvironment>
-
-// 与 MainWindow 顶栏高度一致：主窗口的页面堆栈铺满整块主区，顶栏以浮层
-// 形式盖在内容上做毛玻璃，因此正文要自行让出这段顶部空间。
 static constexpr int kTopbarInset = 52;
-
 static void setComboByData(QComboBox *combo, const QString &data);
 static QString waybarConfigPath();
 static QStringList parseModules(const QString &text);
-
 static void setComboByData(QComboBox *combo, const QString &data)
 {
     int idx = combo->findData(data);
     if (idx >= 0)
         combo->setCurrentIndex(idx);
 }
-
 DesktopPage::DesktopPage(QWidget *parent)
     : QWidget(parent)
 {
     auto *outerLayout = new QVBoxLayout(this);
     outerLayout->setContentsMargins(0, kTopbarInset, 0, 0);
-
     auto *scrollArea = new QScrollArea();
     scrollArea->setWidgetResizable(true);
-    // 显式开启横向滚动条：widgetResizable(true) 下默认横向策略是 Ignored，
-    // 溢出内容会被静默裁掉而不出现滚动条
 scrollArea->setHorizontalScrollBarPolicy(Qt::ScrollBarAsNeeded);
     scrollArea->setFrameShape(QFrame::NoFrame);
-
     auto *inner = new QWidget();
     auto *layout = new QVBoxLayout(inner);
     layout->setContentsMargins(16, 8, 16, 8);
     layout->setSpacing(8);
-
-    // ── 标题 ──
     auto *title = new QLabel("🎨 个性化桌面");
     QFont tf = title->font(); tf.setPointSize(14); tf.setBold(true);
     title->setFont(tf);
     layout->addWidget(title);
-
-    // ── 兼容性提示 ──
     auto *notice = new QLabel(
         "⚠️ 本功能仅兼容 Wayland 系列桌面：sway、hyprland 与 niri，"
         "暂不支持 X11 及其他桌面环境（未来考虑支持 KDE）。");
@@ -71,19 +56,13 @@ scrollArea->setHorizontalScrollBarPolicy(Qt::ScrollBarAsNeeded);
                  Theme::warn().name(QColor::HexRgb),
                  Theme::warn().name(QColor::HexRgb)));
     layout->addWidget(notice);
-
     m_status = new QLabel("正在检测…");
     m_status->setProperty("role", "dim");
     layout->addWidget(m_status);
-
-    // ==================================================
-    // 前 · 窗口样式
-    // ==================================================
+    // 前 · 窗口样式。
     addSectionHeader(layout, "🔷 前 · 窗口样式");
-
     auto *winG = new QGroupBox("动画与模糊");
     auto *winL = new QVBoxLayout(winG);
-
     auto *animRow = new QHBoxLayout();
     auto *animLabel = new QLabel("窗口动画：");
     animRow->addWidget(animLabel);
@@ -98,7 +77,6 @@ scrollArea->setHorizontalScrollBarPolicy(Qt::ScrollBarAsNeeded);
     connect(m_animApplyBtn, &QPushButton::clicked, this, &DesktopPage::applyWindowAnimation);
     animRow->addWidget(m_animApplyBtn);
     winL->addLayout(animRow);
-
     auto *blurRow = new QHBoxLayout();
     auto *blurLabel = new QLabel("窗口模糊：");
     blurRow->addWidget(blurLabel);
@@ -108,30 +86,22 @@ scrollArea->setHorizontalScrollBarPolicy(Qt::ScrollBarAsNeeded);
     connect(m_blurToggleBtn, &QPushButton::clicked, this, &DesktopPage::toggleBlur);
     blurRow->addWidget(m_blurToggleBtn);
     winL->addLayout(blurRow);
-
     m_windowStyleNote = new QLabel(
         "窗口样式由 compositor 管理，此处仅集成 Hyprland 的可调项。");
     m_windowStyleNote->setStyleSheet("color: #888; font-size: 12px;");
     m_windowStyleNote->setWordWrap(true);
     winL->addWidget(m_windowStyleNote);
-
     layout->addWidget(winG);
-
-    // ==================================================
-    // 中 · Waybar 任务栏 / 状态栏
-    // ==================================================
+    // 中 · Waybar 任务栏 / 状态栏。
     addSectionHeader(layout, "🔶 中 · 任务栏 / 状态栏（Waybar）");
-
     auto *wbNote = new QLabel(
         "sway、hyprland、niri 均支持以 Waybar 作为状态栏 / 任务栏。"
         "下方设置将写入 ~/.config/waybar/config 并自动重载。");
     wbNote->setWordWrap(true);
     wbNote->setStyleSheet("color: #666; font-size: 12px;");
     layout->addWidget(wbNote);
-
     auto *wbG = new QGroupBox("Waybar 布局");
     auto *wbL = new QVBoxLayout(wbG);
-
     auto *topRow = new QHBoxLayout();
     auto *posLabel = new QLabel("位置：");
     topRow->addWidget(posLabel);
@@ -142,7 +112,6 @@ scrollArea->setHorizontalScrollBarPolicy(Qt::ScrollBarAsNeeded);
     m_waybarPosition->addItem("右侧", "right");
     m_waybarPosition->setMinimumHeight(30);
     topRow->addWidget(m_waybarPosition, 1);
-
     auto *layerLabel = new QLabel("图层：");
     topRow->addWidget(layerLabel);
     m_waybarLayer = new QComboBox();
@@ -151,7 +120,6 @@ scrollArea->setHorizontalScrollBarPolicy(Qt::ScrollBarAsNeeded);
     m_waybarLayer->setMinimumHeight(30);
     topRow->addWidget(m_waybarLayer);
     wbL->addLayout(topRow);
-
     auto *sizeRow = new QHBoxLayout();
     auto *heightLabel = new QLabel("高度：");
     sizeRow->addWidget(heightLabel);
@@ -161,7 +129,6 @@ scrollArea->setHorizontalScrollBarPolicy(Qt::ScrollBarAsNeeded);
     m_waybarHeight->setSuffix(" px");
     m_waybarHeight->setMinimumHeight(28);
     sizeRow->addWidget(m_waybarHeight);
-
     auto *spacingLabel = new QLabel("间距：");
     sizeRow->addWidget(spacingLabel);
     m_waybarSpacing = new QSpinBox();
@@ -172,7 +139,6 @@ scrollArea->setHorizontalScrollBarPolicy(Qt::ScrollBarAsNeeded);
     sizeRow->addWidget(m_waybarSpacing);
     sizeRow->addStretch();
     wbL->addLayout(sizeRow);
-
     auto *leftRow = new QHBoxLayout();
     auto *leftLabel = new QLabel("左侧模块：");
     leftRow->addWidget(leftLabel);
@@ -182,7 +148,6 @@ scrollArea->setHorizontalScrollBarPolicy(Qt::ScrollBarAsNeeded);
     m_waybarLeft->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Preferred);
     leftRow->addWidget(m_waybarLeft, 1);
     wbL->addLayout(leftRow);
-
     auto *centerRow = new QHBoxLayout();
     auto *centerLabel = new QLabel("中间模块：");
     centerRow->addWidget(centerLabel);
@@ -192,7 +157,6 @@ scrollArea->setHorizontalScrollBarPolicy(Qt::ScrollBarAsNeeded);
     m_waybarCenter->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Preferred);
     centerRow->addWidget(m_waybarCenter, 1);
     wbL->addLayout(centerRow);
-
     auto *rightRow = new QHBoxLayout();
     auto *rightLabel = new QLabel("右侧模块：");
     rightRow->addWidget(rightLabel);
@@ -202,7 +166,6 @@ scrollArea->setHorizontalScrollBarPolicy(Qt::ScrollBarAsNeeded);
     m_waybarRight->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Preferred);
     rightRow->addWidget(m_waybarRight, 1);
     wbL->addLayout(rightRow);
-
     auto *wbBtnRow = new QHBoxLayout();
     m_waybarApplyBtn = new QPushButton("应用并重载");
     connect(m_waybarApplyBtn, &QPushButton::clicked, this, &DesktopPage::applyWaybar);
@@ -212,19 +175,13 @@ scrollArea->setHorizontalScrollBarPolicy(Qt::ScrollBarAsNeeded);
     wbBtnRow->addWidget(m_waybarRefreshBtn);
     wbBtnRow->addStretch();
     wbL->addLayout(wbBtnRow);
-
     m_waybarStatus = new QLabel("");
     m_waybarStatus->setStyleSheet("color: #888; font-size: 12px;");
     m_waybarStatus->setWordWrap(true);
     wbL->addWidget(m_waybarStatus);
-
     layout->addWidget(wbG);
-
-    // ==================================================
-    // 后 · 背景（静态 / 动态）
-    // ==================================================
+    // 后 · 背景（静态 / 动态）。
     addSectionHeader(layout, "🔹 后 · 背景");
-
     auto *curG = new QGroupBox("当前壁纸");
     auto *curL = new QVBoxLayout(curG);
     m_currentLabel = new QLabel("当前壁纸：");
@@ -241,7 +198,6 @@ scrollArea->setHorizontalScrollBarPolicy(Qt::ScrollBarAsNeeded);
     curRow->addStretch();
     curL->addLayout(curRow);
     layout->addWidget(curG);
-
     auto *wpG = new QGroupBox("设置壁纸（静态背景）");
     auto *wpL = new QVBoxLayout(wpG);
     auto *pathRow = new QHBoxLayout();
@@ -260,7 +216,6 @@ scrollArea->setHorizontalScrollBarPolicy(Qt::ScrollBarAsNeeded);
     pathRow->addWidget(m_applyBtn);
     wpL->addLayout(pathRow);
     layout->addWidget(wpG);
-
     auto *dynG = new QGroupBox("动态背景（过渡动画）");
     auto *dynL = new QVBoxLayout(dynG);
     auto *transRow = new QHBoxLayout();
@@ -276,16 +231,11 @@ scrollArea->setHorizontalScrollBarPolicy(Qt::ScrollBarAsNeeded);
     transRow->addWidget(m_transitionCombo, 1);
     dynL->addLayout(transRow);
     layout->addWidget(dynG);
-
-    // ==================================================
-    // ⌨️ 快捷键（sway / niri）
-    // ==================================================
+    // ⌨️ 快捷键（sway / niri）。
     addSectionHeader(layout, "⌨️ 快捷键");
-
     m_bindStatus = new QLabel("检测中…");
     m_bindStatus->setProperty("role", "dim");
     layout->addWidget(m_bindStatus);
-
     auto *hb = new QHBoxLayout();
     m_table = new QTableWidget(0, 3);
     m_table->setHorizontalHeaderLabels({"快捷键", "动作", "命令"});
@@ -305,11 +255,9 @@ scrollArea->setHorizontalScrollBarPolicy(Qt::ScrollBarAsNeeded);
         loadEditor(m_bindings[row]);
     });
     hb->addWidget(m_table, 3);
-
     auto *evb = new QVBoxLayout();
     auto *eg = new QGroupBox("编辑");
     auto *el = new QVBoxLayout(eg);
-
     auto *mrow = new QHBoxLayout();
     mrow->addWidget(new QLabel("组合键："));
     auto mkchk = [&](const QString &label, QCheckBox *&out) {
@@ -322,7 +270,6 @@ scrollArea->setHorizontalScrollBarPolicy(Qt::ScrollBarAsNeeded);
     mkchk("Control", m_chkControl);
     mrow->addStretch();
     el->addLayout(mrow);
-
     auto *krow = new QHBoxLayout();
     krow->addWidget(new QLabel("按键："));
     m_keyCombo = new QComboBox();
@@ -349,14 +296,12 @@ scrollArea->setHorizontalScrollBarPolicy(Qt::ScrollBarAsNeeded);
     m_typeCombo->setMinimumHeight(30);
     krow->addWidget(m_typeCombo);
     el->addLayout(krow);
-
     auto *crow = new QHBoxLayout();
     crow->addWidget(new QLabel("命令："));
     m_cmdEdit = new QLineEdit();
     m_cmdEdit->setMinimumHeight(30);
     crow->addWidget(m_cmdEdit, 1);
     el->addLayout(crow);
-
     auto *wrow = new QHBoxLayout();
     wrow->addWidget(new QLabel("工作区："));
     m_wsSpin = new QSpinBox();
@@ -366,10 +311,8 @@ scrollArea->setHorizontalScrollBarPolicy(Qt::ScrollBarAsNeeded);
     wrow->addWidget(m_wsSpin);
     wrow->addStretch();
     el->addLayout(wrow);
-
     el->addStretch();
     evb->addWidget(eg);
-
     auto *brow = new QHBoxLayout();
     m_btnAdd = new QPushButton("新增");
     connect(m_btnAdd, &QPushButton::clicked, this, &DesktopPage::onAdd);
@@ -385,19 +328,14 @@ scrollArea->setHorizontalScrollBarPolicy(Qt::ScrollBarAsNeeded);
     brow->addWidget(m_btnApply);
     brow->addStretch();
     evb->addLayout(brow);
-
     hb->addLayout(evb, 2);
     layout->addLayout(hb);
-
     layout->addStretch();
-
     scrollArea->setWidget(inner);
     outerLayout->addWidget(scrollArea);
-
     detectCompositor();
     refreshBindings();
 }
-
 void DesktopPage::addSectionHeader(QVBoxLayout *target, const QString &text)
 {
     auto *h = new QLabel(text);
@@ -410,12 +348,10 @@ void DesktopPage::addSectionHeader(QVBoxLayout *target, const QString &text)
     line->setStyleSheet(QString("background-color: %1;").arg(Theme::border().name(QColor::HexRgb)));
     target->addWidget(line);
 }
-
 void DesktopPage::detectCompositor()
 {
     QString desktop = QProcessEnvironment::systemEnvironment().value("XDG_CURRENT_DESKTOP");
     QString name = detectCompositorName();
-
     if (name.isEmpty() || name == "other") {
         m_status->setText("⚠️ 未识别到受支持的 Wayland 桌面（sway/hyprland/niri），部分功能不可用。");
         m_windowStyleNote->setVisible(false);
@@ -426,12 +362,10 @@ void DesktopPage::detectCompositor()
         m_status->setText("就绪（" + name + "）");
         m_windowStyleNote->setVisible(true);
     }
-
     applyWaybarDefaults(name);
     refreshWaybar();
     checkTool();
 }
-
 QString DesktopPage::detectCompositorName()
 {
     switch (KeybindingConfig::detect()) {
@@ -445,7 +379,6 @@ QString DesktopPage::detectCompositorName()
         return "other";
     }
 }
-
 void DesktopPage::applyWaybarDefaults(const QString &name)
 {
     if (name == "sway") {
@@ -462,9 +395,6 @@ void DesktopPage::applyWaybarDefaults(const QString &name)
         m_waybarRight->setText("clock, tray");
     }
 }
-
-// ── 后景：壁纸 ────────────────────────────────────────────
-
 void DesktopPage::checkTool()
 {
     runCmd("which", {"swww"}, [this](const QString &out) {
@@ -477,7 +407,6 @@ void DesktopPage::checkTool()
         }
     });
 }
-
 void DesktopPage::pickWallpaper()
 {
     QString dir = QStandardPaths::locate(QStandardPaths::PicturesLocation, ".",
@@ -485,12 +414,10 @@ void DesktopPage::pickWallpaper()
     QStringList filters;
     filters << "图片" << "*.png" << "*.jpg" << "*.jpeg" << "*.gif" << "*.bmp"
             << "*.webp" << "*.svg";
-
     QString file = QFileDialog::getOpenFileName(this, "选择壁纸", dir, filters.join(";;"));
     if (!file.isEmpty())
         m_pathEdit->setText(file);
 }
-
 void DesktopPage::applyWallpaper()
 {
     QString path = m_pathEdit->text().trimmed();
@@ -498,18 +425,15 @@ void DesktopPage::applyWallpaper()
         m_status->setText("⚠️ 请先输入或选择壁纸路径");
         return;
     }
-
     QFileInfo fi(path);
     if (!fi.exists()) {
         m_status->setText("❌ 文件不存在：" + path);
         return;
     }
-
     QString transition = m_transitionCombo->currentData().toString();
     QStringList args = {"img", path};
     if (transition != "none")
         args << "--transition-type" << transition;
-
     m_status->setText("⏳ 正在应用壁纸…");
     runCmd("swww", args, [this, path](const QString &out) {
         if (out.contains("error", Qt::CaseInsensitive) || out.isEmpty())
@@ -519,7 +443,6 @@ void DesktopPage::applyWallpaper()
         refreshCurrent();
     });
 }
-
 void DesktopPage::refreshCurrent()
 {
     runCmd("swww", {"query"}, [this](const QString &out) {
@@ -539,15 +462,11 @@ void DesktopPage::refreshCurrent()
         }
     });
 }
-
-// ── 中：Waybar ────────────────────────────────────────────
-
 static QString waybarConfigPath()
 {
     QString cfgDir = QDir::homePath() + "/.config/waybar";
     return cfgDir + "/config";
 }
-
 void DesktopPage::applyWaybar()
 {
     QString layer = m_waybarLayer->currentData().toString();
@@ -560,9 +479,7 @@ void DesktopPage::applyWaybar()
     root["modules-left"] = QJsonArray::fromStringList(parseModules(m_waybarLeft->text()));
     root["modules-center"] = QJsonArray::fromStringList(parseModules(m_waybarCenter->text()));
     root["modules-right"] = QJsonArray::fromStringList(parseModules(m_waybarRight->text()));
-
     QJsonDocument doc(root);
-
     QFile file(waybarConfigPath());
     if (!file.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
         m_waybarStatus->setText("❌ 无法写入配置文件：" + waybarConfigPath());
@@ -570,7 +487,6 @@ void DesktopPage::applyWaybar()
     }
     file.write(doc.toJson(QJsonDocument::Indented));
     file.close();
-
     m_waybarStatus->setText("✅ 已写入配置，正在重载 Waybar…");
     runCmd("sh", {"-c", "pkill -USR2 waybar 2>/dev/null || true"},
            [this](const QString &) {
@@ -578,7 +494,6 @@ void DesktopPage::applyWaybar()
                refreshWaybar();
            });
 }
-
 static QStringList parseModules(const QString &text)
 {
     QStringList cleaned;
@@ -589,7 +504,6 @@ static QStringList parseModules(const QString &text)
     }
     return cleaned;
 }
-
 void DesktopPage::refreshWaybar()
 {
     QFile file(waybarConfigPath());
@@ -600,20 +514,17 @@ void DesktopPage::refreshWaybar()
     }
     QByteArray data = file.readAll();
     file.close();
-
     QJsonParseError err;
     QJsonDocument doc = QJsonDocument::fromJson(data, &err);
     if (err.error != QJsonParseError::NoError || !doc.isObject()) {
         m_waybarStatus->setText("⚠️ 配置文件解析失败或格式不正确。");
         return;
     }
-
     QJsonObject root = doc.object();
     setComboByData(m_waybarPosition, root.value("position").toString());
     setComboByData(m_waybarLayer, root.value("layer").toString());
     if (root.contains("height")) m_waybarHeight->setValue(root.value("height").toInt());
     if (root.contains("spacing")) m_waybarSpacing->setValue(root.value("spacing").toInt());
-
     auto arrToStr = [&](const QString &key, QLineEdit *edit) {
         if (root.contains(key)) {
             QJsonArray a = root.value(key).toArray();
@@ -625,12 +536,8 @@ void DesktopPage::refreshWaybar()
     arrToStr("modules-left", m_waybarLeft);
     arrToStr("modules-center", m_waybarCenter);
     arrToStr("modules-right", m_waybarRight);
-
     m_waybarStatus->setText("已读取当前 Waybar 配置。");
 }
-
-// ── 前：窗口样式（Hyprland） ────────────────────────────────
-
 void DesktopPage::applyWindowAnimation()
 {
     QString name = m_animCombo->currentData().toString();
@@ -643,7 +550,6 @@ void DesktopPage::applyWindowAnimation()
                    m_status->setText("✅ 已切换到窗口动画：" + name);
            });
 }
-
 void DesktopPage::toggleBlur()
 {
     bool currentlyOn = m_blurToggleBtn->text() == "开启";
@@ -662,7 +568,6 @@ void DesktopPage::toggleBlur()
                }
            });
 }
-
 void DesktopPage::runCmd(const QString &cmd, const QStringList &args,
                          std::function<void(const QString &)> cb)
 {
@@ -675,8 +580,6 @@ void DesktopPage::runCmd(const QString &cmd, const QStringList &args,
     p->setProcessChannelMode(QProcess::MergedChannels);
     p->start(cmd, args);
 }
-
-// ------------------------------------------------------------------ 快捷键
 static QString cmdText(const Keybinding &b)
 {
     switch (b.type) {
@@ -696,7 +599,6 @@ static QString cmdText(const Keybinding &b)
     }
     return b.customBody;
 }
-
 static QString typeLabel(ActionType t)
 {
     switch (t) {
@@ -719,7 +621,6 @@ static QString typeLabel(ActionType t)
     }
     return "";
 }
-
 void DesktopPage::refreshBindings()
 {
     m_comp = KeybindingConfig::detect();
@@ -729,7 +630,6 @@ void DesktopPage::refreshBindings()
         setEditorEnabled(false);
         return;
     }
-
     QString path = KeybindingConfig::configPath(m_comp);
     m_niriFmt = (path.endsWith(".yml", Qt::CaseInsensitive)) ? NiriFormat::Yaml
                                                              : NiriFormat::Kdl;
@@ -741,7 +641,6 @@ void DesktopPage::refreshBindings()
         setEditorEnabled(true);
         return;
     }
-
     QFile f(path);
     QString text;
     if (f.open(QIODevice::ReadOnly)) {
@@ -758,7 +657,6 @@ void DesktopPage::refreshBindings()
     m_bindStatus->setText("已加载 " + QString::number(m_bindings.size()) + " 条快捷键 · " + path);
     setEditorEnabled(true);
 }
-
 void DesktopPage::renderTable()
 {
     m_table->setRowCount(m_bindings.size());
@@ -769,7 +667,6 @@ void DesktopPage::renderTable()
         m_table->setItem(i, 2, new QTableWidgetItem(cmdText(b)));
     }
 }
-
 void DesktopPage::setEditorEnabled(bool en)
 {
     m_keyCombo->setEnabled(en);
@@ -782,7 +679,6 @@ void DesktopPage::setEditorEnabled(bool en)
     m_chkControl->setEnabled(en);
     m_btnApply->setEnabled(en);
 }
-
 void DesktopPage::clearEditor()
 {
     m_chkSuper->setChecked(false);
@@ -794,7 +690,6 @@ void DesktopPage::clearEditor()
     m_cmdEdit->clear();
     m_wsSpin->setValue(1);
 }
-
 void DesktopPage::loadEditor(const Keybinding &b)
 {
     m_chkSuper->setChecked(b.modifiers.contains("Super", Qt::CaseInsensitive));
@@ -809,7 +704,6 @@ void DesktopPage::loadEditor(const Keybinding &b)
     m_wsSpin->setValue(b.workspace > 0 ? b.workspace : 1);
     m_cmdEdit->setText(cmdText(b));
 }
-
 void DesktopPage::saveEditor(Keybinding &b)
 {
     b.modifiers.clear();
@@ -826,7 +720,6 @@ void DesktopPage::saveEditor(Keybinding &b)
     b.workspace = m_wsSpin->value();
     b._hasKeycode = false;
     b._extra.clear();
-
     QString cmd = m_cmdEdit->text().trimmed();
     b.spawnArgs.clear();
     b.shellCommand.clear();
@@ -851,7 +744,6 @@ void DesktopPage::saveEditor(Keybinding &b)
         break;
     }
 }
-
 void DesktopPage::onAdd()
 {
     m_addMode = true;
@@ -859,7 +751,6 @@ void DesktopPage::onAdd()
     clearEditor();
     m_cmdEdit->setFocus();
 }
-
 void DesktopPage::onDelete()
 {
     int row = m_table->currentRow();
@@ -873,14 +764,12 @@ void DesktopPage::onDelete()
     m_btnApply->setText("应用并重载");
     m_bindStatus->setText("已删除 1 条（未保存，点“应用并重载”生效）。");
 }
-
 void DesktopPage::onApply()
 {
     if (m_comp != Compositor::Sway && m_comp != Compositor::Niri) {
         m_bindStatus->setText("⚠️ 当前桌面不受支持，无法保存。");
         return;
     }
-
     Keybinding cur;
     saveEditor(cur);
     if (m_addMode)
@@ -894,7 +783,6 @@ void DesktopPage::onApply()
     }
     m_addMode = false;
     m_btnApply->setText("应用并重载");
-
     QString path = KeybindingConfig::configPath(m_comp);
     QFileInfo fi(path);
     if (fi.exists()) {
@@ -903,7 +791,6 @@ void DesktopPage::onApply()
         if (f.copy(bp))
             f.close();
     }
-
     QString orig;
     if (fi.exists()) {
         QFile rf(path);
@@ -912,7 +799,6 @@ void DesktopPage::onApply()
             rf.close();
         }
     }
-
     NiriFormat fmt = m_niriFmt;
     if (m_comp == Compositor::Niri) {
         NiriFormat detected = KeybindingConfig::niriFormat(orig);
@@ -923,10 +809,8 @@ void DesktopPage::onApply()
     QStringList origLines = orig.split('\n');
     QStringList block = rendered.split('\n');
     QPair<int, int> reg = KeybindingConfig::editableRegion(m_comp, orig);
-
     QString result;
     if (reg.first < 0) {
-        // 找不到可编辑区域：空文件/新文件才生成，否则追加，绝不覆盖已有内容
         QString wrapper;
         if (m_comp == Compositor::Niri) {
             wrapper = (fmt == NiriFormat::Yaml)
@@ -947,7 +831,6 @@ void DesktopPage::onApply()
         result = before.isEmpty() ? (block.join('\n') + after)
                                   : (before + "\n" + block.join('\n') + after);
     }
-
     QFile out(path);
     if (!out.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
         m_bindStatus->setText("❌ 无法写入配置文件：" + path);
@@ -955,10 +838,8 @@ void DesktopPage::onApply()
     }
     out.write(result.toUtf8());
     out.close();
-
     reloadAfterSave(path);
 }
-
 void DesktopPage::reloadAfterSave(const QString &path)
 {
     QStringList rc = KeybindingConfig::reloadCommand(m_comp);

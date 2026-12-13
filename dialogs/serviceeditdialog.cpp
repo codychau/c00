@@ -1,6 +1,5 @@
 #include "serviceeditdialog.h"
 #include "logger.h"
-
 #include <QVBoxLayout>
 #include <QHBoxLayout>
 #include <QFile>
@@ -8,7 +7,6 @@
 #include <QTemporaryFile>
 #include <QMessageBox>
 #include <QFontDatabase>
-
 ServiceEditDialog::ServiceEditDialog(const QString &serviceName,
                                      const QString &filePath,
                                      const QString &scope,
@@ -21,46 +19,36 @@ ServiceEditDialog::ServiceEditDialog(const QString &serviceName,
     setWindowTitle(QString("编辑服务：%1").arg(serviceName));
     setMinimumSize(560, 480);
     resize(720, 560);
-
     auto *layout = new QVBoxLayout(this);
-
     auto *info = new QLabel(QString("文件：%1　（%2 级）").arg(filePath, scope));
     info->setProperty("role", "dim");
     info->setTextInteractionFlags(Qt::TextSelectableByMouse);
     layout->addWidget(info);
-
     m_editor = new QPlainTextEdit();
     m_editor->setFont(QFontDatabase::systemFont(QFontDatabase::FixedFont));
     m_editor->setLineWrapMode(QPlainTextEdit::NoWrap);
     layout->addWidget(m_editor, 1);
-
     m_status = new QLabel("");
     m_status->setProperty("role", "dim");
     layout->addWidget(m_status);
-
     auto *btnRow = new QHBoxLayout();
     m_saveBtn = new QPushButton("保存");
     m_saveBtn->setProperty("role", "primary");
     connect(m_saveBtn, &QPushButton::clicked, this, &ServiceEditDialog::onSave);
     btnRow->addWidget(m_saveBtn);
-
     m_cancelBtn = new QPushButton("取消");
-    // 取消：常规操作，直接用主题默认按钮样式，无需内联覆盖
+    // 取消：常规操作，直接用主题默认按钮样式，无需内联覆盖。
     connect(m_cancelBtn, &QPushButton::clicked, this, &ServiceEditDialog::onCancel);
     btnRow->addWidget(m_cancelBtn);
-
     btnRow->addStretch();
     layout->addLayout(btnRow);
-
     loadFile();
 }
-
 ServiceEditDialog::~ServiceEditDialog()
 {
     if (!m_tempPath.isEmpty())
         QFile::remove(m_tempPath);
 }
-
 void ServiceEditDialog::loadFile()
 {
     QFile f(m_filePath);
@@ -75,20 +63,17 @@ void ServiceEditDialog::loadFile()
     m_editor->setPlainText(m_initialContent);
     Logger::log("SERVICE", QString("打开编辑 %1 (%2)").arg(m_filePath, m_scope));
 }
-
 void ServiceEditDialog::onSave()
 {
     QString content = m_editor->toPlainText();
     m_saveBtn->setEnabled(false);
     m_cancelBtn->setEnabled(false);
-
     if (m_scope == "user") {
         writeDirect();
     } else {
         writeViaRoot();
     }
 }
-
 void ServiceEditDialog::writeDirect()
 {
     QFile f(m_filePath);
@@ -99,10 +84,9 @@ void ServiceEditDialog::writeDirect()
             return;
         }
     }
-    // 用户级文件也可能位于需要 root 的位置（如 /etc/systemd/user），回退到提权写入
+    // 用户级文件也可能位于需要 root 的位置（如 /etc/systemd/user），回退到提权写入。
     writeViaRoot();
 }
-
 void ServiceEditDialog::writeViaRoot()
 {
     auto *tmp = new QTemporaryFile("/tmp/service-edit-XXXXXX", this);
@@ -115,10 +99,8 @@ void ServiceEditDialog::writeViaRoot()
     tmp->flush();
     m_tempPath = tmp->fileName();
     tmp->close();
-
     m_status->setText("正在写入（需要管理员授权）…");
     m_status->setProperty("role", "dim");
-
     m_proc = new QProcess(this);
     connect(m_proc, QOverload<int, QProcess::ExitStatus>::of(&QProcess::finished),
             this, [this](int code, QProcess::ExitStatus) {
@@ -134,12 +116,10 @@ void ServiceEditDialog::writeViaRoot()
     });
     m_proc->start("pkexec", {"install", "-m", "0644", m_tempPath, m_filePath});
 }
-
 void ServiceEditDialog::reloadUnit(bool asUser)
 {
     m_status->setText("正在重新加载 unit 配置…");
     m_status->setProperty("role", "dim");
-
     m_proc = new QProcess(this);
     connect(m_proc, QOverload<int, QProcess::ExitStatus>::of(&QProcess::finished),
             this, [this](int code, QProcess::ExitStatus) {
@@ -157,7 +137,6 @@ void ServiceEditDialog::reloadUnit(bool asUser)
                 emit saved(m_serviceName);
                 accept();
             });
-
     QStringList args;
     if (asUser) {
         args << "--user" << "daemon-reload";
@@ -167,7 +146,6 @@ void ServiceEditDialog::reloadUnit(bool asUser)
         m_proc->start("pkexec", args);
     }
 }
-
 void ServiceEditDialog::saveFailed(const QString &msg)
 {
     m_status->setText(QString("⚠️  %1").arg(msg));
@@ -179,7 +157,6 @@ void ServiceEditDialog::saveFailed(const QString &msg)
         m_tempPath.clear();
     }
 }
-
 void ServiceEditDialog::onCancel()
 {
     if (m_editor->toPlainText() != m_initialContent) {

@@ -1,29 +1,16 @@
 #include "theme.h"
-
 #include <QColor>
 #include <QString>
 #include <QStringList>
-
-// ─────────────────────────────────────────────────────────────
-//  QSS 生成：一整段模板 + @令牌@ 占位符替换。
-//
-//  之所以不用字符串拼接：分段拼接极易在边界丢掉 ';' 或 '}'
-//  （历史上就漏过两处收尾花括号）。模板整体可读、可 diff，
-//  替换阶段再逐条校验，保证不会出现半截规则。
-// ─────────────────────────────────────────────────────────────
-
+// QSS 生成：一整段模板 + @令牌@ 占位符替换。之所以不用字符串拼接：分段拼接极易在边界丢掉 ';' 或 '}' （历史上就漏过两处收尾花括号）。
 namespace {
-
-// 把 QColor 转成 #rrggbb
+// 把 QColor 转成 #rrggbb。
 static QString hex(const QColor &c)
 {
     return QStringLiteral("#") + QString::number(c.red(),   16).rightJustified(2, '0')
                                + QString::number(c.green(), 16).rightJustified(2, '0')
                                + QString::number(c.blue(),  16).rightJustified(2, '0');
 }
-
-// 模板本体：颜色一律写成 @name@，由下方令牌表替换。
-// 注意：每个选择器块都必须在本模板内自成一体，不要跨段拼接。
 static const char *kTemplate = R"QSS(
 QWidget {
     color: @text@;
@@ -42,7 +29,6 @@ QStatusBar {
     color: @dim@; background: @surface@;
     border-top: 1px solid @border@;
 }
-
 /* ── 页签：胶囊式 ── */
 QTabWidget::pane {
     border: 1px solid @border@; border-radius: 12px;
@@ -59,7 +45,6 @@ QTabBar::tab:selected {
     color: @text@; background: @surface2@; font-weight: 600;
     border-color: @border_hi@;
 }
-
 /* ── 侧栏导航（demo 01 的 .sidebar / .nav-item / .nav-sep / .brand）──
    QSS 不支持 box-shadow 与 backdrop-filter，所以：
    - demo 的 inset 2px 主色指示条 → 用 border-left 实心复刻
@@ -101,7 +86,6 @@ QPushButton#navItem:checked {
     color: @text@; background: @surface2@; font-weight: 600;
     border: 1px solid @border@; border-left: 2px solid @accent@;
 }
-
 /* ── 卡片化分组框 ── */
 QGroupBox {
     color: @text@; background: @surface@;
@@ -113,13 +97,11 @@ QGroupBox::title {
     color: @dim@; font-weight: 600;
 }
 QGroupBox:disabled { color: @mute@; border-color: @border@; }
-
 /* 提示条：QFrame 打 role="callout" */
 QFrame[role="callout"] {
     background: @surface2@; border: 1px solid @border@;
     border-left: 3px solid @accent@; border-radius: 8px;
 }
-
 /* ── 按钮：保留原有 25px 高度约束，不撑破既有布局 ── */
 QPushButton {
     min-height: 25px; max-height: 25px; padding: 2px 12px;
@@ -184,7 +166,6 @@ QPushButton[role="toggle"]:hover {
 QPushButton[role="tool"] {
     min-height: 22px; max-height: 22px; padding: 1px 8px; font-size: 12px;
 }
-
 /* ── 表格 / 树 / 列表 ── */
 QTableWidget, QTreeView, QListView, QListWidget, QTreeWidget {
     color: @text@; background: @surface@;
@@ -222,7 +203,6 @@ QListWidget::item:hover, QTreeWidget::item:hover { background: @surface2@; }
 QListWidget::item:selected, QTreeWidget::item:selected {
     background: @surface3@; color: @accent@;
 }
-
 /* ── 输入控件 ── */
 QLineEdit, QPlainTextEdit, QTextEdit, QAbstractSpinBox, QComboBox {
     color: @text@; background: @surface2@;
@@ -275,14 +255,12 @@ QSlider::handle:horizontal {
     width: 14px; margin: -5px 0; border-radius: 7px; background: @text@;
 }
 QSlider::handle:horizontal:hover { background: @accent@; }
-
 /* 进度条：圆角细身；按阈值取色请覆盖 chunk（见 Theme::levelColor） */
 QProgressBar {
     background: @surface@; border: none; border-radius: 4px;
     min-height: 8px; max-height: 8px; text-align: center; color: transparent;
 }
 QProgressBar::chunk { border-radius: 4px; background: @accent@; }
-
 QScrollBar:vertical { background: transparent; width: 11px; margin: 2px; }
 QScrollBar::handle:vertical {
     background: @border_hi@; border-radius: 4px; min-height: 32px;
@@ -295,7 +273,6 @@ QScrollBar::handle:horizontal {
 QScrollBar::handle:horizontal:hover { background: @accent@; }
 QScrollBar::add-line, QScrollBar::sub-line { height: 0; width: 0; }
 QScrollBar::add-page, QScrollBar::sub-page { background: transparent; }
-
 /* ── 文字层级：给控件打 role，颜色集中在这里 ── */
 QLabel { background: transparent; }
 QLabel[role="title"] { color: @text@; font-size: 17px; font-weight: 700; }
@@ -313,7 +290,6 @@ QLabel[role="badge"] {
     border: 1px solid @border@; border-radius: 999px;
     padding: 2px 10px; font-size: 12px;
 }
-
     /* 说明框：给「这件事还没验证 / 还没接」的提示用，刻意区别于错误。
        用 @warn@ 会像故障，用 @bad@ 更像坏了；@accent2@ 表示补充信息，
        不占用状态语义。 */
@@ -323,7 +299,6 @@ QLabel[role="badge"] {
         border: 1px solid rgba(167, 139, 250, 72);
         color: @accent2@;
     }
-
     /* 代码块：比 @surface@ 更深一档的底色，主题里原本没有这一级 */
     QLabel[role="code"] {
         padding: 8px 10px; border-radius: 5px;
@@ -331,13 +306,11 @@ QLabel[role="badge"] {
         border: 1px solid @border@;
         color: @dim@;
     }
-
     QLabel[role="pill"] {
         padding: 2px 8px; border-radius: 4px;
         background: @surface3@;
         color: @mute@;
     }
-
     // 状态徽标的告警版。底色沿用不透明的 surface3，只换文字色：
     // 试过 alpha(warn,36) 做底 + warn 做字，离屏渲染下两者被压成同色实心块，
     // 文字整块看不见（实测：旁边的绿色文字正常，唯独这块是纯黄）。
@@ -347,7 +320,6 @@ QLabel[role="pill-warn"] {
         background: @surface3@;
         color: @warn@; font-weight: 600;
     }
-
     // 同上，正常态。底坚持用不透明 surface3：半透明 ok 底 + ok 字
     // 是同色系叠加，实测会被压成实心同色块导致文字看不见。
 QLabel[role="pill-ok"] {
@@ -360,7 +332,6 @@ QLabel[role="hero"] {
     border: 1px solid @border@; border-left: 3px solid @accent2@;
     border-radius: 10px; padding: 8px 12px; font-weight: 600;
 }
-
 /* ── 菜单 / 对话框 / 分割线 ── */
 QMenu {
     color: @text@; background: @surface@;
@@ -376,12 +347,9 @@ QSplitter::handle { background: @border@; }
 QSplitter::handle:horizontal { width: 1px; }
 QSplitter::handle:vertical { height: 1px; }
 )QSS";
-
 } // namespace
-
 QString Theme::globalStyleSheet()
 {
-    // 令牌表：模板里的 @name@ 换成这里的十六进制
     const QList<QPair<QString, QColor>> tokens = {
         { "bg",         bg()        },
         { "surface",    surface()   },
@@ -403,21 +371,15 @@ QString Theme::globalStyleSheet()
         { "bad",        bad()       },
         { "info",       info()      },
     };
-
     QString qss = QString::fromUtf8(kTemplate);
-
-    // 顶部注明主题与"请勿在此手改颜色"，便于日后排查
     qss.prepend(QStringLiteral("/* 家用服务器工具箱 · 主题 %1 · 颜色请改 theme.h，勿改此文件 */\n")
                     .arg(QString::fromUtf8(name())));
-
     for (const auto &t : tokens)
         qss.replace(QStringLiteral("@%1@").arg(t.first), hex(t.second));
-
-    // 防御：模板里若漏写了令牌，或花括号不配平，立刻在 debug 构建暴露
+    // 防御：模板里若漏写了令牌，或花括号不配平，立刻在 debug 构建暴露。
     Q_ASSERT_X(!qss.contains('@'), "Theme::globalStyleSheet",
                "QSS 模板存在未替换的 @令牌@");
     Q_ASSERT_X(qss.count('{') == qss.count('}'), "Theme::globalStyleSheet",
                "QSS 花括号不配平，检查 theme.cpp 模板");
-
     return qss;
 }

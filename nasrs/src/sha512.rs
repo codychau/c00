@@ -1,19 +1,9 @@
-//! SHA-512（FIPS 180-2:5.3）。
-//!
-//! 为什么手写：本 crate 的 dependencies 是空的（Cargo.toml 的注释写了理由 ——
-//! 可靠性来自"能审计"，拉进 hash 库会让一次 `cargo update` 改变认证行为）。
-//! 这一份只实现 SHA-512：crypt 那一层只认 `$6$`，其它前缀（`$1$` MD5、`$2b$`
-//! bcrypt、`$y$` scrypt）如实回"这一种不支持"，不假装算得出，也不退回弱哈希。
-//!
-//! K 表与 IV 照 FIPS 表（对照 glibc crypt/sha512.c 的常量逐字搬）。测试向量是
-//! 这台机器上 `openssl dgst -sha512` 真算出来的，不是凭记忆写的。
-
+// SHA-512（FIPS 180-2:5.3）。为什么手写：本 crate 的 dependencies 是空的。
 pub struct Sha512 {
     h: [u64; 8],
     buf: Vec<u8>,
     total: u128,
 }
-
 const K: [u64; 80] = [
     0x428a2f98d728ae22, 0x7137449123ef65cd, 0xb5c0fbcfec4d3b2f, 0xe9b5dba58189dbbc,
     0x3956c25bf348b538, 0x59f111f1b605d019, 0x923f82a4af194f9b, 0xab1c5ed5da6d8118,
@@ -36,16 +26,11 @@ const K: [u64; 80] = [
     0x28db77f523047d84, 0x32caab7b40c72493, 0x3c9ebe0a15c9bebc, 0x431d67c49c100d4c,
     0x4cc5d4becb3e42b6, 0x597f299cfc657e2a, 0x5fcb6fab3ad6faec, 0x6c44198c4a475817,
 ];
-
 fn rotr(x: u64, n: u32) -> u64 {
     x.rotate_right(n)
 }
-
 impl Sha512 {
     pub fn new() -> Self {
-        // IV（FIPS 180-2:5.3.3）。第 4 个常量结尾是 …5f1d36f1，与 K 表里
-        // 长得几乎一样的 0xa54ff53a6f1d32f7 是两串不同的数：抄错这一处，
-        // 所有哈希都错，而且不会有任何报错、不会有任何测试失败的声音。
         Sha512 {
             h: [
                 0x6a09e667f3bcc908,
@@ -61,25 +46,15 @@ impl Sha512 {
             total: 0,
         }
     }
-
     pub fn update(&mut self, bytes: &[u8]) {
         self.total += bytes.len() as u128;
         self.buf.extend_from_slice(bytes);
-        // 每 128 字节处理一块。crypt 每轮的输入不到 200 字节，攒着比维护一个
-        // 128 字节的滚动缓冲好读 —— 少一类"缓冲区边界"的 bug。
         while self.buf.len() >= 128 {
             process_block(&self.buf[..128], &mut self.h);
             self.buf.drain(..128);
         }
     }
-
     pub fn finish(&mut self) -> [u8; 64] {
-        // 填充：0x80，然后 0，到"已写字节数 ≡ 112 (mod 128)"，最后 16 字节的
-        // 比特长度（大端）。pad 的算法保证结束时 buf 长度是 128 的整数倍。
-        //
-        // 比特长度用 self.total，**不**加 bytes：update 已经把 buf 里的字节算进
-        // total 了（它加的是"喂进来的字节数"，不是"已处理的字节数"）。写成
-        // total+bytes 是每个块都多算一遍 —— 空输入是 0 所以对，abc 是 48 位（应为 24）。
         let bytes = self.buf.len();
         let pad = if bytes >= 112 { 128 + 112 - bytes } else { 112 - bytes };
         self.buf.push(0x80);
@@ -101,21 +76,18 @@ impl Sha512 {
         out
     }
 }
-
-/// 一次算完（crypt 里最常用的形状）。
+// 一次算完（crypt 里最常用的形状）。
 pub fn sha512(bytes: &[u8]) -> [u8; 64] {
     let mut c = Sha512::new();
     c.update(bytes);
     c.finish()
 }
-
 fn process_block(block: &[u8], h: &mut [u64; 8]) {
     let mut w = [0u64; 80];
     for i in 0..16 {
         w[i] = u64::from_be_bytes(block[i * 8..i * 8 + 8].try_into().unwrap());
     }
     for i in 16..80 {
-        // σ0(x) = ror1 ^ ror8 ^ shr7   σ1(x) = ror19 ^ ror61 ^ shr6
         let s0 = rotr(w[i - 15], 1) ^ rotr(w[i - 15], 8) ^ (w[i - 15] >> 7);
         let s1 = rotr(w[i - 2], 19) ^ rotr(w[i - 2], 61) ^ (w[i - 2] >> 6);
         w[i] = w[i - 16]
@@ -126,20 +98,14 @@ fn process_block(block: &[u8], h: &mut [u64; 8]) {
     let (mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh) =
         (h[0], h[1], h[2], h[3], h[4], h[5], h[6], h[7]);
     for i in 0..80 {
-        // Σ1(e) = ror14^ror18^ror41；Ch = (e&f)^(~e&g)
         let t1 = hh
             .wrapping_add(rotr(e, 14) ^ rotr(e, 18) ^ rotr(e, 41))
             .wrapping_add((e & f) ^ (!e & g))
             .wrapping_add(K[i])
             .wrapping_add(w[i]);
-        // Σ0(a) = ror28^ror34^ror39；Maj = (a&b)^(a&c)^(b&c)
-        // 两段分开算：写成一条 wrapping_add 链时 `^` 的优先级会吃进后一项。
         let sigma0 = rotr(a, 28) ^ rotr(a, 34) ^ rotr(a, 39);
         let maj = (a & b) ^ (a & c) ^ (b & c);
         let t2 = sigma0.wrapping_add(maj);
-        // 轮转（FIPS 180-2 的 6 行赋值）。这一处最隐蔽的一条是 `e = d + t1`：
-        // 我第一份写成 e = d（t1 只加给了 a），结果所有哈希都错，而且不报错 ——
-        // 因为"错得很稳定"，四条测试向量全挂，看起来像抄错常量，其实常量是对的。
         hh = g;
         g = f;
         f = e;
@@ -158,17 +124,12 @@ fn process_block(block: &[u8], h: &mut [u64; 8]) {
     h[6] = h[6].wrapping_add(g);
     h[7] = h[7].wrapping_add(hh);
 }
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
     fn hex(b: &[u8]) -> String {
         b.iter().map(|x| format!("{:02x}", x)).collect()
     }
-
-    // 断言里的期望值是这台机器 `openssl dgst -sha512` 真算出来的（不是凭记忆写的，
-    // 也不是自证：openssl 是独立实现）。
     #[test]
     fn vector_empty() {
         assert_eq!(
@@ -179,7 +140,6 @@ mod tests {
                 .collect::<String>()
         );
     }
-
     #[test]
     fn vector_abc() {
         assert_eq!(
@@ -190,7 +150,6 @@ mod tests {
                 .collect::<String>()
         );
     }
-
     #[test]
     fn vector_448bit() {
         assert_eq!(
@@ -203,12 +162,8 @@ mod tests {
                 .collect::<String>()
         );
     }
-
     #[test]
     fn vector_padding_boundary() {
-        // 112 字节：正好踩 "pad 要落在新块里" 那条边界（112 是 padding 的分界）。
-        // 期望值来自这台机器 `openssl dgst -sha512`（上一版这一条的期望值是我凭记忆
-        // 编的 —— 编的期望值配编的实现，测试会一直挂，且挂的"理由"是假的）。
         assert_eq!(
             hex(&sha512(&{
                 let mut v = Vec::new();
@@ -221,11 +176,8 @@ mod tests {
                 .collect::<String>()
         );
     }
-
     #[test]
     fn streaming_equals_one_shot() {
-        // crypt 的调用形状是分片 update（key、salt、64 字节摘要交替），所以流式
-        // 与一次算完必须逐字节相同 —— 这一条断言守的就是"分片边界"。
         let whole = sha512(b"hello world");
         let mut c = Sha512::new();
         c.update(b"hello");

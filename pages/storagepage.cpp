@@ -2,44 +2,26 @@
 #include "theme.h"
 #include "storagedevicepage.h"
 #include "formatdialog.h"
-
 #include <QGroupBox>
 #include <QVBoxLayout>
 #include <QHBoxLayout>
-
-// 与 MainWindow 顶栏高度一致：主窗口的页面堆栈铺满整块主区，顶栏以浮层
-// 形式盖在内容上做毛玻璃，因此正文要自行让出这段顶部空间。
 static constexpr int kTopbarInset = 52;
-
 StoragePage::StoragePage(QWidget *parent)
     : QWidget(parent)
 {
     auto *outerLayout = new QVBoxLayout(this);
     outerLayout->setContentsMargins(0, kTopbarInset, 0, 0);
     outerLayout->setSpacing(0);
-
-    // ── 主体内容 ──
-    //
-    // 这里不再套 QScrollArea：整页只剩设备树一块，树自己会滚。
-    // 外层再放一个滚动区，树拿到的是内容高度而不是视口高度，
-    // 列宽自适应和横向滚动条都会变得不可控。
-    //
-    // 下方原先还嵌了一整块「挂载管理」（MountPage），设备树被挤掉一半高度，
-    // 而挂载信息在设备树的列和右键菜单里已经有了，独立那份留在导航的「文件挂载」。
     auto *body = new QWidget();
     auto *bodyLayout = new QVBoxLayout(body);
     bodyLayout->setContentsMargins(16, 16, 16, 16);
     bodyLayout->setSpacing(12);
-
     auto *deviceGroup = new QGroupBox("存储设备管理");
     auto *deviceLayout = new QVBoxLayout(deviceGroup);
     m_devicePage = new StorageDevicePage(deviceGroup);
     deviceLayout->addWidget(m_devicePage);
     bodyLayout->addWidget(deviceGroup, 1);
-
     outerLayout->addWidget(body, 1);
-
-    // ── 底部全局状态栏（常驻） ──
     m_statusBar = new QWidget();
     m_statusBar->setObjectName("storageStatusBar");
     {
@@ -69,13 +51,10 @@ StoragePage::StoragePage(QWidget *parent)
                     "}").arg(surf).arg(bdr).arg(dim).arg(btn).arg(btnH)
                        .arg(acc).arg(Theme::onAccent().name(QColor::HexRgb)));
     }
-
     auto *barLayout = new QHBoxLayout(m_statusBar);
     barLayout->setContentsMargins(0, 0, 0, 0);
-
     m_statusIcon = new QLabel("✅  就绪");
     barLayout->addWidget(m_statusIcon);
-
     m_progressBar = new QProgressBar();
     m_progressBar->setRange(0, 100);
     m_progressBar->setValue(0);
@@ -83,13 +62,10 @@ StoragePage::StoragePage(QWidget *parent)
     m_progressBar->setFixedWidth(180);
     m_progressBar->setVisible(false);
     barLayout->addWidget(m_progressBar);
-
     barLayout->addStretch();
-
     m_restoreBtn = new QPushButton("📂 恢复窗口");
     m_restoreBtn->setVisible(false);
     connect(m_restoreBtn, &QPushButton::clicked, this, [this]() {
-        // 找到 device page 上的 FormatDialog
         auto *dlg = findChild<FormatDialog *>();
         if (dlg) {
             dlg->show();
@@ -98,16 +74,12 @@ StoragePage::StoragePage(QWidget *parent)
         }
     });
     barLayout->addWidget(m_restoreBtn);
-
     outerLayout->addWidget(m_statusBar);
-
-    // ── 连接子页面的信号 ──
     connect(m_devicePage, &StorageDevicePage::formatProgress,
             this, &StoragePage::onFormatProgress);
     connect(m_devicePage, &StorageDevicePage::formatFinished,
             this, &StoragePage::onFormatFinished);
 }
-
 void StoragePage::onFormatProgress(int percent, const QString &status)
 {
     m_statusIcon->setText("⚠️  " + status);
@@ -115,7 +87,6 @@ void StoragePage::onFormatProgress(int percent, const QString &status)
     m_progressBar->setValue(percent);
     m_restoreBtn->setVisible(true);
 }
-
 void StoragePage::onFormatFinished(bool success)
 {
     m_progressBar->setVisible(false);

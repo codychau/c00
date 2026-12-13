@@ -1,18 +1,12 @@
 #include "portscan.h"
-
 #include <QFile>
 #include <QDir>
-#include <unistd.h>   // readlink：/proc/<pid>/fd 的链接目标要用它读
+#include <unistd.h>
 #include <QFileInfo>
 #include <algorithm>
-
 namespace Ports {
-
 namespace {
-
-// /proc/net/tcp 的地址是"按 32 位小端分组"的十六进制：
-//   IPv4 0100007F → 字节 01 00 00 7F → 倒过来 127.0.0.1
-//   IPv6 32 个 hex 字符 = 4 个 8 位组，每组内部也要倒
+// /proc/net/tcp 的地址是"按 32 位小端分组"的十六进制： IPv4 0100007F → 字节 01 00 00 7F → 倒过来 127.0.0.1。
 QString decodeAddr4(const QString &hex)
 {
     if (hex.size() != 8) return hex;
@@ -20,24 +14,21 @@ QString decodeAddr4(const QString &hex)
     for (int i = 6; i >= 0; i -= 2) b << QString::number(hex.mid(i, 2).toUInt(nullptr, 16));
     return b.join('.');
 }
-
 QString decodeAddr6(const QString &hex)
 {
     if (hex.size() != 32) return hex;
-    QStringList groups;           // 8 个 16 位分组
+    QStringList groups;
     for (int i = 0; i < 32; i += 8) {
-        const QString w = hex.mid(i, 8);           // b0b1b2b3（大端显示、小端存放）
-        const QString be = w.mid(6, 2) + w.mid(4, 2);   // 高 16 位
-        const QString lo = w.mid(2, 2) + w.mid(0, 2);   // 低 16 位
+        const QString w = hex.mid(i, 8);
+        const QString be = w.mid(6, 2) + w.mid(4, 2);
+        const QString lo = w.mid(2, 2) + w.mid(0, 2);
         groups << be.toLower() << lo.toLower();
     }
-    // 组内去掉前导零（IPv6 的文本写法），例如 0001 → 1
     auto brief = [](const QString &g) {
         bool ok = false;
         const uint v = g.toUInt(&ok, 16);
         return ok ? QString::number(v, 16) : g;
     };
-    // 用 :: 压缩最长的一段连续 0（标准写法）；全 0 时直接 ::
     int bestStart = -1, bestLen = 0;
     for (int i = 0; i < groups.size(); ++i) {
         if (groups.at(i) != "0000") continue;
@@ -56,21 +47,18 @@ QString decodeAddr6(const QString &hex)
     for (int i = bestStart + bestLen; i < groups.size(); ++i) tail << brief(groups.at(i));
     return head.join(':') + "::" + tail.join(':');
 }
-
 QString readProcFile(const QString &path)
 {
     QFile f(path);
     if (!f.open(QIODevice::ReadOnly)) return QString();
     return QString::fromUtf8(f.readAll());
 }
-
 QString processName(int pid)
 {
     if (pid <= 0) return QString();
     QString s = readProcFile(QString("/proc/%1/comm").arg(pid)).trimmed();
     return s;
 }
-
 QString processCmdline(int pid)
 {
     if (pid <= 0) return QString();
@@ -80,32 +68,26 @@ QString processCmdline(int pid)
     if (s.size() > 180) s = s.left(177) + "...";
     return s;
 }
-
 } // namespace
-
 QVector<Listener> parseProcNet(const QString &text, Proto proto)
 {
     QVector<Listener> out;
     const QStringList lines = text.split('\n');
     for (const QString &line : lines) {
         const QStringList f = line.split(' ', Qt::SkipEmptyParts);
-        // 表头第一列是 "sl"，数据行是 "0:"；用这个区分，比按行号跳过稳
         if (f.size() < 10 || !f.first().endsWith(':')) continue;
         bool slOk = false;
         f.first().chopped(1).toInt(&slOk);
         if (!slOk) continue;
-
         const QString st = f.at(3);
-        if (proto == Proto::Tcp && st != "0A") continue;      // 0A = LISTEN
-        if (proto == Proto::Udp && st != "07") continue;      // 07 = 已绑定未连接
-
+        if (proto == Proto::Tcp && st != "0A") continue;
+        if (proto == Proto::Udp && st != "07") continue;
         const QString local = f.at(1);
         const int colon = local.indexOf(':');
         if (colon <= 0) continue;
         bool ok = false;
         const uint port = local.mid(colon + 1).toUInt(&ok, 16);
         if (!ok || port == 0 || port > 65535) continue;
-
         const QString addrHex = local.left(colon);
         Listener l;
         l.proto = proto;
@@ -117,12 +99,10 @@ QVector<Listener> parseProcNet(const QString &text, Proto proto)
     }
     return out;
 }
-
 QHash<quint64, int> socketOwners(const QSet<quint64> &wanted)
 {
     QHash<quint64, int> out;
     if (wanted.isEmpty()) return out;
-
     QDir proc("/proc");
     const QStringList pids = proc.entryList(QDir::Dirs | QDir::NoDotAndDotDot);
     int remaining = wanted.size();
@@ -132,20 +112,14 @@ QHash<quint64, int> socketOwners(const QSet<quint64> &wanted)
         const int pid = pidStr.toInt(&ok);
         if (!ok) continue;
         QDir fdDir(QString("/proc/%1/fd").arg(pid));
-        // 必须带 System + AllEntries：/proc/<pid>/fd 里全是**符号链接**，目标
-        // "socket:[n]" 又不是真文件，光用 QDir::Files 一条都列不出来（踩过）。
         const QStringList fds =
             fdDir.entryList(QDir::AllEntries | QDir::System | QDir::NoDotAndDotDot);
         for (const QString &fd : fds) {
-            // 必须用 readlink(2)，不能用 QFile::symLinkTarget：/proc/<pid>/fd/N
-            // 的链接目标是 "socket:[12345]" 这种**相对**字符串，Qt 会把它当成
-            // 相对路径拼上目录，回给你 "/proc/<pid>/fd/socket:[12345]"（实测）。
             char buf[256] = {0};
             const QByteArray target = fdDir.filePath(fd).toLocal8Bit();
             const ssize_t n = ::readlink(target.constData(), buf, sizeof(buf) - 1);
             if (n <= 0) continue;
             const QString link = QString::fromLatin1(buf, int(n));
-            // "socket:[12345]"
             if (!link.startsWith("socket:[")) continue;
             const QString num = link.mid(8, link.size() - 9);
             const quint64 inode = num.toULongLong();
@@ -158,7 +132,6 @@ QHash<quint64, int> socketOwners(const QSet<quint64> &wanted)
     }
     return out;
 }
-
 QVector<Listener> scan(bool includeUdp)
 {
     QVector<Listener> raw;
@@ -174,13 +147,11 @@ QVector<Listener> scan(bool includeUdp)
         addFile("/proc/net/udp6", Proto::Udp);
     }
     if (raw.isEmpty()) return raw;
-
     QSet<quint64> wanted;
     for (const Listener &l : raw)
         if (l.inode) wanted.insert(l.inode);
     const QHash<quint64, int> owners = socketOwners(wanted);
-
-    QHash<QString, int> index;      // "tcp/8088" → out 下标
+    QHash<QString, int> index;
     QVector<Listener> out;
     for (Listener l : raw) {
         l.pid = owners.value(l.inode, -1);
@@ -197,7 +168,6 @@ QVector<Listener> scan(bool includeUdp)
             l.path = kp.path;
             l.scheme = kp.scheme;
         }
-
         const QString k = l.key();
         const auto it = index.constFind(k);
         if (it == index.constEnd()) {
@@ -205,8 +175,6 @@ QVector<Listener> scan(bool includeUdp)
             out << l;
             continue;
         }
-        // 同一端口的多条记录（v4/v6 各一条、或 0.0.0.0 与 127.0.0.1 各一条）：
-        // 合成一条卡片。地址并起来，归属挑"看得到 pid 的那条"。
         Listener &ex = out[it.value()];
         for (const QString &b : l.binds)
             if (!ex.binds.contains(b)) ex.binds << b;
@@ -217,20 +185,14 @@ QVector<Listener> scan(bool includeUdp)
             ex.uid = l.uid;
         }
     }
-
     std::sort(out.begin(), out.end(), [](const Listener &a, const Listener &b) {
         if (a.proto != b.proto) return int(a.proto) < int(b.proto);
         return a.port < b.port;
     });
     return out;
 }
-
-// ── 已知端口 ─────────────────────────────────────────────────
 QVector<KnownPort> knownPorts()
 {
-    // 名字与"用途"这一列来自门户（/home/cody/portal/html/index.html 的
-    // SERVICES 与端口速查表）。有意带上端口在门户里到底怎么用 —— 这个名字
-    // 要能直接当卡片标题，而不是又一句"未知服务"。
     static const QVector<KnownPort> kPorts = {
         { 4711, QString::fromUtf8("aMule 网页端"),
           QString::fromUtf8("eMule/aMule 的 Web 界面：队列、上传下载、服务器列表。"), true, "/", "http" },
@@ -250,18 +212,12 @@ QVector<KnownPort> knownPorts()
         { 6081, QString::fromUtf8("noVNC 桌面（备用）"),
           QString::fromUtf8("同一个桌面的备用入口，websockify 另一个监听。"), true,
           "/vnc.html?autoconnect=true&resize=scale", "http" },
-        // 「第几台虚机用 6090」是某台机器上的约定，不是通用知识：
-        // QEMU 虚机的控制台 / VNC / 转发口由 PortalData::notes() 从这台机器
-        // 现扫现算（还能对上虚机名），这里不写死。
         { 5901, QString::fromUtf8("VNC 原生 · 桌面"),
           QString::fromUtf8("给外部 VNC 客户端直连的桌面端口，非 HTTP。"), false, {}, "http" },
         { 8088, QString::fromUtf8("服务门户（工具箱）"),
           QString::fromUtf8("工具箱自己起的网页版：服务卡片 / 资源卡 / 端口速查表。"), true, "/", "http" },
         { 8093, QString::fromUtf8("bmc-ctl（门户同源代理）"),
           QString::fromUtf8("门户的 /bmc/* 落到这里，再转 ipmitool/racadm；不是给人看的网页。"), false, {}, "http" },
-        // Jellyfin 是这台机器上真在跑的媒体服务器（NAS 页「接外部媒体服务」那一格
-        // 装的就是它）。名字要能直接当卡片标题，所以写它到底干什么，不写"媒体服务"
-        // 这种读者还得去查的词。
         { 8096, QString::fromUtf8("Jellyfin 媒体服务器"),
           QString::fromUtf8("影视/音乐/照片的媒体库与串流端点。浏览器打开就是 Jellyfin "
                             "自己的界面；本工具不实现它的 API，只负责装与起停。"),
@@ -273,29 +229,22 @@ QVector<KnownPort> knownPorts()
     };
     return kPorts;
 }
-
 KnownPort knownPort(quint16 port)
 {
     const QVector<KnownPort> all = knownPorts();
     for (const KnownPort &k : all)
         if (k.port == port) return k;
-    // 查不到就返回**空**结构（port = 0）。早先这里返回的是"port 非 0、名字为空"，
-    // 调用方按 kp.port != 0 判"命中"，于是所有未知端口都被当成已知、名字成了空串。
     return KnownPort{};
 }
-
 quint16 dshPort()
 {
-    // 只查同一个表：DSH 端口变了就改上面 kPorts 里那条，这里跟着变。
     static const QString kName = QStringLiteral("DSH Web GUI");
     for (const KnownPort &k : knownPorts())
         if (k.name == kName) return k.port;
     return 0;
 }
-
 QVector<PortNote> portNotes()
 {
-    // 门户那张速查表 + 这里补的几条（门户没列但机器上真在监听的口）。
     return {
         { "4711", QString::fromUtf8("aMule web server"),
           QString::fromUtf8("浏览器直连，需 aMule 登录密码") },
@@ -317,25 +266,18 @@ QVector<PortNote> portNotes()
           QString::fromUtf8("工具箱的网页版；这里原来是 nginx pod 的静态页") },
         { "8096", QString::fromUtf8("Jellyfin 媒体服务器"),
           QString::fromUtf8("媒体库与串流端点；Web 界面同一个端口（NAS 页那一格装的）") },
-        // 「带内 IPMI」与「QEMU 虚机控制台/转发口」两行不写死：跟机器上
-        // 真有什么有关，由 PortalData::notes() 现算（原来这里写死了
-        // iDRAC8 和 VM1-3 的 6090-6092，别人装上就看到作者的服务器型号
-        // 和作者自己脚本的端口约定）。
         { "22", QString::fromUtf8("SSH"), QString::fromUtf8("远程登录") },
         { "111", QString::fromUtf8("rpcbind"), QString::fromUtf8("RPC 端口映射器（NFS 等）") },
     };
 }
-
 QString protoLabel(Proto p)
 {
     return p == Proto::Tcp ? QStringLiteral("TCP") : QStringLiteral("UDP");
 }
-
 QString urlFor(const Listener &l, const QString &host)
 {
     if (!l.web)
         return QString("%1:%2").arg(host).arg(l.port);
     return QString("%1://%2:%3%4").arg(l.scheme, host).arg(l.port).arg(l.path);
 }
-
 } // namespace Ports

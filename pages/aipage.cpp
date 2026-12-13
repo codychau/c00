@@ -1,5 +1,4 @@
 #include "aipage.h"
-
 #include <QVBoxLayout>
 #include <QHBoxLayout>
 #include <QGroupBox>
@@ -17,15 +16,9 @@
 #include <QMenu>
 #include <QAction>
 #include <QStandardPaths>
-
 #include <toml++/toml.h>
 #include <fstream>
-
-// 与 MainWindow 顶栏高度一致：主窗口的页面堆栈铺满整块主区，顶栏以浮层
-// 形式盖在内容上做毛玻璃，因此正文要自行让出这段顶部空间。
 static constexpr int kTopbarInset = 52;
-
-// ── 阻止鼠标滚轮改变控件值 ──
 class NoWheelFilter : public QObject
 {
 public:
@@ -38,45 +31,32 @@ protected:
         return QObject::eventFilter(obj, event);
     }
 };
-
 AIPage::AIPage(QWidget *parent)
     : QWidget(parent)
 {
     m_nowheel = new NoWheelFilter(this);
     m_configDir = QDir::homePath() + "/.config/systemd/user";
-
     auto *outer = new QVBoxLayout(this);
     outer->setContentsMargins(0, kTopbarInset, 0, 0);
-
     auto *scroll = new QScrollArea();
     scroll->setWidgetResizable(true);
-    // 显式开启横向滚动条：widgetResizable(true) 下默认横向策略是 Ignored，
-    // 溢出内容会被静默裁掉而不出现滚动条
 scroll->setHorizontalScrollBarPolicy(Qt::ScrollBarAsNeeded);
     scroll->setFrameShape(QFrame::NoFrame);
-
     auto *inner = new QWidget();
     auto *layout = new QVBoxLayout(inner);
     layout->setContentsMargins(16, 8, 16, 8);
     layout->setSpacing(10);
-
-    // title
     auto *title = new QLabel("🤖 AI 选项");
     QFont tf = title->font(); tf.setPointSize(14); tf.setBold(true);
     title->setFont(tf);
     layout->addWidget(title);
-
     m_info = new QLabel("检测中…");
     m_info->setStyleSheet("color: #666; font-size: 12px;");
     layout->addWidget(m_info);
-
-    // Automatic degradation rule section
     m_degradeGroup = new QGroupBox("自动降级规则");
     auto *degradeLayout = new QVBoxLayout(m_degradeGroup);
     degradeLayout->setContentsMargins(8, 8, 8, 8);
     degradeLayout->setSpacing(6);
-
-    // Proxy port, output mode and model base path setting (same row)
     auto *proxyPathRow = new QHBoxLayout();
     proxyPathRow->addWidget(new QLabel("代理端口:"));
     m_proxyPortInput = new QLineEdit("8081");
@@ -84,13 +64,11 @@ scroll->setHorizontalScrollBarPolicy(Qt::ScrollBarAsNeeded);
     m_proxyPortInput->setMinimumHeight(26);
     m_proxyPortInput->installEventFilter(m_nowheel);
     proxyPathRow->addWidget(m_proxyPortInput);
-
     proxyPathRow->addWidget(new QLabel("输出模式:"));
     m_outputModeDropdown = new QComboBox();
     m_outputModeDropdown->addItems({"一次性输出", "跟随上游吐字"});
     m_outputModeDropdown->setMinimumHeight(26);
     proxyPathRow->addWidget(m_outputModeDropdown);
-
     m_generateServiceBtn = new QPushButton("生成服务文件");
     connect(m_generateServiceBtn, &QPushButton::clicked, this, [this]() {
         QMenu *menu = new QMenu(this);
@@ -98,25 +76,21 @@ scroll->setHorizontalScrollBarPolicy(Qt::ScrollBarAsNeeded);
         QAction *installRoot = new QAction("安装到根用户", this);
         menu->addAction(installUser);
         menu->addAction(installRoot);
-
         connect(installUser, &QAction::triggered, this, [this]() {
             generateServiceFile(false);
         });
         connect(installRoot, &QAction::triggered, this, [this]() {
             generateServiceFile(true);
         });
-
         QPoint pos = m_generateServiceBtn->mapToGlobal(QPoint(0, m_generateServiceBtn->height()));
         menu->exec(pos);
     });
     proxyPathRow->addWidget(m_generateServiceBtn);
-
     proxyPathRow->addWidget(new QLabel("模型基础路径:"));
     m_modelBasePathInput = new QLineEdit("");
     m_modelBasePathInput->setMinimumHeight(26);
     m_modelBasePathInput->installEventFilter(m_nowheel);
     proxyPathRow->addWidget(m_modelBasePathInput, 1);
-
     auto *browseBtn = new QPushButton("…");
     browseBtn->setFixedWidth(28);
     connect(browseBtn, &QPushButton::clicked, this, [this]() {
@@ -127,10 +101,7 @@ scroll->setHorizontalScrollBarPolicy(Qt::ScrollBarAsNeeded);
         }
     });
     proxyPathRow->addWidget(browseBtn);
-
     degradeLayout->addLayout(proxyPathRow);
-
-    // Startup program and action row with checkbox
     auto *startupRow = new QHBoxLayout();
     m_startupProgramCheckbox = new QCheckBox();
     startupRow->addWidget(m_startupProgramCheckbox);
@@ -139,23 +110,17 @@ scroll->setHorizontalScrollBarPolicy(Qt::ScrollBarAsNeeded);
     m_startupProgramInput->setMinimumHeight(26);
     m_startupProgramInput->installEventFilter(m_nowheel);
     startupRow->addWidget(m_startupProgramInput, 1);
-
     startupRow->addWidget(new QLabel(" 就会 "));
-
     m_actionDropdown = new QComboBox();
     m_actionDropdown->addItems({"切换到某个模型"});
     m_actionDropdown->setMinimumHeight(26);
     startupRow->addWidget(m_actionDropdown);
-
     startupRow->addWidget(new QLabel(" 模型文件名:"));
     m_modelNameInput = new QLineEdit("");
     m_modelNameInput->setMinimumHeight(26);
     m_modelNameInput->installEventFilter(m_nowheel);
     startupRow->addWidget(m_modelNameInput, 1);
-
     degradeLayout->addLayout(startupRow);
-
-    // Model change row with checkbox and dropdown
     auto *modelChangeRow = new QHBoxLayout();
     m_modelChangeCheckbox = new QCheckBox();
     modelChangeRow->addWidget(m_modelChangeCheckbox);
@@ -165,8 +130,6 @@ scroll->setHorizontalScrollBarPolicy(Qt::ScrollBarAsNeeded);
     m_modelChangeDropdown->setMinimumHeight(26);
     modelChangeRow->addWidget(m_modelChangeDropdown, 1);
     degradeLayout->addLayout(modelChangeRow);
-
-    // Openclaw format row with checkbox
     auto *openclawRow = new QHBoxLayout();
     m_openclawFormatCheckbox = new QCheckBox();
     openclawRow->addWidget(m_openclawFormatCheckbox);
@@ -175,8 +138,6 @@ scroll->setHorizontalScrollBarPolicy(Qt::ScrollBarAsNeeded);
     openclawRow->addWidget(openclawLabel);
     openclawRow->addStretch();
     degradeLayout->addLayout(openclawRow);
-
-    // Model shortname auto recognition row with checkbox
     auto *shortnameRow = new QHBoxLayout();
     m_modelShortnameCheckbox = new QCheckBox();
     shortnameRow->addWidget(m_modelShortnameCheckbox);
@@ -185,8 +146,6 @@ scroll->setHorizontalScrollBarPolicy(Qt::ScrollBarAsNeeded);
     shortnameRow->addWidget(shortnameLabel);
     shortnameRow->addStretch();
     degradeLayout->addLayout(shortnameRow);
-
-    // Always-expose gateway-model virtual model row with checkbox
     auto *gatewayRow = new QHBoxLayout();
     m_exposeGatewayModelCheckbox = new QCheckBox();
     gatewayRow->addWidget(m_exposeGatewayModelCheckbox);
@@ -194,8 +153,6 @@ scroll->setHorizontalScrollBarPolicy(Qt::ScrollBarAsNeeded);
     gatewayLabel->setAlignment(Qt::AlignLeft | Qt::AlignVCenter);
     gatewayRow->addWidget(gatewayLabel, 1);
     degradeLayout->addLayout(gatewayRow);
-
-    // GPU overheating guard row with GPU dropdown
     auto *gpuGuardRow = new QHBoxLayout();
     m_gpuTempGuardCheckbox = new QCheckBox();
     gpuGuardRow->addWidget(m_gpuTempGuardCheckbox);
@@ -206,10 +163,7 @@ scroll->setHorizontalScrollBarPolicy(Qt::ScrollBarAsNeeded);
     m_gpuTempGuardDropdown->setMinimumHeight(26);
     gpuGuardRow->addWidget(m_gpuTempGuardDropdown);
     degradeLayout->addLayout(gpuGuardRow);
-
     layout->addWidget(m_degradeGroup);
-
-    // define 4 services
     m_cards.resize(4);
     m_cards[0].name       = "Ollama";
     m_cards[0].systemdSvc = "ollama.service";
@@ -227,37 +181,27 @@ scroll->setHorizontalScrollBarPolicy(Qt::ScrollBarAsNeeded);
     m_cards[3].systemdSvc = "strata-coder.service";
     m_cards[3].procName   = "strata-coder";
     m_cards[3].port       = 8080;
-
     for (int i = 0; i < 4; ++i)
         buildCard(i);
-
     auto *cardsRow = new QHBoxLayout();
     cardsRow->setSpacing(10);
     for (auto &c : m_cards)
         cardsRow->addWidget(
             static_cast<QGroupBox *>(c.controlsWidget->parentWidget()), 1);
     layout->addLayout(cardsRow);
-
     layout->addStretch();
-
-    // refresh button
     auto *row = new QHBoxLayout();
     m_refreshBtn = new QPushButton("刷新状态");
     connect(m_refreshBtn, &QPushButton::clicked, this, &AIPage::refresh);
     row->addStretch();
     row->addWidget(m_refreshBtn);
     layout->addLayout(row);
-
     scroll->setWidget(inner);
     outer->addWidget(scroll);
-
-    // timer
     m_timer = new QTimer(this);
     connect(m_timer, &QTimer::timeout, this, &AIPage::refresh);
     m_timer->start(15000);
-
     loadAIConfig();
-
     connect(m_proxyPortInput, &QLineEdit::textChanged, this, &AIPage::saveAIConfig);
     connect(m_modelBasePathInput, &QLineEdit::textChanged, this, &AIPage::saveAIConfig);
     connect(m_startupProgramCheckbox, &QCheckBox::stateChanged, this, &AIPage::saveAIConfig);
@@ -272,22 +216,18 @@ scroll->setHorizontalScrollBarPolicy(Qt::ScrollBarAsNeeded);
     connect(m_gpuTempGuardCheckbox, &QCheckBox::stateChanged, this, &AIPage::saveAIConfig);
     connect(m_gpuTempGuardDropdown, &QComboBox::currentTextChanged, this, &AIPage::saveAIConfig);
     connect(m_outputModeDropdown, &QComboBox::currentTextChanged, this, &AIPage::saveAIConfig);
-
     populateGpuDropdown();
     refresh();
 }
-
 void AIPage::populateGpuDropdown()
 {
     m_gpuTempGuardDropdown->clear();
     m_gpuTempGuardDropdown->addItem("请选择 GPU");
-
     QProcess p;
     p.setProcessChannelMode(QProcess::MergedChannels);
     p.start("lspci", {});
     if (!p.waitForFinished(5000)) return;
     QString out = QString::fromUtf8(p.readAll());
-
     const auto lines = out.split('\n');
     int idx = 0;
     for (const auto &l : lines) {
@@ -295,8 +235,7 @@ void AIPage::populateGpuDropdown()
                      l.contains("3D controller") ||
                      l.contains("Display controller");
         if (!isGpu) continue;
-
-        QString slot = l.section(' ', 0, 0);   // 如 "03:00.0"
+        QString slot = l.section(' ', 0, 0);
         QString model;
         QString desc = l.section(' ', 1, -1);
         desc = desc.section(':', 1, -1).trimmed();
@@ -320,16 +259,10 @@ void AIPage::populateGpuDropdown()
         m_gpuTempGuardDropdown->addItem(QString("GPU%1 - %2").arg(idx++).arg(label), slot);
     }
 }
-
-// ──────────────────────────────────────────────────────────
-//  buildCard
-// ──────────────────────────────────────────────────────────
-
+// buildCard。
 void AIPage::buildCard(int idx)
 {
     auto &card = m_cards[idx];
-
-    // parameter definitions per service
     QList<ParamDef> defs;
     if (idx == 0) {
         ParamDef o1, o2, o3, o4, o5, o6;
@@ -355,21 +288,15 @@ void AIPage::buildCard(int idx)
             p.browse = br; p.browseDir = brDir;
             return p;
         };
-
         defs = {
-            // ── 基本 ──
             a("host",         "host",  "监听地址",     WT_String, "127.0.0.1"),
             a("port",         "port",  "端口",         WT_Int,    "8080",    1, 65535),
             a("model",        "m",     "模型路径",     WT_String, "", 0, 0, 0, 0, 2, 0.05, {}, false, true, false),
             a("n-gpu-layers", "ngl",   "GPU 层数",    WT_Int,    "-1",     -1, 999),
             a("ctx-size",     "c",     "上下文大小",   WT_Int,    "4096",  512, 131072),
             a("threads",      "t",     "线程数",       WT_Int,    "4",       1, 128),
-
-            // ── 批处理 ──
             a("batch-size",   "b",     "批处理大小",   WT_Int,    "2048",   1, 2048),
             a("ubatch-size",  "ub",    "微批处理大小", WT_Int,    "512",    1, 2048),
-
-            // ── 采样 ──
             a("temp",               "temp",              "采样温度",       WT_Double, "0.80", 0, 0, 0, 2.0, 2, 0.1),
             a("repeat-penalty",     "repeat-penalty",    "重复惩罚",       WT_Double, "1.00", 0, 0, 0, 2.0, 2, 0.05),
             a("top-k",              "top-k",             "Top-K",          WT_Int,    "40",   0, 100),
@@ -383,8 +310,6 @@ void AIPage::buildCard(int idx)
             a("repeat-last-n",      "repeat-last-n",     "重复惩罚范围",   WT_Int,    "64",   -1, 65536),
             a("presence-penalty",   "presence-penalty",  "存在惩罚",       WT_Double, "0.00", 0, 0, 0, 2.0, 2, 0.05),
             a("frequency-penalty",  "frequency-penalty", "频率惩罚",       WT_Double, "0.00", 0, 0, 0, 2.0, 2, 0.05),
-
-            // ── KV 缓存 ──
             a("flash-attn",          "fa",    "Flash Attention",    WT_String, "auto", 0, 0, 0, 0, 0, 0,
                {"auto", "off", "on"}),
             a("cache-type-k",        "ctk",   "K 缓存类型",         WT_String, "f16",  0, 0, 0, 0, 0, 0,
@@ -399,8 +324,6 @@ void AIPage::buildCard(int idx)
                {"off", "on"}, true),
             a("numa",                "numa",  "NUMA 优化",           WT_String, "off",  0, 0, 0, 0, 0, 0,
                {"off", "distribute", "isolate"}),
-
-            // ── 推测解码 ──
             a("spec-type",                "spec-type",           "推测解码类型",     WT_String, "none", 0, 0, 0, 0, 0, 0,
                {"none", "draft-simple", "draft-eagle3", "draft-mtp", "draft-dflash",
                 "ngram-simple", "ngram-map-k", "ngram-cache"}),
@@ -408,8 +331,6 @@ void AIPage::buildCard(int idx)
             a("n-gpu-layers-draft",       "ngld",                "草稿 GPU 层数",    WT_Int,    "-1", -1, 999),
             a("spec-draft-n-max",         "spec-draft-n-max",    "草稿生成长度",     WT_Int,    "3",   1, 20),
             a("spec-draft-p-split",       "draft-p-split",       "草稿拆分概率",     WT_Double, "0.10", 0, 0, 0, 1.0, 2, 0.05),
-
-            // ── 服务器 ──
             a("threads-http",        "threads-http",  "HTTP 线程数",   WT_Int,    "-1",   -1, 128),
             a("parallel",            "np",            "并行槽位数",     WT_Int,    "-1",   -1, 256),
             a("timeout",             "to",            "超时秒数",       WT_Int,    "3600",  1, 86400),
@@ -463,65 +384,49 @@ void AIPage::buildCard(int idx)
               0, 0, 0, 0, 2, 0.05, {"off", "on"}, true),
             a("api-monitor", "api-monitor", "API 监视器", WT_String, "off",
               0, 0, 0, 0, 2, 0.05, {"off", "on"}, true),
-            // Environment variable (not a CLI flag)
             a("HIP_VISIBLE_DEVICES", "", "可见 GPU", WT_String, "0", 0, 0, 0, 0, 0, 0,
               {}, false, true),
         };
     }
-
     auto *box = new QGroupBox();
     auto *vl  = new QVBoxLayout(box);
     vl->setSpacing(6);
-
-    // header row: name + status + method badge
     auto *hdr = new QHBoxLayout();
     auto *nameLbl = new QLabel(card.name);
     QFont nf = nameLbl->font(); nf.setBold(true); nf.setPointSize(12);
     nameLbl->setFont(nf);
     hdr->addWidget(nameLbl);
-
     card.statusLbl = new QLabel("检测中…");
     card.statusLbl->setStyleSheet("font-size: 13px;");
     hdr->addWidget(card.statusLbl);
-
     card.methodLbl = new QLabel("");
     card.methodLbl->setStyleSheet(
         "background: #888; color: white; border-radius: 4px;"
         "padding: 1px 8px; font-size: 11px; font-weight: bold;");
     hdr->addWidget(card.methodLbl);
-
     hdr->addStretch();
     vl->addLayout(hdr);
-
-    // detail label
     card.detailLbl = new QLabel("");
     card.detailLbl->setWordWrap(true);
     card.detailLbl->setStyleSheet("color: #888; font-size: 11px;");
     vl->addWidget(card.detailLbl);
-
-    // separator
     auto *sep = new QFrame();
     sep->setFrameShape(QFrame::HLine);
     sep->setFrameShadow(QFrame::Sunken);
     vl->addWidget(sep);
-
-    // parameter controls
     card.controlsWidget = new QWidget();
     auto *cl = new QVBoxLayout(card.controlsWidget);
     cl->setContentsMargins(0, 0, 0, 0);
     cl->setSpacing(4);
-
     card.paramDefs = defs;
     for (auto &p : card.paramDefs) {
         auto *row2 = new QHBoxLayout();
         auto *ll = new QLabel(p.label + ":");
         ll->setFixedWidth(110);
         row2->addWidget(ll);
-
         QWidget *w = createParamWidget(p, p.defaultValue);
         p.widget = w;
         row2->addWidget(w, 1);
-
         if (p.browse) {
             auto *browseBtn = new QPushButton("…");
             browseBtn->setFixedWidth(28);
@@ -542,17 +447,12 @@ void AIPage::buildCard(int idx)
             });
             row2->addWidget(browseBtn);
         }
-
         cl->addLayout(row2);
     }
-
     vl->addWidget(card.controlsWidget);
     vl->addStretch();
-
-    // button row
     auto *btnRow = new QHBoxLayout();
     btnRow->addStretch();
-
     card.applyBtn = new QPushButton("应用");
     card.applyBtn->setFixedWidth(80);
     int idxCaptured = idx;
@@ -560,21 +460,15 @@ void AIPage::buildCard(int idx)
         onApply(idxCaptured);
     });
     btnRow->addWidget(card.applyBtn);
-
     card.resetBtn = new QPushButton("复原");
     card.resetBtn->setFixedWidth(80);
     connect(card.resetBtn, &QPushButton::clicked, this, [this, idxCaptured]() {
         onReset(idxCaptured);
     });
     btnRow->addWidget(card.resetBtn);
-
     vl->addLayout(btnRow);
 }
-
-// ──────────────────────────────────────────────────────────
-//  parameter widget helpers
-// ──────────────────────────────────────────────────────────
-
+// parameter widget helpers。
 QWidget *AIPage::createParamWidget(ParamDef &def, const QString &value)
 {
     QWidget *w = nullptr;
@@ -607,7 +501,6 @@ QWidget *AIPage::createParamWidget(ParamDef &def, const QString &value)
     w->installEventFilter(m_nowheel);
     return w;
 }
-
 QString AIPage::getParamValue(const ParamDef &def)
 {
     if (!def.choices.isEmpty())
@@ -619,7 +512,6 @@ QString AIPage::getParamValue(const ParamDef &def)
             static_cast<QDoubleSpinBox *>(def.widget)->value(), 'f', def.decimals);
     return static_cast<QLineEdit *>(def.widget)->text();
 }
-
 void AIPage::setParamValue(ParamDef &def, const QString &value)
 {
     if (!def.choices.isEmpty()) {
@@ -635,11 +527,7 @@ void AIPage::setParamValue(ParamDef &def, const QString &value)
     else
         static_cast<QLineEdit *>(def.widget)->setText(value);
 }
-
-// ──────────────────────────────────────────────────────────
-//  runCmd helper
-// ──────────────────────────────────────────────────────────
-
+// runCmd helper。
 void AIPage::runCmd(const QString &cmd, const QStringList &args,
                     std::function<void(const QString &, int)> cb)
 {
@@ -653,11 +541,7 @@ void AIPage::runCmd(const QString &cmd, const QStringList &args,
     p->setProcessChannelMode(QProcess::MergedChannels);
     p->start(cmd, args);
 }
-
-// ──────────────────────────────────────────────────────────
-//  status detection
-// ──────────────────────────────────────────────────────────
-
+// status detection。
 void AIPage::checkService(int idx)
 {
     auto &card = m_cards[idx];
@@ -666,27 +550,23 @@ void AIPage::checkService(int idx)
     card.methodLbl->setText("");
     card.svcFilePath.clear();
     updateControlStates(idx);
-
-    // 1) systemd --user
+    // 1) systemd --user。
     runCmd("systemctl", {"--user", "is-active", card.systemdSvc},
            [this, idx](const QString &out, int code) {
         if (code == 0 && out == "active") {
             finishSystemdCheck(idx, true);
             return;
         }
-        // 2) systemd system-level
         runCmd("systemctl", {"is-active", m_cards[idx].systemdSvc},
                [this, idx](const QString &out2, int code2) {
             if (code2 == 0 && out2 == "active") {
                 finishSystemdCheck(idx, false);
                 return;
             }
-            // 3) fallback: pgrep + try to find service file anyway
             finishProcessCheck(idx);
         });
     });
 }
-
 void AIPage::finishSystemdCheck(int idx, bool userScope)
 {
     auto &c = m_cards[idx];
@@ -698,16 +578,13 @@ void AIPage::finishSystemdCheck(int idx, bool userScope)
         "background: #2e7d32; color: white; border-radius: 4px;"
         "padding: 1px 8px; font-size: 11px; font-weight: bold;");
     c.methodLbl->setText("systemd");
-
     QStringList showArgs = {"show", "-P", "MainPID", "-P", "FragmentPath",
                             c.systemdSvc};
     if (userScope)
         showArgs.prepend("--user");
-
     runCmd("systemctl", showArgs, [this, idx](const QString &out, int) {
         auto &c2 = m_cards[idx];
         QStringList lines = out.split('\n');
-        // systemctl outputs -P values alphabetically (FragmentPath before MainPID)
         c2.svcFilePath = lines.value(0);
         c2.pidStr = lines.value(1);
         QString detail = QString("PID: %1").arg(c2.pidStr);
@@ -721,14 +598,11 @@ void AIPage::finishSystemdCheck(int idx, bool userScope)
         updateControlStates(idx);
     });
 }
-
 void AIPage::finishProcessCheck(int idx)
 {
     auto &c = m_cards[idx];
-
-    // try to find service file for param reading even in process mode
+    // try to find service file for param reading even in process mode。
     tryFindServiceFile(idx);
-
     runCmd("pgrep", {"-f", c.procName},
            [this, idx](const QString &out, int) {
         auto &c2 = m_cards[idx];
@@ -762,13 +636,11 @@ void AIPage::finishProcessCheck(int idx)
         updateControlStates(idx);
     });
 }
-
 void AIPage::tryFindServiceFile(int idx)
 {
     auto &c = m_cards[idx];
     if (!c.svcFilePath.isEmpty()) return;
-
-    // try systemctl --user show FragmentPath
+    // try systemctl --user show FragmentPath。
     runCmd("systemctl", {"--user", "show", "-P", "FragmentPath", c.systemdSvc},
            [this, idx](const QString &out, int) {
         auto &c2 = m_cards[idx];
@@ -778,7 +650,6 @@ void AIPage::tryFindServiceFile(int idx)
             readServiceFile(idx);
             return;
         }
-        // fallback to common paths
         QStringList candidates = {
             m_configDir + "/" + c2.systemdSvc,
             "/etc/systemd/system/" + c2.systemdSvc,
@@ -793,27 +664,17 @@ void AIPage::tryFindServiceFile(int idx)
         }
     });
 }
-
-// ──────────────────────────────────────────────────────────
-//  read service file parameters
-// ──────────────────────────────────────────────────────────
-
+// read service file parameters。
 void AIPage::readServiceFile(int idx)
 {
     auto &card = m_cards[idx];
     if (card.svcFilePath.isEmpty()) return;
-
     QFile f(card.svcFilePath);
     if (!f.open(QIODevice::ReadOnly)) return;
-
     QString content = QString::fromUtf8(f.readAll());
     f.close();
-
-    // Join continuation lines so multi-line ExecStart can be parsed
     content.replace(QRegularExpression(R"(\\\s*\n\s*)"), " ");
-
     bool isOllama = (idx == 0);
-
     for (auto &p : card.paramDefs) {
         QString found;
         if (isOllama) {
@@ -826,8 +687,6 @@ void AIPage::readServiceFile(int idx)
                 found = m.captured(1).trimmed();
         } else {
             QString escKey = QRegularExpression::escape(p.key);
-
-            // Environment variable: Environment="KEY=VALUE"
             if (p.envVar) {
                 QString pat = QStringLiteral(
                     R"re(Environment="%1=(.*)")re").arg(escKey);
@@ -835,8 +694,6 @@ void AIPage::readServiceFile(int idx)
                 if (m2.hasMatch())
                     found = m2.captured(1).trimmed();
             }
-
-            // Try long form: --key value
             if (found.isEmpty()) {
                 QString pattern = QStringLiteral(
                     R"re(--%1\s+(\S+))re").arg(escKey);
@@ -846,7 +703,6 @@ void AIPage::readServiceFile(int idx)
                     found = m.captured(1).trimmed();
                 }
             }
-            // Try short form: -shortKey value (with whitespace before dash)
             if (found.isEmpty() && !p.shortKey.isEmpty()
                                   && p.shortKey != p.key) {
                 QString escShort = QRegularExpression::escape(p.shortKey);
@@ -857,7 +713,6 @@ void AIPage::readServiceFile(int idx)
                 if (sm.hasMatch())
                     found = sm.captured(1).trimmed();
             }
-            // Toggle flag: --key or -shortKey present without value → "on"
             if (found.isEmpty() && p.isToggle) {
                 QStringList toTry;
                 toTry << QStringLiteral(R"re(\s--%1(?:\s|\\|\n|$))re").arg(escKey);
@@ -877,11 +732,7 @@ void AIPage::readServiceFile(int idx)
             setParamValue(p, found);
     }
 }
-
-// ──────────────────────────────────────────────────────────
-//  apply via service
-// ──────────────────────────────────────────────────────────
-
+// apply via service。
 void AIPage::applyService(int idx)
 {
     auto &card = m_cards[idx];
@@ -893,7 +744,6 @@ void AIPage::applyService(int idx)
             return;
         }
     }
-
     QFile f(card.svcFilePath);
     if (!f.open(QIODevice::ReadOnly)) {
         QMessageBox::warning(this, "错误",
@@ -902,24 +752,16 @@ void AIPage::applyService(int idx)
     }
     QString content = QString::fromUtf8(f.readAll());
     f.close();
-
-    // Join continuation lines for consistent matching
     QString flat = content;
     flat.replace(QRegularExpression(R"(\\\s*\n\s*)"), " ");
-
-    // Strip llama.cpp flags that were removed upstream so stale configs
-    // do not keep breaking the service.
     if (idx == 1) {
         QString tfs = QStringLiteral(R"re(\s*--tfs-z\s+\S+)re");
         content.remove(QRegularExpression(tfs));
         flat.remove(QRegularExpression(tfs));
     }
-
     bool isOllama = (idx == 0);
-
     for (const auto &p : card.paramDefs) {
         QString newVal = getParamValue(p);
-
         if (isOllama) {
             QString escKey = QRegularExpression::escape(p.key);
             QString pattern = QStringLiteral(
@@ -939,8 +781,6 @@ void AIPage::applyService(int idx)
             }
         } else {
             QString escKey = QRegularExpression::escape(p.key);
-
-            // ── Environment variable: Environment="KEY=VALUE" ──
             if (p.envVar) {
                 QString pat = QStringLiteral(
                     R"re(Environment="%1=.*)re").arg(escKey);
@@ -958,10 +798,7 @@ void AIPage::applyService(int idx)
                 }
                 continue;
             }
-
-            // ── Toggle flag: --key present/absent, no value ──
             if (p.isToggle) {
-                // Check long and short forms
                 bool hasFlag = false;
                 QStringList flagPats;
                 flagPats << QStringLiteral(R"re(\s--%1(?:\s|\\|\n|$))re").arg(escKey);
@@ -975,7 +812,6 @@ void AIPage::applyService(int idx)
                         break;
                     }
                 }
-
                 if (newVal == "on" && !hasFlag) {
                     QRegularExpression esRe(QStringLiteral("ExecStart=.+"));
                     auto m = esRe.match(flat);
@@ -994,21 +830,14 @@ void AIPage::applyService(int idx)
                 }
                 continue;
             }
-
-            // ── Value-based param: --key value ──
-            // llama.cpp: drop off/invalid/empty options (e.g. --numa off,
-            // blank --model-draft) instead of emitting a broken command line.
             if (idx == 1 && skipLlamaArg(p)) {
                 removeLlamaArg(content, p);
                 removeLlamaArg(flat, p);
                 continue;
             }
-
             QString replacement = QStringLiteral(
                 "--%1 %2").arg(p.key, newVal);
             bool found = false;
-
-            // Try long form: --key value
             QString longPat = QStringLiteral(
                 R"re(--%1\s+\S+)re").arg(escKey);
             QRegularExpression longRe(longPat);
@@ -1023,8 +852,6 @@ void AIPage::applyService(int idx)
                 else
                     content.replace(longRe, replacement);
             }
-
-            // Try short form: -shortKey value
             if (!found && !p.shortKey.isEmpty()
                        && p.shortKey != p.key) {
                 QString escShort = QRegularExpression::escape(p.shortKey);
@@ -1044,7 +871,6 @@ void AIPage::applyService(int idx)
                         QString(" %1").arg(replacement));
                 }
             }
-
             if (!found) {
                 QRegularExpression esRe(QStringLiteral("ExecStart=.+"));
                 auto m = esRe.match(flat);
@@ -1060,7 +886,6 @@ void AIPage::applyService(int idx)
             }
         }
     }
-
     if (!f.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
         QMessageBox::warning(this, "错误",
             QString("无法写入服务文件: %1").arg(card.svcFilePath));
@@ -1068,8 +893,7 @@ void AIPage::applyService(int idx)
     }
     f.write(content.toUtf8());
     f.close();
-
-    // reload & restart
+    // reload & restart。
     runCmd("systemctl", {"--user", "daemon-reload"},
            [this, idx](const QString &, int) {
         auto &c = m_cards[idx];
@@ -1086,29 +910,21 @@ void AIPage::applyService(int idx)
         });
     });
 }
-
-// ──────────────────────────────────────────────────────────
-//  apply via process (kill + restart)
-// ──────────────────────────────────────────────────────────
-
+// apply via process (kill + restart)。
 void AIPage::applyProcess(int idx)
 {
     auto &card = m_cards[idx];
-
     if (card.pidStr.isEmpty()) {
         QMessageBox::warning(this, "错误",
             QString("%1 未运行，无法重启").arg(card.name));
         return;
     }
-
-    // kill
+    // kill。
     runCmd("kill", {card.pidStr}, [this, idx](const QString &, int) {
         QTimer::singleShot(600, this, [this, idx]() {
             auto &c2 = m_cards[idx];
             QProcess proc;
-
             if (idx == 0) {
-                // Ollama: env vars + ollama serve
                 auto penv = QProcessEnvironment::systemEnvironment();
                 for (const auto &p : c2.paramDefs)
                     penv.insert(p.key, getParamValue(p));
@@ -1116,7 +932,6 @@ void AIPage::applyProcess(int idx)
                 proc.setProgram("ollama");
                 proc.setArguments({"serve"});
             } else if (idx == 1) {
-                // llama-server --flag value ...
                 QStringList args;
                 args << "llama-server";
                 for (const auto &p : c2.paramDefs) {
@@ -1128,7 +943,6 @@ void AIPage::applyProcess(int idx)
                 args.removeFirst();
                 proc.setArguments(args);
             } else {
-                // vllm serve --flag value ...
                 QStringList args;
                 args << "vllm" << "serve";
                 for (const auto &p : c2.paramDefs) {
@@ -1139,28 +953,19 @@ void AIPage::applyProcess(int idx)
                 args.removeFirst();
                 proc.setArguments(args);
             }
-
             proc.setProcessChannelMode(QProcess::ForwardedChannels);
             if (!proc.startDetached()) {
                 QMessageBox::warning(this, "错误",
                     QString("启动 %1 失败").arg(c2.name));
                 return;
             }
-
             QMessageBox::information(this, "成功",
                 QString("%1 已重新启动").arg(c2.name));
             QTimer::singleShot(2000, this, &AIPage::refresh);
         });
     });
 }
-
-// ──────────────────────────────────────────────────────────
-//  llama.cpp param helpers
-// ──────────────────────────────────────────────────────────
-
-// Options that must not be written into the command line: flags removed
-// upstream (--tfs-z), invalid values (--numa off), or empty values such
-// as a blank draft model path (--model-draft).
+// Options that must not be written into the command line: flags removed upstream。
 bool AIPage::skipLlamaArg(const ParamDef &p)
 {
     if (p.key == "tfs-z") return true;
@@ -1169,9 +974,7 @@ bool AIPage::skipLlamaArg(const ParamDef &p)
     if (p.key == "numa" && v == "off") return true;
     return false;
 }
-
-// Strip an existing "--key value" (or short form) occurrence so old
-// configs are healed instead of keeping broken args around.
+// Strip an existing "--key value" (or short form) occurrence so old configs are healed。
 void AIPage::removeLlamaArg(QString &content, const ParamDef &p)
 {
     QStringList pats;
@@ -1183,17 +986,12 @@ void AIPage::removeLlamaArg(QString &content, const ParamDef &p)
     for (const auto &pat : pats)
         content.remove(QRegularExpression(pat));
 }
-
-// ──────────────────────────────────────────────────────────
-//  find service file
-// ──────────────────────────────────────────────────────────
-
+// find service file。
 void AIPage::findServiceFile(int idx)
 {
     auto &card = m_cards[idx];
     QString svcName = card.systemdSvc;
-
-    // try systemctl show first
+    // try systemctl show first。
     runCmd("systemctl", {"--user", "show", "-P", "FragmentPath", svcName},
            [this, idx](const QString &out, int) {
         auto &c = m_cards[idx];
@@ -1203,7 +1001,6 @@ void AIPage::findServiceFile(int idx)
             readServiceFile(idx);
             return;
         }
-        // fallback
         QStringList candidates = {
             m_configDir + "/" + c.systemdSvc,
             "/etc/systemd/system/" + c.systemdSvc,
@@ -1218,15 +1015,10 @@ void AIPage::findServiceFile(int idx)
         }
     });
 }
-
-// ──────────────────────────────────────────────────────────
-//  apply button
-// ──────────────────────────────────────────────────────────
-
+// apply button。
 void AIPage::onApply(int idx)
 {
     auto &card = m_cards[idx];
-
     if (!card.running) {
         if (!card.svcFilePath.isEmpty() || card.startMethod == "service") {
             applyService(idx);
@@ -1237,50 +1029,33 @@ void AIPage::onApply(int idx)
         }
         return;
     }
-
     auto ret = QMessageBox::question(this, "确认",
         QString("%1 正在运行。\n修改参数将重启该服务，是否继续？")
             .arg(card.name),
         QMessageBox::Yes | QMessageBox::No);
-
     if (ret != QMessageBox::Yes) return;
-
     if (card.startMethod == "service")
         applyService(idx);
     else
         applyProcess(idx);
 }
-
-// ──────────────────────────────────────────────────────────
-//  reset button
-// ──────────────────────────────────────────────────────────
-
+// reset button。
 void AIPage::onReset(int idx)
 {
     auto &card = m_cards[idx];
-
     for (auto &p : card.paramDefs)
         setParamValue(p, p.defaultValue);
-
     if (!card.svcFilePath.isEmpty())
         readServiceFile(idx);
 }
-
-// ──────────────────────────────────────────────────────────
-//  update control enabled state
-// ──────────────────────────────────────────────────────────
-
+// update control enabled state。
 void AIPage::updateControlStates(int idx)
 {
     auto &card = m_cards[idx];
     card.controlsWidget->setEnabled(card.running);
     card.applyBtn->setEnabled(card.running);
 }
-
-// ──────────────────────────────────────────────────────────
-//  refresh all
-// ──────────────────────────────────────────────────────────
-
+// refresh all。
 void AIPage::refresh()
 {
     for (auto &c : m_cards) {
@@ -1288,12 +1063,9 @@ void AIPage::refresh()
         c.startMethod = "unknown";
         c.pidStr.clear();
     }
-
     m_info->setText("正在检查服务状态…");
-
     for (int i = 0; i < m_cards.size(); ++i)
         checkService(i);
-
     QTimer::singleShot(2500, this, [this]() {
         int running = 0;
         for (const auto &c : m_cards)
@@ -1302,11 +1074,7 @@ void AIPage::refresh()
                             .arg(running).arg(m_cards.size()));
     });
 }
-
-// ──────────────────────────────────────────────────────────
-//  save / load degradation rule config (ai.toml)
-// ──────────────────────────────────────────────────────────
-
+// save / load degradation rule config (ai.toml)。
 void AIPage::saveAIConfig()
 {
     toml::table root;
@@ -1324,21 +1092,17 @@ void AIPage::saveAIConfig()
     root.emplace("gpu_temp_guard_checked", m_gpuTempGuardCheckbox->isChecked());
     root.emplace("gpu_temp_guard_slot", m_gpuTempGuardDropdown->currentData().toString().toStdString());
     root.emplace("output_mode", m_outputModeDropdown->currentText().toStdString());
-
     QString path = QStandardPaths::writableLocation(QStandardPaths::AppConfigLocation) + "/ai.toml";
     QDir().mkpath(QFileInfo(path).absolutePath());
     std::ofstream ofs(path.toStdString());
     if (ofs) ofs << root << "\n";
 }
-
 void AIPage::loadAIConfig()
 {
     QString path = QStandardPaths::writableLocation(QStandardPaths::AppConfigLocation) + "/ai.toml";
     if (!QFile::exists(path)) return;
-
     try {
         auto tbl = toml::parse_file(path.toStdString());
-
         if (auto *v = tbl.get("proxy_port"))
             m_proxyPortInput->setText(QString::fromStdString(v->value_or("")));
         if (auto *v = tbl.get("model_base_path"))
@@ -1382,11 +1146,7 @@ void AIPage::loadAIConfig()
     } catch (const toml::parse_error &) {
     }
 }
-
-// ──────────────────────────────────────────────────────────
-//  generate service file for proxy-rs
-// ──────────────────────────────────────────────────────────
-
+// generate service file for proxy-rs。
 void AIPage::generateServiceFile(bool rootUser)
 {
     QString proxyPort = m_proxyPortInput->text();
@@ -1403,14 +1163,11 @@ void AIPage::generateServiceFile(bool rootUser)
     bool gpuGuardChecked = m_gpuTempGuardCheckbox->isChecked();
     QString gpuGuardSlot = m_gpuTempGuardDropdown->currentData().toString();
     QString outputMode = m_outputModeDropdown->currentText();
-
-    // Detect running AI service for upstream port, type, and service name
-    QString upstreamPort = "8082"; // default fallback
+    QString upstreamPort = "8082";
     QString serviceType;
     QString serviceSvc;
     for (const auto &card : m_cards) {
         if (card.running) {
-            // Read actual port from the card's parameter widgets, not the hardcoded default
             upstreamPort = QString::number(card.port);
             for (const auto &p : card.paramDefs) {
                 if (p.key == "port" || p.key == "OLLAMA_HOST" || p.key == "address") {
@@ -1441,11 +1198,9 @@ void AIPage::generateServiceFile(bool rootUser)
             break;
         }
     }
-
     QString serviceContent = "[Unit]\n";
     serviceContent += "Description=Proxy-rs Transparent Proxy Service\n";
     serviceContent += "After=network.target\n\n";
-
     serviceContent += "[Service]\n";
     serviceContent += "Environment=PROXY_PORT=" + proxyPort + "\n";
     serviceContent += "Environment=UPSTREAM_PORT=" + upstreamPort + "\n";
@@ -1490,21 +1245,18 @@ void AIPage::generateServiceFile(bool rootUser)
     }
     serviceContent += "ExecStart=" + QDir::homePath() + "/.local/bin/llama-proxy\n";
     serviceContent += "Restart=on-failure\n\n";
-
     serviceContent += "[Install]\n";
     if (rootUser) {
         serviceContent += "WantedBy=multi-user.target\n";
     } else {
         serviceContent += "WantedBy=default.target\n";
     }
-
     QString svcFilePath;
     if (rootUser) {
         svcFilePath = "/etc/systemd/system/proxy-rs.service";
     } else {
         svcFilePath = QDir::homePath() + "/.config/systemd/user/proxy-rs.service";
     }
-
     QFile f(svcFilePath);
     if (!f.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
         QMessageBox::warning(this, "错误", QString("无法写入服务文件: %1").arg(svcFilePath));
@@ -1512,14 +1264,11 @@ void AIPage::generateServiceFile(bool rootUser)
     }
     f.write(serviceContent.toUtf8());
     f.close();
-
     auto ret = QMessageBox::question(this, "重启服务",
         "服务文件已更新。是否立即重启代理服务？",
         QMessageBox::Yes | QMessageBox::No);
-
     if (ret != QMessageBox::Yes)
         return;
-
     if (rootUser) {
         runCmd("sudo", {"systemctl", "daemon-reload"},
                [this](const QString &, int) {

@@ -1,46 +1,15 @@
-//! 网页版文档管理（nasrs docs serve）。
-//!
-//! 零依赖：HTTP/1.1 用 std 的 TcpListener 手写，base64/JSON 自己写。理由与
-//! SHA-512 那一份相同 —— 一个暴露在网络上的进程，"依赖树里有什么"就是攻击面。
-//!
-//! 刻意做的取舍（每条都写在页面上，不藏在代码里）：
-//!   · **认证是占位**（`auth = none`）。这一版不认证：同网段里知道端口的人就能读写
-//!     这个目录。`/api/login` 如实回"没有认证"，`/api/me` 回 `auth:"none"`。
-//!     不是"默认关"，是"没有" —— 界面上那句实话比代码里一个空函数重要。
-//!   · 共享根**必须在 /mnt 下**（canon_root）。这一条是用户要求，也是护栏：把 /、
-//!     /home、某个系统分区挂到 HTTP 上，与共享一个数据分区是完全不同的后果。
-//!   · 相对路径的每个段都要过 safe_seg / safe_name：`..`、绝对路径、控制字符、
-//!     空段全部拒。拼完再 canonicalize，落在根外就拒（这一条挡符号链接逃逸）。
-//!   · 共享目录里的 `.html` 按 `text/plain` 发：从共享目录里发的 HTML 等于把
-//!     别人的脚本挂进本服务的同源（存 XSS 的标准形状）。
-//!   · 单连接单请求（Connection: close）。不做 keep-alive：手写 HTTP 里
-//!     keep-alive 最容易出的错是"上一请求的剩余字节被当成下一请求的开头"。
-
+// 网页版文档管理（nasrs docs serve）。零依赖：HTTP/1.1 用 std 的 TcpListener 手写，base64/JSON 自己写。
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
-
 use crate::crypt;
-
-/// 上传单文件上限。写死一个数，比"无限"好：无限等于让一个 POST 撑满磁盘。
 const MAX_UPLOAD: usize = 32 * 1024 * 1024;
-/// 文本预览上限（超出就 truncated:true，前端要显示"已截断"）。
 const MAX_TEXT: usize = 1024 * 1024;
-/// 单次复制/移动的总量上限。共享根里有几百 GB 的镜像文件：网页这一版不做
-/// 长任务，超过上限就拒，让人去命令行 cp —— 一个卡住的网页请求比一句"不行"更糟。
 const MAX_COPY_BYTES: u64 = 8 * 1024 * 1024 * 1024;
-/// 单次复制涉及的文件数上限。
 const MAX_COPY_FILES: u64 = 20_000;
-/// 目录递归深度上限。
 const MAX_COPY_DEPTH: usize = 24;
-
 pub const CONFIG_PATH: &str = "/etc/nasrs-docs.conf";
-
-// ── 配置 ─────────────────────────────────────────────────
-//
-// `key = value` 一行一条。手写 ini 的一层就够：值里没有引号、没有续行、没有
-// 节。用 JSON 当配置文件要多写一个解析器，而这份文件要能被人在终端里看和改。
 #[derive(Debug, Clone, Default)]
 pub struct Cfg {
     pub root: String,
@@ -49,7 +18,6 @@ pub struct Cfg {
     pub wallpaper: String,
     pub users: Vec<(String, String)>,
 }
-
 pub fn parse_cfg(text: &str) -> Cfg {
     let mut c = Cfg {
         port: 8097,
@@ -71,8 +39,6 @@ pub fn parse_cfg(text: &str) -> Cfg {
             "auth" => c.auth = val.to_lowercase(),
             "wallpaper" => c.wallpaper = val,
             "user" => {
-                // user = 名字:哈希（给真认证留着。占位阶段没人读它，留着是为了
-                // 配置形状不用改：接上认证那天只加校验，不改文件格式）
                 if let Some(i) = val.find(':') {
                     c.users.push((val[..i].to_string(), val[i + 1..].to_string()));
                 }
@@ -82,7 +48,6 @@ pub fn parse_cfg(text: &str) -> Cfg {
     }
     c
 }
-
 pub fn format_cfg(c: &Cfg) -> String {
     let mut s = String::from("# server-toolbox 网页文档管理（nasrs docs serve）\n");
     s.push_str(&format!("root = {}\n", c.root));
@@ -94,25 +59,14 @@ pub fn format_cfg(c: &Cfg) -> String {
     }
     s
 }
-
 pub fn load_cfg(path: &str) -> Result<Cfg, String> {
     let text = std::fs::read_to_string(path).map_err(|e| format!("读不到配置 {path}：{e}"))?;
     Ok(parse_cfg(&text))
 }
-
 pub fn save_cfg(path: &str, c: &Cfg) -> Result<(), String> {
     std::fs::write(path, format_cfg(c)).map_err(|e| format!("写不进 {path}：{e}"))
 }
-
-// ── 路径护栏 ─────────────────────────────────────────────
-//
-// 这是这一层真正的防线。共享根由界面选（只给 /mnt 下的挂载点），服务这里再判一次：
-// 配置文件是人在终端里能改的，界面的判据护不住它。
-
-/// 共享根：必须存在、必须 canonical、必须是 /mnt 的**真子目录**。
-/// /mnt 本身不行：那是挂载容器，把整个 /mnt 共享出去等于把机器上所有挂载点
-/// （包括将来挂上的 U 盘）一起挂到网上。系统目录（/、/home、/boot）在这一步
-/// 必然被拒 —— canonical 后它们不在 /mnt 下。
+// 共享根：必须存在、必须 canonical、必须是 /mnt 的**真子目录**。
 pub fn canon_root(root: &str) -> Result<PathBuf, String> {
     let r = root.trim();
     if r.is_empty() {
@@ -137,9 +91,7 @@ pub fn canon_root(root: &str) -> Result<PathBuf, String> {
     }
     Ok(canon)
 }
-
-/// 相对路径的一"段"是否合法。`..`、`.`、空段、含 `/`、控制字符、非 ASCII 控制区
-/// 全拒。中文文件名是合法的（家庭 NAS 的主场景就是中文目录）。
+// 相对路径的一"段"是否合法。`..`、`.`、空段、含 `/`、控制字符、非 ASCII 控制区 全拒。中文文件名是合法的（家庭 NAS 的主场景就是中文目录）。
 pub fn safe_seg(seg: &str) -> Result<(), String> {
     if seg.is_empty() {
         return Err("路径里有空段（连续两个 /，或以 / 开头/结尾）".to_string());
@@ -157,17 +109,13 @@ pub fn safe_seg(seg: &str) -> Result<(), String> {
         if ch == '\x7f' {
             return Err("段里有 DEL".to_string());
         }
-        // 以空格结尾的名字在 shell 与 Samba 里都出过事，这里按"名字"处理，一并拒
         if ch == '/' {
             return Err(format!("段里有斜杠：{seg}"));
         }
     }
     Ok(())
 }
-
-/// 从根解析一个相对路径。`rel` 是相对共享根的路径（空串 = 根本身）。
-/// 拼完 canonicalize 一次，落根外就拒 —— 这一条挡的是符号链接逃逸：
-/// 共享根里放一个 `link -> /etc`，段名合法、拼接合法，canonicalize 后落在 /mnt 外。
+// 从根解析一个相对路径。`rel` 是相对共享根的路径（空串 = 根本身）。
 pub fn resolve(root: &Path, rel: &str) -> Result<PathBuf, String> {
     let mut p = root.to_path_buf();
     if rel.is_empty() {
@@ -180,8 +128,6 @@ pub fn resolve(root: &Path, rel: &str) -> Result<PathBuf, String> {
         safe_seg(seg)?;
         p.push(seg);
     }
-    // 目标本身可能不存在（上传、新建目录、重命名都是对不存在的路径），
-    // canonicalize 失败时退到"父目录 canonical + 段名"，父目录必须在根内。
     let canon = match p.canonicalize() {
         Ok(c) => c,
         Err(_) => {
@@ -202,32 +148,19 @@ pub fn resolve(root: &Path, rel: &str) -> Result<PathBuf, String> {
     }
     Ok(canon)
 }
-
-/// 段名（上传、新建、重命名的目标名）：只准是名字，路径分隔符一律拒。
+// 段名（上传、新建、重命名的目标名）：只准是名字，路径分隔符一律拒。
 pub fn safe_name(name: &str) -> Result<String, String> {
-    // 空名字单独给一句：不写的话它会掉进 safe_seg 的空段分支，回"路径里有空段
-    // （连续两个 /，或以 / 开头/结尾）"—— 界面把后端的 why 原样显示，用户对着
-    // 一个空名字看到"连续两个 /"只会更糊涂。
     if name.trim().is_empty() {
         return Err("名字是空的".to_string());
     }
-    // 结尾的空格/点在**trim 之前**判：先 trim 会把 "a " 变成 "a"，于是"以空格
-    // 结尾的名字"被悄悄接受 —— 那类名字在 shell 与 Samba 里都出过事（名字看起来
-    // 一样，行为不一样），这一层的规矩是"这种名字不收"，不是"帮你改好"。
     if name.ends_with(' ') || name.ends_with('.') || name.ends_with('\t') {
         return Err(format!("名字以空格/点/制表符收尾（{name}），这里不收"));
     }
     let n = name.trim();
     safe_seg(n)?;
-    // 名字以 `.` 开头是隐藏文件，合法（.nfo 这类），这里不拒。
     Ok(n.to_string())
 }
-
-// ── JSON（只写不读通用结构）─────────────────────────────
-//
-// 写：一个转义函数 + 手拼。读：本服务的 POST body 全是 {"k":"v",...} 一层，
-// 所以解析器只读"扁平的字符串字段"，值不是字符串就报 400 —— 不猜数字/布尔。
-
+// 写：一个转义函数 + 手拼。
 pub fn json_esc(s: &str) -> String {
     let mut out = String::with_capacity(s.len() + 2);
     for ch in s.chars() {
@@ -243,7 +176,6 @@ pub fn json_esc(s: &str) -> String {
     }
     out
 }
-
 pub fn parse_flat_json(s: &str) -> Result<Vec<(String, String)>, String> {
     let t = s.trim();
     if !t.starts_with('{') || !t.ends_with('}') {
@@ -253,7 +185,6 @@ pub fn parse_flat_json(s: &str) -> Result<Vec<(String, String)>, String> {
     let mut out = Vec::new();
     let mut chars = inner.chars().peekable();
     loop {
-        // 跳空白
         while let Some(&c) = chars.peek() {
             if c.is_whitespace() {
                 chars.next();
@@ -264,7 +195,6 @@ pub fn parse_flat_json(s: &str) -> Result<Vec<(String, String)>, String> {
         if chars.peek().is_none() {
             break;
         }
-        // key
         if chars.next() != Some('"') {
             return Err("键必须以 \" 开头".to_string());
         }
@@ -296,7 +226,6 @@ pub fn parse_flat_json(s: &str) -> Result<Vec<(String, String)>, String> {
                 break;
             }
         }
-        // value：只收字符串。其它类型（数字/布尔/null）不猜，直接 400。
         if chars.next() != Some('"') {
             return Err("值必须是字符串（这一层的 API 不接收数字/布尔）".to_string());
         }
@@ -335,20 +264,16 @@ pub fn parse_flat_json(s: &str) -> Result<Vec<(String, String)>, String> {
     }
     Ok(out)
 }
-
 pub fn field<'a>(fields: &'a [(String, String)], key: &str) -> &'a str {
     fields.iter().find(|(k, _)| k == key).map(|(_, v)| v.as_str()).unwrap_or("")
 }
-
 // ── HTTP ────────────────────────────────────────────────
-
 pub struct Req {
     pub method: String,
     pub path: String,
     pub query: Vec<(String, String)>,
     pub body: Vec<u8>,
 }
-
 fn url_decode(s: &str) -> String {
     // percent-decoding：`%XX`。`+` 在 query 里是空格（表单惯例，照浏览器行为）。
     let bytes = s.as_bytes();
@@ -375,7 +300,6 @@ fn url_decode(s: &str) -> String {
     }
     String::from_utf8_lossy(&out).to_string()
 }
-
 fn parse_query(q: &str) -> Vec<(String, String)> {
     let mut out = Vec::new();
     for pair in q.split('&') {
@@ -389,7 +313,6 @@ fn parse_query(q: &str) -> Vec<(String, String)> {
     }
     out
 }
-
 /// 从一整块字节里切出请求（headers 与 body 的分界是第一个 \r\n\r\n）。
 /// 返回 None 表示这块里还没有完整头（连接被读了一半）。
 pub fn parse_req(buf: &[u8]) -> Option<Req> {
@@ -413,11 +336,9 @@ pub fn parse_req(buf: &[u8]) -> Option<Req> {
         body,
     })
 }
-
 fn find_crlfcrlf(buf: &[u8]) -> Option<usize> {
     buf.windows(4).position(|w| w == b"\r\n\r\n")
 }
-
 fn trim_cr(line: &[u8]) -> &[u8] {
     if line.last() == Some(&b'\r') {
         &line[..line.len() - 1]
@@ -425,10 +346,8 @@ fn trim_cr(line: &[u8]) -> &[u8] {
         line
     }
 }
-
 /// 头之外允许的最大字节数（头里的 URI 不该有 64 KiB；超了就当畸形请求）
 const HEAD_CAP: usize = 64 * 1024;
-
 pub enum Incoming {
     Ok(Req),
     /// Content-Length 声明的字节数超上限：不读它的 body，直接 413
@@ -436,7 +355,6 @@ pub enum Incoming {
     /// 连接在头/body 中途断（或声明的字节数没读满）
     Incomplete,
 }
-
 fn content_length(head: &[u8]) -> usize {
     // 头按小写比：HTTP 头名大小写不敏感（curl 写 Content-Length，浏览器写 content-length）
     let h = String::from_utf8_lossy(head).to_lowercase();
@@ -447,7 +365,6 @@ fn content_length(head: &[u8]) -> usize {
     }
     0
 }
-
 /// 读一整块请求：先读到头完整，再按 Content-Length 读满 body，**然后**才解析。
 ///
 /// 顺序很重要。第一版是"头读完就 parse_req，body 从当时的 buf 切片"，补读只加进
@@ -490,7 +407,6 @@ pub fn read_request(s: &mut TcpStream) -> Incoming {
         None => Incoming::Incomplete,
     }
 }
-
 /// 一个请求的响应。分两种：整块给出的，和"边读边发"的。
 ///
 /// 分两种的原因是共享根里有几百 GB 的文件（镜像盘、qcow2）：整块读进内存
@@ -511,7 +427,6 @@ pub enum Out {
         root: PathBuf,
     },
 }
-
 impl Out {
     /// 响应头（File/Tar 变体只有头，body 是流式发的）。
     pub fn head_bytes(&self) -> &[u8] {
@@ -522,13 +437,11 @@ impl Out {
         }
     }
 }
-
 pub fn respond(status: u16, ctype: &str, body: &[u8], extra: &[String]) -> Out {
     let mut out = head_bytes(status, ctype, Some(body.len() as u64), extra);
     out.extend_from_slice(body);
     Out::Full(out)
 }
-
 /// 响应头。`len` 给 None 时不发 Content-Length：体长到关连接为止
 /// （tar 打包下载用这个 —— 打包时文件还在变，写死长度会对不上）。
 fn head_bytes(status: u16, ctype: &str, len: Option<u64>, extra: &[String]) -> Vec<u8> {
@@ -554,7 +467,6 @@ fn head_bytes(status: u16, ctype: &str, len: Option<u64>, extra: &[String]) -> V
     )
     .into_bytes()
 }
-
 pub fn q<'a>(req: &'a Req, key: &str) -> &'a str {
     req.query
         .iter()
@@ -562,15 +474,12 @@ pub fn q<'a>(req: &'a Req, key: &str) -> &'a str {
         .map(|(_, v)| v.as_str())
         .unwrap_or("")
 }
-
 pub fn ok_json(extra: &str) -> String {
     format!("{{\"ok\":true{}}}", extra)
 }
-
 pub fn err_json<S: std::fmt::Display>(why: S) -> String {
     format!("{{\"ok\":false,\"why\":\"{}\"}}", json_esc(&why.to_string()))
 }
-
 pub fn list_json(root: &Path, rel: &str) -> String {
     let dir = match resolve(root, rel) {
         Ok(p) => p,
@@ -602,7 +511,6 @@ pub fn list_json(root: &Path, rel: &str) -> String {
             .unwrap_or(0);
         rows.push((name, md.is_dir(), if md.is_dir() { 0 } else { md.len() }, secs));
     }
-    // 目录在前，名字按不区分大小写排：这一层排序稳定，前端不用自己排
     rows.sort_by(|a, b| {
         b.1.cmp(&a.1).then(a.0.to_lowercase().cmp(&b.0.to_lowercase()))
     });
@@ -617,9 +525,8 @@ pub fn list_json(root: &Path, rel: &str) -> String {
         ));
     }
     if !items.is_empty() {
-        items.pop(); // 去掉最后一个逗号
+        items.pop();
     }
-    // parent：rel 的上一层。根的话是 null（前端据此禁用"上一级"）。
     let parent = if rel.is_empty() {
         "null".to_string()
     } else {
@@ -632,9 +539,7 @@ pub fn list_json(root: &Path, rel: &str) -> String {
         items
     )
 }
-
 const IMAGE_EXT: [&str; 6] = ["png", "jpg", "jpeg", "gif", "webp", "svg"];
-
 fn content_type(name: &str) -> &'static str {
     let ext = name.rsplit('.').next().unwrap_or("").to_lowercase();
     match ext.as_str() {
@@ -650,7 +555,6 @@ fn content_type(name: &str) -> &'static str {
         _ => "application/octet-stream",
     }
 }
-
 /// 扫共享里的图片当壁纸候选（深度与条数有上限：一个 10 万文件的相册不该把
 /// 这一格卡住）。
 pub fn wallpaper_json(root: &Path) -> String {
@@ -699,7 +603,6 @@ pub fn wallpaper_json(root: &Path) -> String {
     let presets: Vec<String> = PRESETS.iter().map(|p| format!("\"{p}\"")).collect();
     format!("{{\"ok\":true,\"list\":[{}],\"files\":[{}]}}", presets.join(","), items)
 }
-
 // ── 复制 / 移动 / 打包下载 ───────────────────────────────
 //
 // 共享根里既有几 KB 的文本，也有几百 GB 的镜像盘和 qcow2。所以这一层的三条
@@ -710,7 +613,6 @@ pub fn wallpaper_json(root: &Path) -> String {
 //   · 复制的总量有上限（MAX_COPY_BYTES）。超了就说清楚，不做一半。
 //   · 打包下载是 tar 流式发的。tar 头 512 字节一块，文件名超过 100 字节
 //     要用 GNU 的长名块（'L'）—— 共享里的中文目录名很容易超。
-
 /// 一次复制/移动的账：做了多少、跳了多少。
 #[derive(Default)]
 pub struct CopyStats {
@@ -719,7 +621,6 @@ pub struct CopyStats {
     pub links: u64,
     pub bytes: u64,
 }
-
 /// 复制一棵子树。符号链接**不跟进去**：跟过去就是把共享根外面的东西
 /// （/etc、别的挂载点）拷进共享里。改成在目标处重建同样的链接。
 fn copy_tree(src: &Path, dst: &Path, depth: usize, st: &mut CopyStats) -> Result<(), String> {
@@ -781,7 +682,6 @@ fn copy_tree(src: &Path, dst: &Path, depth: usize, st: &mut CopyStats) -> Result
     st.bytes += md.len();
     Ok(())
 }
-
 /// 目标已存在时给一个不冲突的建议名："a.txt" → "a (2).txt"。
 /// 目标不存在时原样返回（复制到同一个目录时走这里）。
 pub fn suggest_name(dir: &Path, name: &str) -> String {
@@ -800,7 +700,6 @@ pub fn suggest_name(dir: &Path, name: &str) -> String {
     }
     format!("{stem} (copy){ext}")
 }
-
 // ── tar（打包下载）─────────────────────────────────────
 //
 // tar 的块是 512 字节。文件名超过 100 字节要用 GNU 的长名块（'L'），
@@ -809,9 +708,7 @@ pub fn suggest_name(dir: &Path, name: &str) -> String {
 // 文件大小按 stat 的值写进头里，然后**只写这么多字节**：文件在读的过程中
 // 变长了就截断，变短了就补零。这样 tar 永远是自洽的（长度对得上），
 // 代价是可能拿到一个"某一瞬间的快照" —— 这正是 tar 该有的行为。
-
 const TAR_BLOCK: usize = 512;
-
 /// 八进制字段（右对齐、补 0、末尾 NUL）—— tar 的老规矩。
 ///
 /// 补的是字符 '0'，不是 NUL：GNU tar 写的是 "00000002322" 这种。补成 NUL
@@ -830,7 +727,6 @@ fn tar_octal(buf: &mut [u8], v: u64) {
     }
     buf[buf.len() - 1] = 0;
 }
-
 /// 一个 tar 头块。`kind`：b'0' 文件、b'5' 目录、b'2' 软链接、b'L'/'K' 长名。
 /// `link` 是软链接的目标（只有 kind == b'2' 用）。
 ///
@@ -863,7 +759,6 @@ pub fn tar_header(name: &str, size: u64, mtime: i64, mode: u32, kind: u8, link: 
     h[148..156].copy_from_slice(cs.as_bytes());
     h
 }
-
 /// 长名块：名字超过 100 字节时，先发一个 'L'/'K' 块装完整名字。
 fn tar_long_name<W: Write>(w: &mut W, name: &str, kind: u8) -> std::io::Result<()> {
     let bytes = name.as_bytes();
@@ -876,7 +771,6 @@ fn tar_long_name<W: Write>(w: &mut W, name: &str, kind: u8) -> std::io::Result<(
     w.write_all(&vec![0u8; pad])?;
     Ok(())
 }
-
 /// 照搬一个文件的内容，**正好** `size` 字节。文件短了补零，长了截断。
 fn tar_write_file<W: Write>(w: &mut W, path: &Path, size: u64) -> std::io::Result<()> {
     let mut f = match std::fs::File::open(path) {
@@ -908,7 +802,6 @@ fn tar_write_file<W: Write>(w: &mut W, path: &Path, size: u64) -> std::io::Resul
     w.write_all(&vec![0u8; pad])?;
     Ok(())
 }
-
 /// 递归把一个目录打成 tar 流。根目录自己也算一条（名字是它的 basename）。
 pub fn tar_stream<W: Write>(w: &mut W, root: &Path) -> std::io::Result<()> {
     let base = root
@@ -939,7 +832,6 @@ pub fn tar_stream<W: Write>(w: &mut W, root: &Path) -> std::io::Result<()> {
     w.write_all(&[0u8; TAR_BLOCK * 2])?;
     Ok(())
 }
-
 /// 目录里的东西，按名字排序后逐条写进 tar。
 fn tar_dir<W: Write>(w: &mut W, dir: &Path, rel: &str, depth: usize) -> std::io::Result<()> {
     if depth > MAX_COPY_DEPTH {
@@ -1006,13 +898,10 @@ fn tar_dir<W: Write>(w: &mut W, dir: &Path, rel: &str, depth: usize) -> std::io:
     }
     Ok(())
 }
-
 // ── 服务 ────────────────────────────────────────────────
-
 pub const INDEX: &str = include_str!("../assets/index.html");
 pub const CSS: &str = include_str!("../assets/desktop.css");
 pub const JS: &str = include_str!("../assets/desktop.js");
-
 /// 每个请求读一次配置。理由：`/api/wallpaper` 把新值写进配置文件，而 serve() 只在
 /// 启动时读一次 —— 用启动快照的话，设完壁纸后刷新页面会"回退"（配置里是对的，
 /// 响应是旧的）。配置文件是几百字节，每请求读一次的代价对家用 NAS 不算什么。
@@ -1024,7 +913,6 @@ fn current_cfg(cfg: &Cfg, config_path: &str) -> Cfg {
         Err(_) => cfg.clone(),
     }
 }
-
 pub fn route(req: &Req, cfg: &Cfg, config_path: &str) -> Out {
     let cfg = &current_cfg(cfg, config_path);
     // 共享根在这里再算一次（canon_root），不信任配置里写的那一条：配置文件
@@ -1033,12 +921,10 @@ pub fn route(req: &Req, cfg: &Cfg, config_path: &str) -> Out {
         Ok(p) => p,
         Err(e) => return respond(500, "application/json; charset=utf-8", err_json(&e).as_bytes(), &[]),
     };
-
     match (req.method.as_str(), req.path.as_str()) {
         ("GET", "/") => respond(200, "text/html; charset=utf-8", INDEX.as_bytes(), &[]),
         ("GET", "/desktop.css") => respond(200, "text/css; charset=utf-8", CSS.as_bytes(), &[]),
         ("GET", "/desktop.js") => respond(200, "application/javascript; charset=utf-8", JS.as_bytes(), &[]),
-
         ("GET", "/api/me") => respond(
             200,
             "application/json; charset=utf-8",
@@ -1050,7 +936,6 @@ pub fn route(req: &Req, cfg: &Cfg, config_path: &str) -> Out {
             .as_bytes(),
             &[],
         ),
-
         // 认证占位：如实说没有。返回 401 + 实话，不返回"登录成功"。
         ("POST", "/api/login") | ("POST", "/api/logout") => respond(
             401,
@@ -1059,12 +944,10 @@ pub fn route(req: &Req, cfg: &Cfg, config_path: &str) -> Out {
                 .as_bytes(),
             &[],
         ),
-
         ("GET", "/api/ls") => {
             let rel = q(req, "d");
             respond(200, "application/json; charset=utf-8", list_json(&root, rel).as_bytes(), &[])
         }
-
         ("GET", "/api/get") => {
             let rel = q(req, "d");
             let p = match resolve(&root, rel) {
@@ -1091,7 +974,6 @@ pub fn route(req: &Req, cfg: &Cfg, config_path: &str) -> Out {
             let head = head_bytes(200, content_type(&name), Some(len), &extra);
             Out::File { head, path: p, len }
         }
-
         // 打包下载：目录打成 tar 流。共享根里最重的目录有 653 GB，所以这里
         // 一定是"边走边发"，不能先在内存里攒出一个 tar。
         ("GET", "/api/tar") => {
@@ -1111,7 +993,6 @@ pub fn route(req: &Req, cfg: &Cfg, config_path: &str) -> Out {
             let head = head_bytes(200, "application/x-tar", None, &extra);
             Out::Tar { head, root: p }
         }
-
         ("GET", "/api/text") => {
             let rel = q(req, "d");
             let p = match resolve(&root, rel) {
@@ -1132,7 +1013,6 @@ pub fn route(req: &Req, cfg: &Cfg, config_path: &str) -> Out {
                 &[],
             )
         }
-
         ("POST", "/api/put") => {
             let dir = match resolve(&root, q(req, "d")) {
                 Ok(p) => p,
@@ -1164,7 +1044,6 @@ pub fn route(req: &Req, cfg: &Cfg, config_path: &str) -> Out {
             }
             respond(200, "application/json; charset=utf-8", ok_json("").as_bytes(), &[])
         }
-
         ("POST", "/api/mkdir") | ("POST", "/api/rename") | ("POST", "/api/rm") => {
             let fields = match parse_flat_json(&String::from_utf8_lossy(&req.body)) {
                 Ok(f) => f,
@@ -1229,7 +1108,6 @@ pub fn route(req: &Req, cfg: &Cfg, config_path: &str) -> Out {
                     err_json(format!("删除失败：{e}（目录非空的话先清空它）")).as_bytes(), &[]),
             }
         }
-
         // ── 复制 / 移动 ─────────────────────────────────
         //
         // 这两个是"右键复制/剪切 → 到目标目录右键粘贴"的后端。
@@ -1332,14 +1210,12 @@ pub fn route(req: &Req, cfg: &Cfg, config_path: &str) -> Out {
                     err_json(format!("移动失败：{e}")).as_bytes(), &[]),
             }
         }
-
         ("GET", "/api/wallpapers") => respond(
             200,
             "application/json; charset=utf-8",
             wallpaper_json(&root).as_bytes(),
             &[],
         ),
-
         ("POST", "/api/wallpaper") => {
             let fields = match parse_flat_json(&String::from_utf8_lossy(&req.body)) {
                 Ok(f) => f,
@@ -1376,11 +1252,9 @@ pub fn route(req: &Req, cfg: &Cfg, config_path: &str) -> Out {
             respond(400, "application/json; charset=utf-8",
                 err_json("壁纸值必须是 builtin:… 或 f:<相对路径>").as_bytes(), &[])
         }
-
         _ => respond(404, "text/plain; charset=utf-8", "没有这一条".as_bytes(), &[]),
     }
 }
-
 /// 把一个文件按块写出去。**不**整块读进内存：共享根里最大的文件是
 /// 733 GB，一次 read() 就是 733 GB 的内存，那一下就把服务打死了。
 fn stream_file(s: &mut TcpStream, path: &Path, len: u64) -> std::io::Result<()> {
@@ -1408,7 +1282,6 @@ fn stream_file(s: &mut TcpStream, path: &Path, len: u64) -> std::io::Result<()> 
     }
     Ok(())
 }
-
 /// 起服务（前台、由 systemd 管）。监听 0.0.0.0：这一版没有认证，同网段能连。
 pub fn serve(cfg: Cfg, config_path: &str) -> i32 {    match canon_root(&cfg.root) {
         Ok(r) => println!("[nasrs docs] 共享根 = {}", r.display()),
@@ -1489,7 +1362,6 @@ pub fn serve(cfg: Cfg, config_path: &str) -> i32 {    match canon_root(&cfg.root
     }
     0
 }
-
 /// `nasrs docs hash` 用（真认证接入时的落点）。
 pub fn hash_from_stdin() -> i32 {
     let mut pw = String::new();
@@ -1505,18 +1377,15 @@ pub fn hash_from_stdin() -> i32 {
     println!("{}", crypt::hash_password(&pw));
     0
 }
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
     /// 路由的完整响应文本（测试用）。流式的两个变体（File/Tar）在测试里
     /// 只看得到头，所以这里把头和 body 拼起来给断言用。
     fn route_text(req: &Req, cfg: &Cfg, path: &str) -> String {
         let out = route(req, cfg, path);
         String::from_utf8_lossy(out.head_bytes()).to_string()
     }
-
     #[test]
     fn cfg_roundtrip() {
         let c = Cfg {
@@ -1538,7 +1407,6 @@ mod tests {
         assert_eq!(parse_cfg("root  =   /mnt/vol1").root, "/mnt/vol1");
         assert!(parse_cfg("# 只有注释").root.is_empty());
     }
-
     #[test]
     fn root_must_be_under_mnt() {
         // 断言用真存在的目录：/tmp 造的软链指向 /mnt 下的真目录（测试机器上
@@ -1553,7 +1421,6 @@ mod tests {
             assert!(r.unwrap().starts_with("/mnt"));
         }
     }
-
     /// 造一个真的根（测试要 canonicalize 真路径，编不出一个"存在的目录"）
     fn test_root(tag: &str) -> PathBuf {
         let p = std::env::temp_dir().join(format!("nasrs-{tag}"));
@@ -1561,13 +1428,11 @@ mod tests {
         std::fs::create_dir_all(&p).expect("测试根建不出来");
         p
     }
-
     #[test]
     fn traversal_is_rejected() {
         let root = test_root("traversal");
         std::fs::create_dir_all(root.join("中文目录")).unwrap();
         std::fs::write(root.join("中文目录/文件.txt"), "hi").unwrap();
-
         // 名字形状：`..`、绝对路径、连续斜杠、结尾斜杠、反斜杠、控制字符全拒
         assert!(resolve(&root, "").is_ok());
         assert!(resolve(&root, "a/../b").is_err());
@@ -1581,7 +1446,6 @@ mod tests {
         // 中文名 + 真存在的文件：这一条断的是"中文不是被拒的理由"
         let r = resolve(&root, "中文目录/文件.txt").expect("中文名必须合法");
         assert!(r.starts_with(&root), "解析出来的路径必须落在根内");
-
         // 符号链接逃逸：段名合法、拼接合法，canonicalize 后落在根外 —— 必须拒
         use std::os::unix::fs::symlink;
         let link = root.join("__nasrs_test_link");
@@ -1596,7 +1460,6 @@ mod tests {
         assert!(resolve(&root, "没有这一层/文件.txt").is_err());
         let _ = std::fs::remove_dir_all(&root);
     }
-
     #[test]
     fn names_are_names() {
         assert!(safe_name("a.txt").is_ok());
@@ -1615,7 +1478,6 @@ mod tests {
         assert!(safe_name("a ").is_err());
         assert!(safe_name(".hidden").is_ok(), "隐藏文件合法（.nfo 这类）");
     }
-
     #[test]
     fn json_writer_escapes() {
         assert_eq!(json_esc("a\"b"), "a\\\"b");
@@ -1624,7 +1486,6 @@ mod tests {
         assert_eq!(json_esc("你好"), "你好");
         assert_eq!(err_json("有\"引号"), "{\"ok\":false,\"why\":\"有\\\"引号\"}");
     }
-
     #[test]
     fn json_reader_is_strict() {
         let f = parse_flat_json("{\"d\":\"a/b\",\"n\":\"x.txt\"}").unwrap();
@@ -1639,7 +1500,6 @@ mod tests {
         let f = parse_flat_json("{\"n\":\"a\\\"b\"}").unwrap();
         assert_eq!(field(&f, "n"), "a\"b");
     }
-
     #[test]
     fn http_parse_basics() {
         let raw = b"GET /api/ls?d=a%20b HTTP/1.1\r\nHost: x\r\n\r\n";
@@ -1653,7 +1513,6 @@ mod tests {
         assert_eq!(r2.body, b"{\"d\":\"\"}");
         assert_eq!(q(&r2, "d"), "");
     }
-
     /// 把响应按客户端的做法切开：第一个 \r\n\r\n 之前是头，之后是体。
     /// 切不开就等于"客户端会把体当成头继续读"。
     fn split_head(body: &[u8]) -> (Vec<u8>, Vec<u8>) {
@@ -1663,7 +1522,6 @@ mod tests {
             .expect("响应里找不到 \\r\\n\\r\\n：头没有空行收尾");
         (body[..sep + 4].to_vec(), body[sep + 4..].to_vec())
     }
-
     /// 响应头必须用空行收尾，带额外头时也必须。
     ///
     /// 这一条是补的债。早先的形状是 `...nosniff\r\n{extra}\r\n`：extra 为空时
@@ -1680,7 +1538,6 @@ mod tests {
         let (head, body) = split_head(o.head_bytes());
         assert_eq!(body, b"{\"ok\":true}", "体必须从空行之后开始");
         assert!(String::from_utf8_lossy(&head).ends_with("\r\n\r\n"));
-
         // 一条额外头：这就是曾经出事的那条路径
         let extra = vec!["Content-Disposition: attachment; filename=\"a.tar\"".to_string()];
         let o = respond(200, "application/x-tar", b"body-bytes", &extra);
@@ -1691,7 +1548,6 @@ mod tests {
             h.contains("Content-Disposition: attachment; filename=\"a.tar\"\r\n"),
             "额外头要自己带结尾 CRLF：{h:?}"
         );
-
         // 多条额外头（Set-Cookie + Content-Disposition 这种组合）
         let two = vec!["A: 1".to_string(), "B: 2".to_string()];
         let o = respond(200, "text/plain", b"x", &two);
@@ -1700,7 +1556,6 @@ mod tests {
         let h = String::from_utf8(head).unwrap();
         assert!(h.ends_with("A: 1\r\nB: 2\r\n\r\n"), "额外头的顺序与换行：{h:?}");
     }
-
     /// 流式的头：不写 Content-Length，但空行一样不能少。
     /// tar 打包时文件还在变，写死长度会对不上，所以它靠关连接收尾。
     #[test]
@@ -1717,7 +1572,6 @@ mod tests {
         let g = head_bytes(200, "text/plain", Some(42), &[]);
         assert!(String::from_utf8_lossy(&g).contains("Content-Length: 42\r\n"));
     }
-
     /// 真 TCP 上的分两发包：头一发、body 后一发（curl 大上传就是这个形状）。
     /// 这一条断言是我撞出"上传落盘 0 字节"之后补的 —— 纯函数测试喂一整块字节，
     /// 永远测不到"头读完了、body 还没到"这个状态。
@@ -1745,7 +1599,6 @@ mod tests {
             Incoming::Incomplete => panic!("分两发包的 body 没读全（上传会落盘 0 字节）"),
         }
     }
-
     #[test]
     fn declared_size_over_limit_is_toobig_without_reading_body() {
         let l = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -1762,7 +1615,6 @@ mod tests {
             Incoming::Incomplete => panic!("超上限要说清是超上限，不能只说\"请求不完整\""),
         }
     }
-
     #[test]
     fn content_type_blocks_stored_xss() {
         // 共享目录里的 html 必须按纯文本发（同源脚本是这一层唯一的 XSS 入口）
@@ -1770,7 +1622,6 @@ mod tests {
         assert_eq!(content_type("a.PNG"), "image/png", "扩展名大小写不敏感");
         assert_eq!(content_type("noext"), "application/octet-stream");
     }
-
     #[test]
     fn wallpaper_change_is_visible_on_next_request() {
         // 断的是"设完壁纸后刷新页面不回退"：route 读的是配置文件里的当前值，
@@ -1808,7 +1659,6 @@ mod tests {
         assert!(!s3.contains("\"ok\":true"), "根变成 /home 后必须拒: {s3}");
         let _ = std::fs::remove_file(p);
     }
-
     #[test]
     fn routes_reject_bad_paths() {
         let cfg = Cfg {
@@ -1831,7 +1681,6 @@ mod tests {
         assert!(out.head_bytes().starts_with(b"HTTP/1.1 200"), "列表本身是 200（错误写在 body 里）");
         assert!(String::from_utf8_lossy(out.head_bytes()).contains("往上走"));
     }
-
     #[test]
     fn placeholder_auth_is_honest() {
         let cfg = Cfg { root: "/mnt/vol1".into(), port: 8097, auth: "none".into(),
@@ -1848,7 +1697,6 @@ mod tests {
         let s2 = route_text(&req2, &cfg, CONFIG_PATH);
         assert!(s2.contains("\"auth\":\"none\""));
     }
-
     #[test]
     fn upload_limit_is_reported() {
         let cfg = Cfg { root: "/mnt/vol1".into(), port: 8097, auth: "none".into(),
@@ -1860,9 +1708,7 @@ mod tests {
         let out = route(&req, &cfg, CONFIG_PATH);
         assert!(out.head_bytes().starts_with(b"HTTP/1.1 413"));
     }
-
     // ── 复制 / 移动 / 打包 ─────────────────────────────
-
     /// 复制一棵子树：目录里的东西都得到，符号链接是"重建链接"不是"跟过去"。
     #[test]
     fn copy_tree_copies_content_and_keeps_links_as_links() {
@@ -1874,7 +1720,6 @@ mod tests {
         let outside = std::env::temp_dir().join("nasrs-copytree-outside");
         std::fs::write(&outside, "不该被拷进来").unwrap();
         let _ = symlink(&outside, root.join("src/链接"));
-
         let dst = root.join("dst");
         let mut st = CopyStats::default();
         copy_tree(&root.join("src"), &dst, 0, &mut st).unwrap();
@@ -1890,7 +1735,6 @@ mod tests {
         let _ = std::fs::remove_file(&outside);
         let _ = std::fs::remove_dir_all(&root);
     }
-
     /// 建议名：重名时给一个不冲突的，且扩展名留在后面。
     #[test]
     fn suggest_name_avoids_collision_and_keeps_extension() {
@@ -1905,7 +1749,6 @@ mod tests {
         assert_eq!(suggest_name(&root, "dir1"), "dir1 (2)");
         let _ = std::fs::remove_dir_all(&root);
     }
-
     /// tar 头：名字、类型、大小、校验和。这些是 tar 能解开的前提。
     #[test]
     fn tar_header_is_well_formed() {
@@ -1927,7 +1770,6 @@ mod tests {
         let cs = format!("{sum:06o}\0 ");
         assert_eq!(&h[148..156], cs.as_bytes(), "校验和字段必须和算法对得上");
     }
-
     /// 打包一个真目录：解出来的字节和源文件一致。
     #[test]
     fn tar_stream_packs_real_files() {
@@ -1946,7 +1788,6 @@ mod tests {
         assert!(buf.windows("小文件.txt".len()).any(|w| w == "小文件.txt".as_bytes()));
         let _ = std::fs::remove_dir_all(&root);
     }
-
     /// 长名字（>100 字节）要用 GNU 长名块：共享里的中文目录名很容易超。
     #[test]
     fn tar_uses_long_name_blocks_for_long_names() {
@@ -1962,7 +1803,6 @@ mod tests {
         assert!(buf.windows(long.len()).any(|w| w == long.as_bytes()), "长名块里必须有完整名字");
         let _ = std::fs::remove_dir_all(&root);
     }
-
     /// /api/copy 的路由：复制一个文件到另一个目录，源还在（复制不是移动）。
     #[test]
     fn copy_route_copies_and_keeps_source() {
@@ -2000,7 +1840,6 @@ mod tests {
         let _ = std::fs::remove_dir_all(&real);
         let _ = std::fs::remove_dir_all(&root);
     }
-
     /// /api/move 的路由：移动之后源没了，目标在。
     #[test]
     fn move_route_moves_and_removes_source() {
@@ -2031,7 +1870,6 @@ mod tests {
         assert_eq!(std::fs::read_to_string(real.join("目标/源2.txt")).unwrap(), "y", "目标没被覆盖");
         let _ = std::fs::remove_dir_all(&real);
     }
-
     /// 越界的源/目标一律拒：护栏跟其它接口是同一套。
     #[test]
     fn copy_route_refuses_paths_outside_root() {

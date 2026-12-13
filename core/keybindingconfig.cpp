@@ -1,5 +1,4 @@
 #include "keybindingconfig.h"
-
 #include <QDir>
 #include <QFile>
 #include <QFileInfo>
@@ -7,17 +6,13 @@
 #include <QProcess>
 #include <QProcessEnvironment>
 #include <QRegularExpression>
-
-// ------------------------------------------------------------------ 通用工具
 static int leadingSpaces(const QString &s)
 {
     int n = 0;
     while (n < s.size() && s[n] == ' ') ++n;
     return n;
 }
-
-// ------------------------------------------------------------------ KDL 轻量工具
-// 去掉 // 注释（引号内的 // 不算注释），保留原始引号内容
+// 去掉 // 注释（引号内的 // 不算注释），保留原始引号内容。
 static QString stripKdlComment(const QString &s)
 {
     bool inQuote = false, escaped = false;
@@ -35,8 +30,7 @@ static QString stripKdlComment(const QString &s)
     }
     return s;
 }
-
-// 把双引号内的字符替换为占位，便于统计大括号
+// 把双引号内的字符替换为占位，便于统计大括号。
 static QString maskQuoted(const QString &s)
 {
     QString out;
@@ -53,8 +47,7 @@ static QString maskQuoted(const QString &s)
     }
     return out;
 }
-
-// 按空白切分 KDL token；unquote=true 时去掉双引号（并处理转义）
+// 按空白切分 KDL token；unquote=true 时去掉双引号（并处理转义）。
 static QStringList splitKdlTokens(const QString &s, bool unquote)
 {
     QStringList out;
@@ -81,7 +74,6 @@ static QStringList splitKdlTokens(const QString &s, bool unquote)
         out << cur;
     return out;
 }
-
 static QString kdlQuote(const QString &s)
 {
     QString out = "\"";
@@ -92,7 +84,6 @@ static QString kdlQuote(const QString &s)
     }
     return out + "\"";
 }
-
 static QString normalizeMod(const QString &m)
 {
     const QString l = m.toLower();
@@ -104,8 +95,7 @@ static QString normalizeMod(const QString &m)
         return l.at(0).toUpper() + l.mid(1);
     return m;
 }
-
-// 定位顶层 binds { ... } 的行范围：[bs] 为 "binds {" 行，[be] 为闭合 "}" 行
+// 定位顶层 binds { ... } 的行范围：[bs] 为 "binds {" 行，[be] 为闭合 "}" 行。
 static bool findKdlBinds(const QStringList &lines, int &bs, int &be)
 {
     bs = -1;
@@ -138,15 +128,13 @@ static bool findKdlBinds(const QStringList &lines, int &bs, int &be)
     }
     return false;
 }
-
 static bool looksScreenshot(const QString &raw)
 {
     QString low = raw.toLower();
     return low.contains("grim") || low.contains("swayshot") || low.contains("spectacle")
         || low.contains("screencapture") || low.contains("shotted") || low.contains("screencast");
 }
-
-// 将命令串归类到 ActionType（sway 非 exec / niri 通用）
+// 将命令串归类到 ActionType（sway 非 exec / niri 通用）。
 static void classifyAction(const QString &raw, Keybinding &b)
 {
     b.customBody = raw;
@@ -175,7 +163,6 @@ static void classifyAction(const QString &raw, Keybinding &b)
     b.type = ActionType::Launch;
     b.spawnArgs = parts;
 }
-
 static QString swayQuote(const QString &c)
 {
     if (c.isEmpty())
@@ -184,7 +171,6 @@ static QString swayQuote(const QString &c)
         return '"' + c + '"';
     return c;
 }
-
 static QString stripQuotes(const QString &s)
 {
     QString t = s.trimmed();
@@ -192,8 +178,6 @@ static QString stripQuotes(const QString &s)
         return t.mid(1, t.size() - 2);
     return t;
 }
-
-// ------------------------------------------------------------------ 主接口
 static bool processAlive(const QString &name)
 {
     QProcess p;
@@ -205,7 +189,6 @@ static bool processAlive(const QString &name)
     }
     return p.exitStatus() == QProcess::NormalExit && p.exitCode() == 0;
 }
-
 static QString configHome()
 {
     QString h = QProcessEnvironment::systemEnvironment().value("XDG_CONFIG_HOME");
@@ -213,7 +196,6 @@ static QString configHome()
         h = QDir::homePath() + "/.config";
     return h;
 }
-
 Compositor KeybindingConfig::detect()
 {
     const auto env = QProcessEnvironment::systemEnvironment();
@@ -226,15 +208,12 @@ Compositor KeybindingConfig::detect()
         return Compositor::Niri;
     if (desk.contains("sway", Qt::CaseInsensitive))
         return Compositor::Sway;
-
-    // 环境变量缺失时（从非会话进程启动等）回退到进程 / 配置文件检测
     if (processAlive("niri"))
         return Compositor::Niri;
     if (processAlive("Hyprland"))
         return Compositor::Hyprland;
     if (processAlive("sway"))
         return Compositor::Sway;
-
     if (QFile::exists(configHome() + "/niri/config.kdl")
         || QFile::exists(configHome() + "/niri/config.yml"))
         return Compositor::Niri;
@@ -242,7 +221,6 @@ Compositor KeybindingConfig::detect()
         return Compositor::Sway;
     return Compositor::Unknown;
 }
-
 QString KeybindingConfig::configPath(Compositor c)
 {
     switch (c) {
@@ -254,14 +232,12 @@ QString KeybindingConfig::configPath(Compositor c)
             return base + "config.kdl";
         if (QFile::exists(base + "config.yml"))
             return base + "config.yml";
-        // 默认使用新版 KDL 格式
         return base + "config.kdl";
     }
     default:
         return QString();
     }
 }
-
 NiriFormat KeybindingConfig::niriFormat(const QString &text)
 {
     if (QRegularExpression(R"(^\s*binds\s*\{)", QRegularExpression::MultilineOption)
@@ -272,20 +248,17 @@ NiriFormat KeybindingConfig::niriFormat(const QString &text)
         return NiriFormat::Yaml;
     return NiriFormat::Unknown;
 }
-
 QStringList KeybindingConfig::reloadCommand(Compositor c)
 {
     switch (c) {
     case Compositor::Sway:
         return {"swaymsg", "reload"};
     case Compositor::Niri:
-        // niri 通过 SIGHUP 重载配置
         return {"sh", "-c", "kill -HUP $(pgrep -x niri) 2>/dev/null || true"};
     default:
         return {};
     }
 }
-
 QString KeybindingConfig::backupPath(const QString &configFile)
 {
     QFileInfo fi(configFile);
@@ -293,7 +266,6 @@ QString KeybindingConfig::backupPath(const QString &configFile)
     QString base = fi.absolutePath() + "/" + fi.baseName() + ".bak-" + stamp;
     return base;
 }
-
 QPair<int, int> KeybindingConfig::editableRegion(Compositor c, const QString &text)
 {
     QStringList lines = text.split('\n');
@@ -315,7 +287,6 @@ QPair<int, int> KeybindingConfig::editableRegion(Compositor c, const QString &te
             int bs = -1, be = -1;
             if (!findKdlBinds(lines, bs, be))
                 return {-1, -1};
-            // 仅替换 binds { ... } 内部内容，保留首尾大括号行
             return {bs + 1, be};
         }
         int bi = -1;
@@ -336,13 +307,10 @@ QPair<int, int> KeybindingConfig::editableRegion(Compositor c, const QString &te
                 break;
             }
         }
-        // 保留 bindings: 头行本身
         return {bi + 1, end};
     }
     return {-1, -1};
 }
-
-// ------------------------------------------------------------------ 解析
 static Keybinding parseSwayLine(const QString &raw)
 {
     Keybinding b;
@@ -351,12 +319,10 @@ static Keybinding parseSwayLine(const QString &raw)
     auto m = re.match(t);
     if (!m.hasMatch())
         return b;
-
     QString rest = m.captured(1).trimmed();
     int sp = rest.indexOf(' ');
     QString modPart = (sp < 0) ? rest : rest.left(sp);
     QString cmd = (sp < 0) ? QString() : rest.mid(sp + 1).trimmed();
-
     QStringList groups = modPart.split(',', Qt::SkipEmptyParts);
     QString group = groups.isEmpty() ? QString() : groups.first();
     QStringList words = group.split('+', Qt::SkipEmptyParts);
@@ -365,7 +331,6 @@ static Keybinding parseSwayLine(const QString &raw)
         for (int i = 0; i < words.size() - 1; ++i)
             b.modifiers.append(words[i]);
     }
-
     if (cmd.isEmpty()) {
         b.type = ActionType::Other;
         b.customBody = QString("bind ") + modPart;
@@ -381,8 +346,7 @@ static Keybinding parseSwayLine(const QString &raw)
     classifyAction(stripQuotes(cmd), b);
     return b;
 }
-
-// niri 单个 node 解析
+// niri 单个 node 解析。
 static void niriStore(const QString &name, const QString &val, const QStringList &payload,
                       bool block, Keybinding &b)
 {
@@ -415,7 +379,6 @@ static void niriStore(const QString &name, const QString &val, const QStringList
         b._extra.append(txt);
     }
 }
-
 static void parseNiriNode(const QStringList &lines, int start, int itemIndent, int keyCol,
                           Keybinding &b, int &next)
 {
@@ -479,8 +442,7 @@ static void parseNiriNode(const QStringList &lines, int start, int itemIndent, i
     }
     next = j;
 }
-
-// 将 niri KDL 的单个 action 语句归类
+// 将 niri KDL 的单个 action 语句归类。
 static void classifyKdlAction(const QString &stmt, Keybinding &b)
 {
     b.customBody = stmt.trimmed();
@@ -527,7 +489,6 @@ static void classifyKdlAction(const QString &stmt, Keybinding &b)
     }
     b.type = ActionType::Other;
 }
-
 static QList<Keybinding> parseNiriKdl(const QString &text)
 {
     QList<Keybinding> out;
@@ -535,8 +496,6 @@ static QList<Keybinding> parseNiriKdl(const QString &text)
     int bs = -1, be = -1;
     if (!findKdlBinds(lines, bs, be))
         return out;
-
-    // 取出 binds { ... } 内部文本（不含外层大括号）
     QStringList interior;
     {
         QString l = stripKdlComment(lines[bs]);
@@ -552,8 +511,6 @@ static QList<Keybinding> parseNiriKdl(const QString &text)
         if (p > 0)
             interior << l.left(p);
     }
-
-    // 按顶层大括号切分出每个 bind node
     const QString all = interior.join('\n');
     QStringList nodes;
     QString cur;
@@ -578,7 +535,6 @@ static QList<Keybinding> parseNiriKdl(const QString &text)
             }
         }
     }
-
     int idx = 0;
     for (const QString &node : nodes) {
         int bpos = node.indexOf('{');
@@ -588,11 +544,9 @@ static QList<Keybinding> parseNiriKdl(const QString &text)
         QString body = node.mid(bpos + 1);
         if (body.endsWith('}'))
             body.chop(1);
-
         QStringList headToks = splitKdlTokens(head, false);
         if (headToks.isEmpty())
             continue;
-
         Keybinding b;
         QStringList keyParts = headToks.first().split('+', Qt::SkipEmptyParts);
         if (keyParts.size() == 1) {
@@ -607,7 +561,6 @@ static QList<Keybinding> parseNiriKdl(const QString &text)
             if (!prop.isEmpty())
                 b._extra << prop;
         }
-
         QStringList stmts;
         for (const QString &st : body.split(';')) {
             QString t = st.trimmed();
@@ -623,13 +576,11 @@ static QList<Keybinding> parseNiriKdl(const QString &text)
             b.type = ActionType::Other;
             b.customBody = QString();
         }
-
         b.id = "niri-" + QString::number(idx++);
         out.append(b);
     }
     return out;
 }
-
 static QList<Keybinding> parseNiriYaml(const QString &text)
 {
     QList<Keybinding> out;
@@ -643,7 +594,6 @@ static QList<Keybinding> parseNiriYaml(const QString &text)
     }
     if (bi < 0)
         return out;
-
     int itemIndent = -1;
     for (int i = bi + 1; i < lines.size(); ++i) {
         if (lines[i].trimmed().isEmpty())
@@ -657,7 +607,6 @@ static QList<Keybinding> parseNiriYaml(const QString &text)
     }
     if (itemIndent < 0)
         return out;
-
     int keyCol = itemIndent + 2;
     int i = bi + 1, idx = 0;
     while (i < lines.size()) {
@@ -682,7 +631,6 @@ static QList<Keybinding> parseNiriYaml(const QString &text)
     }
     return out;
 }
-
 QList<Keybinding> KeybindingConfig::parse(Compositor c, const QString &text)
 {
     if (c == Compositor::Sway) {
@@ -706,8 +654,6 @@ QList<Keybinding> KeybindingConfig::parse(Compositor c, const QString &text)
     }
     return {};
 }
-
-// ------------------------------------------------------------------ 渲染
 static QString niriRenderCustom(const QString &raw)
 {
     const QStringList actions = {
@@ -724,7 +670,6 @@ static QString niriRenderCustom(const QString &raw)
         return "script-action: " + t;
     return "command: " + t;
 }
-
 static QString niriRenderNode(const Keybinding &b)
 {
     struct PP {
@@ -735,7 +680,6 @@ static QString niriRenderNode(const Keybinding &b)
     QList<PP> props;
     if (!b.key.isEmpty())
         props.append({(b._hasKeycode ? "keycode: " : "key: ") + b.key, false, {}});
-
     {
         QString fmt;
         switch (b.type) {
@@ -763,20 +707,16 @@ static QString niriRenderNode(const Keybinding &b)
             props.append({fmt, block, block ? fmt.split('\n').mid(1) : QStringList()});
         }
     }
-
     if (!b.modifiers.isEmpty())
         props.append({"modifiers: [" + b.modifiers.join(", ") + "]", false, {}});
-
     for (const QString &e : b._extra) {
         bool block = e.contains('\n');
         props.append({e, block, block ? e.split('\n').mid(1) : QStringList()});
     }
-
     const int itemIndent = 2, propIndent = 4, listIndent = 6;
     QString it(itemIndent, ' ');
     QString pp(propIndent, ' ');
     QString li(listIndent, ' ');
-
     QString out = it + "- " + props.first().text;
     for (int i = 1; i < props.size(); ++i) {
         const PP &p = props[i];
@@ -790,7 +730,6 @@ static QString niriRenderNode(const Keybinding &b)
     }
     return out;
 }
-
 static QString renderNiriYaml(const QList<Keybinding> &binds)
 {
     QStringList lines;
@@ -798,7 +737,6 @@ static QString renderNiriYaml(const QList<Keybinding> &binds)
         lines.append(niriRenderNode(b));
     return lines.join('\n');
 }
-
 static QString renderNiriKdlNode(const Keybinding &b)
 {
     QString keySpec = b.key;
@@ -806,14 +744,12 @@ static QString renderNiriKdlNode(const Keybinding &b)
         keySpec = b.modifiers.join("+") + "+" + b.key;
     if (keySpec.isEmpty())
         return QString();
-
-    QString head = "    " + keySpec; // binds 块内统一 4 空格缩进
+    QString head = "    " + keySpec;
     for (const QString &p : b._extra) {
         QString t = p.trimmed();
         if (!t.isEmpty())
             head += " " + t;
     }
-
     QString action;
     switch (b.type) {
     case ActionType::Launch: {
@@ -853,7 +789,6 @@ static QString renderNiriKdlNode(const Keybinding &b)
         action = b.customBody.trimmed();
         break;
     }
-
     if (action.isEmpty())
         return head + " { }";
     if (action.contains('\n')) {
@@ -867,7 +802,6 @@ static QString renderNiriKdlNode(const Keybinding &b)
     }
     return head + " { " + action + "; }";
 }
-
 static QString renderNiriKdl(const QList<Keybinding> &binds)
 {
     QStringList lines;
@@ -878,7 +812,6 @@ static QString renderNiriKdl(const QList<Keybinding> &binds)
     }
     return lines.join('\n');
 }
-
 static QString renderSway(const QList<Keybinding> &binds)
 {
     QStringList lines;
@@ -907,13 +840,11 @@ static QString renderSway(const QList<Keybinding> &binds)
         }
         if (cmd.isEmpty())
             cmd = b.customBody;
-        // sway 内置命令（exec/workspace）不能加引号，仅对启动外部命令做转义
         QString outCmd = (b.type == ActionType::Launch) ? swayQuote(cmd) : cmd;
         lines << "bind " + mod + " " + outCmd;
     }
     return lines.join('\n');
 }
-
 QString KeybindingConfig::render(Compositor c, const QList<Keybinding> &binds, NiriFormat niriFmt)
 {
     if (c == Compositor::Sway)
@@ -925,18 +856,14 @@ QString KeybindingConfig::render(Compositor c, const QList<Keybinding> &binds, N
     }
     return QString();
 }
-
-// ------------------------------------------------------------------ 显示辅助
 QString renderHotkey(const QVector<QString> &mods, const QString &key, Compositor c)
 {
     if (mods.isEmpty())
         return key;
     if (c == Compositor::Sway)
         return mods.join("+") + "+" + key;
-    // niri
     return mods.join(" + ") + " + " + key;
 }
-
 QString keybindingDescribe(const Keybinding &b, Compositor c)
 {
     QString hot = renderHotkey(b.modifiers, b.key, c);

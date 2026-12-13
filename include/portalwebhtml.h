@@ -1,22 +1,7 @@
 #ifndef PORTALWEBHTML_H
 #define PORTALWEBHTML_H
-
 // 网页版的整页（HTML + CSS + JS 都在这一份里）。
-//
-// 视觉与交互照搬原来那个 nginx 门户：深色渐变底、卡片顶部一道 accent 色、
-// 右上角抓手可拖动排序、状态圆点带呼吸。区别只有两处：
-//   · 数据来自 /api/state 的扫描结果，不是写死的 SERVICES 数组；
-//   · 性能卡（CPU/内存/磁盘）和服务卡在**同一个网格**里，一起拖 —— 可以把
-//     CPU 那张拖到某个服务卡片后面，也可以只调服务卡之间的顺序。
-//
-// 拖动排序落库：松手后把当前的 key 顺序 POST 到 /api/order，服务端写进
-// portal.toml 的 order。所以换浏览器、换设备看到的顺序是一致的（原来那个
-// 门户只能存在本机 localStorage 里）。
-//
-// 单独放一个头文件而不是塞进 portalwebserver.cpp：这一坨是"页面"，改样式
-// 时不该翻 C++ 的请求处理代码。
 namespace PortalWeb {
-
 inline const char *kHtml = R"HTML(<!doctype html>
 <html lang="zh-CN">
 <head>
@@ -57,7 +42,6 @@ inline const char *kHtml = R"HTML(<!doctype html>
   button.pill:hover{color:var(--text);border-color:rgba(255,255,255,.25)}
   h2{font-size:13.5px;color:var(--muted);font-weight:600;margin:30px 0 12px;letter-spacing:.4px}
   h2 .hint{font-weight:400;font-size:12px;opacity:.8;margin-left:8px}
-
   /* 统一网格：性能卡与服务卡一起排、一起拖 */
   .grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(252px,1fr));gap:16px}
   .card{position:relative;overflow:hidden;border:1px solid var(--panel-brd);border-radius:var(--radius);
@@ -101,7 +85,6 @@ inline const char *kHtml = R"HTML(<!doctype html>
          padding:6px 10px;border-radius:9px;cursor:pointer;font-size:12.5px}
   .ghost:hover{color:var(--text);border-color:rgba(255,255,255,.25)}
   .btn[disabled],.btn.disabled{opacity:.45;cursor:not-allowed;filter:none}
-
   /* 性能卡：同一个 .card，只是把大数字放进来 */
   .metric .v{font-size:30px;font-weight:650;margin:-2px 0 0;font-variant-numeric:tabular-nums;
              letter-spacing:.5px}
@@ -112,7 +95,6 @@ inline const char *kHtml = R"HTML(<!doctype html>
   .metric .bar.bad i{background:#f2555a}
   .metric .detail{font-size:12px;color:var(--muted);line-height:1.55;white-space:pre-line;
                   min-height:32px}
-
   /* 拖动排序：抓手在卡片右上角 */
   .grip{margin-left:2px;flex:none;width:15px;height:26px;display:grid;place-items:center;
         color:var(--muted);opacity:.32;cursor:grab;touch-action:none;user-select:none}
@@ -127,7 +109,6 @@ inline const char *kHtml = R"HTML(<!doctype html>
   .card.drop-before{box-shadow:-9px 0 0 -3px var(--accent,#6a8dff)}
   .card.drop-after{box-shadow:9px 0 0 -3px var(--accent,#6a8dff)}
   .grid.drop-in{outline:2px dashed rgba(255,255,255,.3);outline-offset:8px;border-radius:18px}
-
   /* 解锁 token 的模态框（照旧门户） */
   .modal{position:fixed;inset:0;display:grid;place-items:center;background:rgba(6,10,22,.62);
     backdrop-filter:blur(6px);opacity:0;pointer-events:none;transition:opacity .18s ease;z-index:50}
@@ -142,7 +123,6 @@ inline const char *kHtml = R"HTML(<!doctype html>
   .sheet input:focus{border-color:#a98bff}
   .perr{color:#ff9aa0;font-size:12px;min-height:18px;margin:8px 0 2px}
   .sheet .row{display:flex;justify-content:flex-end;gap:8px;margin-top:10px}
-
   /* 表格 */
   table{width:100%;border-collapse:collapse;font-size:12.5px}
   th,td{text-align:left;padding:9px 10px;border-bottom:1px solid var(--line)}
@@ -179,13 +159,10 @@ inline const char *kHtml = R"HTML(<!doctype html>
       <button class="pill" id="resetOrder" title="把卡片顺序恢复成默认（性能卡在前，服务按端口号）">恢复默认顺序</button>
     </div>
   </header>
-
   <h2>服务与资源 <span class="hint">按住卡片右上角的抓手可以拖动排序——性能卡也能拖到服务卡片后面，顺序存在工具箱里（换浏览器也一样）</span></h2>
   <section class="grid" id="grid"><div class="empty">加载中…</div></section>
-
   <h2>端口速查表</h2>
   <section><table id="notes"><tr><th>端口</th><th>用途</th><th>说明</th></tr></table></section>
-
   <footer>
     <span>工具箱自带的服务门户 · 只读（不启停、不改任何服务）</span>
     <span>数据每 10 秒刷新</span>
@@ -206,7 +183,6 @@ inline const char *kHtml = R"HTML(<!doctype html>
   </div>
 </div>
 <div class="toast" id="toast"></div>
-
 <script>
 const ACCENTS = ['#6a8dff','#a98bff','#7fd1ff','#ffd166','#f2836b','#8ce8c1','#ff7ab6','#5ec8ff'];
 const STAT_ACCENT = { 'stat/cpu':'#6a8dff', 'stat/mem':'#a98bff', 'stat/disk':'#ffd166' };
@@ -215,13 +191,11 @@ const ICON_PLUG = '<path d="M9 3v5M15 3v5"/><path d="M6 8h12v3a6 6 0 0 1-6 6a6 6
 const ICON_POWER = '<path d="M12 3v8"/><path d="M6.5 6.5a8 8 0 1 0 11 0"/>';
 const ICON_GAUGE = '<path d="M4 18a8 8 0 1 1 16 0"/><path d="M12 18l4.2-5"/><circle cx="12" cy="18" r="1.6"/>';
 const GRIP = '<span class="grip" title="按住拖动可挪位置，顺序存在工具箱里" aria-label="拖动排序"><svg viewBox="0 0 12 16"><circle cx="4" cy="3.2" r="1.25"/><circle cx="8" cy="3.2" r="1.25"/><circle cx="4" cy="8" r="1.25"/><circle cx="8" cy="8" r="1.25"/><circle cx="4" cy="12.8" r="1.25"/><circle cx="8" cy="12.8" r="1.25"/></svg></span>';
-
 let state = null;
 let dragging = false;
 let unlocked = {};        // 端口 → token（只在本页内存里，刷新页面就没了）
 let cfgSummary = { ipmi:'', fans:'', power:'' };   // 动作卡片上的状态（查一次更新一次）
 let pwSubmit = null;      // 密码模态框当前要执行的动作
-
 function withToken(base, tok, q){
   const sep = base.indexOf('?') >= 0 ? '&' : '?';
   return base + sep + q + '=' + encodeURIComponent(tok);
@@ -253,12 +227,10 @@ function copyText(text){
     ta.remove();
   }
 }
-
 function actionBtn(label, act, primary){
   const cls = primary ? 'btn' : 'ghost';
   return '<button class="' + cls + '" data-act="' + act + '">' + label + '</button>';
 }
-
 function specialCard(c){
   const kind = c.kind;
   if (kind === 'vm'){
@@ -342,11 +314,9 @@ function specialCard(c){
     inner +
   '</article>';
 }
-
 function cardFor(c){
   return (c.kind && c.kind !== 'port') ? specialCard(c) : serviceCard(c);
 }
-
 function serviceCard(c){
   const key = c.proto.toLowerCase() + '/' + c.port;
   const accent = accentFor(key);
@@ -355,7 +325,6 @@ function serviceCard(c){
   const tok = gated ? unlocked[c.port] : null;
   const locked = gated && !tok;
   const url = tok ? withToken(c.url, tok, g.query || 'token') : c.url;
-
   let open;
   if (locked){
     open = '<button class="btn" data-unlock="' + c.port + '">解锁 token</button>';
@@ -364,7 +333,6 @@ function serviceCard(c){
   } else {
     open = '<span class="btn disabled" title="端口表里这个不是网页服务">打开</span>';
   }
-
   let desc = c.note;
   if (gated){
     if (tok) desc = 'token（已解锁，仅本页有效）：' + tok;
@@ -391,7 +359,6 @@ function serviceCard(c){
     '</div>' +
   '</article>';
 }
-
 function metricCard(key, title, value, pct, detail, accent){
   const bar = (pct >= 0)
     ? '<div class="bar ' + pctClass(pct) + '"><i style="width:' +
@@ -408,7 +375,6 @@ function metricCard(key, title, value, pct, detail, accent){
     '<div class="row"><span class="status"><i class="dot on"></i>每 10 秒采样</span></div>' +
   '</article>';
 }
-
 function buildGrid(s){
   const m = s.metrics || {}, cpu = m.cpu || {}, mem = m.mem || {}, vols = m.vols || [];
   const top = vols[0];
@@ -430,7 +396,6 @@ function buildGrid(s){
   (s.cards || []).forEach(function(c){
     byKey[(c.kind && c.kind !== 'port') ? c.kind : (c.proto.toLowerCase() + '/' + c.port)] = c;
   });
-
   // 顺序：先按服务端记的 order 排（性能卡与服务卡混在一起），
   // 没出现在 order 里的（新开的端口、新加的手动卡）按默认序补在后面。
   const seen = {};
@@ -448,7 +413,6 @@ function buildGrid(s){
   });
   return out;
 }
-
 function render(s){
   state = s;
   document.getElementById('sub').textContent =
@@ -456,11 +420,9 @@ function render(s){
     (s.webOnly ? ' · 只看网页服务' : '');
   document.getElementById('count').textContent =
     ((s.cards || []).length) + ' 个服务 · 3 项资源';
-
   const grid = document.getElementById('grid');
   const html = buildGrid(s);
   grid.innerHTML = html.length ? html.join('') : '<div class="empty">没有可显示的端口</div>';
-
   const rows = ['<tr><th>端口</th><th>用途</th><th>说明</th></tr>'];
   (s.notes || []).forEach(function(n){
     rows.push('<tr><td class="p">' + esc(n.port) + '</td><td>' + esc(n.name) +
@@ -468,7 +430,6 @@ function render(s){
   });
   document.getElementById('notes').innerHTML = rows.join('');
 }
-
 async function saveOrder(){
   const keys = Array.from(document.querySelectorAll('#grid .card'))
     .map(function(el){ return el.getAttribute('data-key'); });
@@ -483,7 +444,6 @@ async function saveOrder(){
     toast('顺序没保存成功：' + err.message + '（页面刷新后会回到原顺序）');
   }
 }
-
 async function load(){
   if (dragging) { setTimeout(load, 1000); return; }
   try{
@@ -495,7 +455,6 @@ async function load(){
   }
   setTimeout(load, 10000);
 }
-
 document.addEventListener('click', function(e){
   const b = e.target.closest('[data-copy]');
   if (b) { copyText(b.getAttribute('data-copy')); return; }
@@ -531,7 +490,6 @@ document.addEventListener('click', function(e){
   if (e.target.id === 'pwCancel' ||
       e.target === document.getElementById('pwModal')) closePw();
 });
-
 /* ── 密码模态框：解锁 token 和破坏性动作共用 ── */
 function openPw(title, onSubmit){
   pwSubmit = onSubmit;
@@ -544,7 +502,6 @@ function openPw(title, onSubmit){
   setTimeout(function(){ document.getElementById('pwInput').focus(); }, 60);
 }
 function closePw(){ document.getElementById('pwModal').classList.remove('show'); pwSubmit = null; }
-
 document.getElementById('pwForm').addEventListener('submit', async function(e){
   e.preventDefault();
   const pw = document.getElementById('pwInput').value;
@@ -558,7 +515,6 @@ document.getElementById('pwForm').addEventListener('submit', async function(e){
     errEl.textContent = err.message || String(err);
   }
 });
-
 /* ── 动作卡片：IPMI / 关机 / 重启 ── */
 const ACTION_LABEL = {
   'ipmi:on':'开机', 'ipmi:off':'关机', 'ipmi:cycle':'重启',
@@ -620,7 +576,6 @@ document.getElementById('resetOrder').addEventListener('click', async function()
   }catch(err){ toast('恢复失败：' + err.message); }
   await load();
 });
-
 /* ── 拖动排序：Pointer Events（鼠标/触屏同一套），松手后 POST 顺序 ── */
 function clearMarks(){
   document.querySelectorAll('.drop-before,.drop-after,.drop-in').forEach(function(el){
@@ -686,18 +641,14 @@ function endDrag(commit){
 document.addEventListener('pointerup', function(){ endDrag(true); });
 document.addEventListener('pointercancel', function(){ endDrag(false); });
 window.addEventListener('blur', function(){ endDrag(false); });
-
 setInterval(function(){
   const d = new Date();
   const p = function(n){ return String(n).padStart(2,'0'); };
   document.getElementById('clock').textContent = p(d.getHours()) + ':' + p(d.getMinutes()) + ':' + p(d.getSeconds());
 }, 1000);
-
 load();
 </script>
 </body>
 </html>)HTML";
-
 } // namespace PortalWeb
-
 #endif // PORTALWEBHTML_H

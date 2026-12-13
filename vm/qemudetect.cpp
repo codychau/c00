@@ -1,8 +1,6 @@
 #include "qemudetect.h"
-
 #include "vmconfig.h"
 #include "qemuargs.h"
-
 #include <QDateTime>
 #include <QDir>
 #include <QFile>
@@ -14,29 +12,21 @@
 #include <QRegularExpression>
 #include <QStandardPaths>
 #include <QThread>
-
 #include <algorithm>
 #include <csignal>
 #include <unistd.h>
-
-// ═══════════════════════════════════════════════════════════════
-//  小工具
-// ═══════════════════════════════════════════════════════════════
-
+// 小工具。
 namespace {
-
-// 容器里跑的时候宿主的根在 /host（c00 桌面容器就是这么挂的）：
-// 路径原样不存在、加上 /host 就存在，就用 /host 那份。裸机上跑自然原样存在。
+// 容器里跑的时候宿主的根在 /host（c00 桌面容器就是这么挂的）： 路径原样不存在、加上 /host 就存在，就用 /host 那份。裸机上跑自然原样存在。
 QString mapPath(const QString &p)
 {
     if (p.isEmpty()) return p;
     if (QFileInfo::exists(p)) return p;
     const QString inHost = QStringLiteral("/host") + p;
     if (QFileInfo::exists(inHost)) return inHost;
-    return p;   // 都不存在：原样返回，让调用方的报错里能看到找的是哪
+    return p;
 }
-
-// shell 单引号转义（手写开机命令拼进 sh -c 用）
+// shell 单引号转义（手写开机命令拼进 sh -c 用）。
 QString shQuote(const QString &s)
 {
     QString out(1, QLatin1Char('\''));
@@ -46,7 +36,6 @@ QString shQuote(const QString &s)
     }
     return out + QLatin1Char('\'');
 }
-
 bool isQemuBinary(const QString &arg)
 {
     const QString base = QFileInfo(arg).fileName();
@@ -54,16 +43,14 @@ bool isQemuBinary(const QString &arg)
         || base == QLatin1String("qemu-kvm")
         || base.startsWith(QLatin1String("qemu-kvm-"));
 }
-
-// 从 "unix:/path,server,nowait" 取出 /path
+// 从 "unix:/path,server,nowait" 取出 /path。
 QString unixSockOf(const QString &val)
 {
     QString v = val;
     if (v.startsWith(QLatin1String("unix:"))) v = v.mid(5);
     return v.section(QLatin1Char(','), 0, 0);
 }
-
-// "-vnc" 的值：":11" / "0.0.0.0:11" / "0.0.0.0::5911" → 绝对端口
+// "-vnc" 的值：":11" / "0.0.0.0:11" / "0.0.0.0::5911" → 绝对端口。
 int vncPortOf(const QString &val)
 {
     const QString v = val.section(QLatin1Char(','), 0, 0);
@@ -80,8 +67,7 @@ int vncPortOf(const QString &val)
     if (!ok || disp < 0 || disp > 99) return 0;
     return 5900 + disp;
 }
-
-// 读一条 /proc/<pid>/cmdline（NUL 分隔）
+// 读一条 /proc/<pid>/cmdline（NUL 分隔）。
 QStringList readCmdline(int pid)
 {
     QFile f(QStringLiteral("/proc/%1/cmdline").arg(pid));
@@ -93,7 +79,6 @@ QStringList readCmdline(int pid)
     }
     return out;
 }
-
 int pidFromFile(const QString &path)
 {
     QFile f(mapPath(path));
@@ -102,22 +87,14 @@ int pidFromFile(const QString &path)
     const int pid = QString::fromLatin1(f.readAll().trimmed()).toInt(&ok);
     return ok && pid > 0 ? pid : 0;
 }
-
 bool procAlive(int pid)
 {
     return pid > 0 && QFileInfo::exists(QStringLiteral("/proc/%1").arg(pid));
 }
-
-// ═══════════════════════════════════════════════════════════════
-//  扫描：进程 → PortalVM
-// ═══════════════════════════════════════════════════════════════
-
-// websockify 命令行（"websockify 0.0.0.0:6090 127.0.0.1:5911 --web=…"）
-// 认出「网页端口 → VNC 端口」，给虚机一个能打开的控制台，
-// 而不是把某台机器上的 6090 写死进代码。
+// websockify 命令行（"websockify 0.0.0.0:6090 127.0.0.1:5911 --web=…"） 认出「网页端口 → VNC 端口」。
 QHash<int, int> scanNoVNCProxies()
 {
-    QHash<int, int> map;   // vncPort → webPort
+    QHash<int, int> map;
     const QStringList dirs = QDir("/proc").entryList(QDir::Dirs, QDir::NoSort);
     for (const QString &d : dirs) {
         bool ok = false;
@@ -128,7 +105,6 @@ QHash<int, int> scanNoVNCProxies()
         const QString base = QFileInfo(argv.first()).fileName();
         if (base != QLatin1String("websockify") && !base.startsWith(QLatin1String("websockify")))
             continue;
-        // 取位置参数（不带 - 的），最后两个 = 监听口 + 目标
         QStringList pos;
         for (int i = 1; i < argv.size(); ++i) {
             if (argv.at(i).startsWith(QLatin1Char('-'))) continue;
@@ -144,28 +120,22 @@ QHash<int, int> scanNoVNCProxies()
     }
     return map;
 }
-
 PortalVM parseQemuProc(int pid, const QStringList &fullArgv)
 {
     PortalVM v;
     v.source = QStringLiteral("proc");
     v.running = true;
     v.pid = pid;
-
-    // 我们启动的虚机是 "宿主ld.so --library-path … /host/…/qemu-kvm 参数…"：
-    // 从 qemu 二进制那一项往后看，参数才是虚机自己的。
     int at = -1;
     for (int i = 0; i < fullArgv.size(); ++i)
         if (isQemuBinary(fullArgv.at(i))) { at = i; break; }
     if (at < 0) return v;
     const QStringList argv = fullArgv.mid(at);
     v.argv = argv;
-
     for (int i = 1; i < argv.size(); ++i) {
         const QString &a = argv.at(i);
         const QString next = i + 1 < argv.size() ? argv.at(i + 1) : QString();
         if (a == QLatin1String("-name") && !next.isEmpty()) {
-            // 老式 "-name foo"，新式 "-name guest=foo,debug-threads=on"
             QString n = next.section(QLatin1Char(','), 0, 0);
             if (n.startsWith(QLatin1String("guest="))) n = n.mid(6);
             if (v.name.isEmpty()) v.name = n;
@@ -199,13 +169,10 @@ PortalVM parseQemuProc(int pid, const QStringList &fullArgv)
             ++i;
         }
     }
-
     if (v.name.isEmpty())
         v.name = v.diskPath.isEmpty()
                      ? QString("qemu-%1").arg(pid)
                      : QFileInfo(v.diskPath).completeBaseName();
-
-    // -m 单独扫一遍：值可能带 M/G 后缀（"512" / "2G"）
     for (int i = 1; i + 1 < argv.size(); ++i) {
         if (argv.at(i) == QLatin1String("-m")) {
             QString s = argv.at(i + 1);
@@ -216,17 +183,13 @@ PortalVM parseQemuProc(int pid, const QStringList &fullArgv)
             break;
         }
     }
-
     if (v.pid <= 0 && !v.pidfile.isEmpty()) {
         const int p = pidFromFile(v.pidfile);
         if (procAlive(p)) v.pid = p;
     }
     return v;
 }
-
-// 工具箱虚机管理（vms.toml）里的配置 → PortalVM。开机命令用 buildQemuArgs
-// 现拼，配置改了卡片跟着变；QMP socket 用固定路径（服务化那个），
-// 关机时不用依赖"这次谁启动的"。
+// 工具箱虚机管理（vms.toml）里的配置 → PortalVM。
 QVector<PortalVM> scanVmsConfig(const QString &vmsPath)
 {
     QVector<PortalVM> out;
@@ -253,15 +216,10 @@ QVector<PortalVM> scanVmsConfig(const QString &vmsPath)
     }
     return out;
 }
-
-// ═══════════════════════════════════════════════════════════════
-//  启动：二进制包装（容器里要用宿主的 ld.so 跑宿主的 qemu）
-// ═══════════════════════════════════════════════════════════════
-
+// 启动：二进制包装（容器里要用宿主的 ld.so 跑宿主的 qemu）。
 bool wrapBinary(const QString &binIn, QString *program, QStringList *prefix,
                 QString *error)
 {
-    // 宿主动态加载器（/host 在 = 应用跑在容器里）
     static const QStringList loaders = {
         QStringLiteral("/host/lib64/ld-linux-x86-64.so.2"),
         QStringLiteral("/host/lib/ld-linux-x86-64.so.2"),
@@ -272,9 +230,6 @@ bool wrapBinary(const QString &binIn, QString *program, QStringList *prefix,
             if (QFileInfo::exists(l)) return l;
         return QString();
     }();
-
-    // 宿主的 qemu（/host 开头）：文件在容器里"存在"但缺宿主的库
-    //（两边 glibc 不一样），只能拿宿主的 ld.so 加宿主的库目录跑它。
     if (binIn.startsWith(QLatin1String("/host/"))) {
         if (loader.isEmpty()) {
             *error = QString("要跑宿主上的 %1，但找不到宿主的动态加载器（ld.so）")
@@ -287,16 +242,12 @@ bool wrapBinary(const QString &binIn, QString *program, QStringList *prefix,
                               binIn};
         return true;
     }
-
-    // 本机就能跑（裸机 / 容器里装了 qemu）：绝对路径直接认，光秃秃的名字查 PATH
     const QString local = QFileInfo(binIn).isAbsolute()
                               ? binIn : QStandardPaths::findExecutable(binIn);
     if (!local.isEmpty() && QFileInfo::exists(local)) {
         *program = local;
         return true;
     }
-
-    // 本机没有这个程序，但宿主上有：用宿主那份 + 宿主 ld.so
     const QString hostBin = QStringLiteral("/host")
         + (binIn.startsWith(QLatin1Char('/')) ? binIn : QStringLiteral("/") + binIn);
     if (QFileInfo::exists(hostBin)) {
@@ -311,13 +262,10 @@ bool wrapBinary(const QString &binIn, QString *program, QStringList *prefix,
                               hostBin};
         return true;
     }
-
     *error = QString("找不到虚机程序 %1（本机和 /host 里都没有）").arg(binIn);
     return false;
 }
-
-// 参数里出现的绝对路径：原样打不开、加 /host 能打开，就换成 /host 那份
-//（虚机的盘、iso、monitor socket 都在宿主的路径上）。
+// 参数里出现的绝对路径：原样打不开、加 /host 能打开，就换成 /host 那份 （虚机的盘、iso、monitor socket 都在宿主的路径上）。
 QStringList remapArgs(const QStringList &argsIn)
 {
     if (!QFileInfo::exists(QStringLiteral("/host"))) return argsIn;
@@ -343,37 +291,28 @@ QStringList remapArgs(const QStringList &argsIn)
     }
     return out;
 }
-
-// 扫一遍 /proc 找这台虚机的进程（启动后确认真起来了 / 拿最新 socket）
+// 扫一遍 /proc 找这台虚机的进程（启动后确认真起来了 / 拿最新 socket）。
 const PortalVM *findRunning(const QVector<PortalVM> &vms, const QString &name)
 {
     for (const PortalVM &v : vms)
         if (v.running && v.name == name) return &v;
     return nullptr;
 }
-
-// 缓存：速查表、状态刷新、网页轮询都会调 scan，5 秒内的结果复用
 QVector<PortalVM> g_cache;
 qint64 g_cacheAt = 0;
 QString g_cacheKey;
-QString g_lastVmsPath;   // 开机后重扫确认时用同一条路径
-
+QString g_lastVmsPath;
 } // namespace
-
-// ═══════════════════════════════════════════════════════════════
-//  PortalVM 的文案
-// ═══════════════════════════════════════════════════════════════
-
+// PortalVM 的文案。
 QString PortalVM::consoleUrl(const QString &host) const
 {
     if (webPort > 0)
         return QString("http://%1:%2/vnc.html?autoconnect=true&resize=scale")
             .arg(host).arg(webPort);
     if (vncPort > 0)
-        return QString("%1:%2").arg(host).arg(vncPort);   // 给 VNC 客户端用的地址
+        return QString("%1:%2").arg(host).arg(vncPort);
     return QString();
 }
-
 QString PortalVM::stateText() const
 {
     if (!running) return QString("已停止");
@@ -382,14 +321,12 @@ QString PortalVM::stateText() const
     if (webPort > 0) t += QString(" · 网页控制台 %1").arg(webPort);
     return t;
 }
-
 QString PortalVM::sourceText() const
 {
     return source == QLatin1String("toolbox")
         ? QString("来自工具箱的虚机管理（按配置现拼开机命令）")
         : QString("从 qemu 进程认出来（不是工具箱建的实例）");
 }
-
 QString PortalVM::noteText() const
 {
     QStringList bits;
@@ -408,7 +345,6 @@ QString PortalVM::noteText() const
     if (!diskPath.isEmpty()) bits << diskPath;
     return bits.join(" · ");
 }
-
 QString PortalVM::startReason() const
 {
     if (!blockStart.isEmpty()) return blockStart;
@@ -417,7 +353,6 @@ QString PortalVM::startReason() const
         return QString("没有可用的开机命令（它退出前没被记录到，删掉卡片重建吧）");
     return QString();
 }
-
 QStringList QemuVm::splitArgs(const QString &line)
 {
     QStringList out;
@@ -438,23 +373,17 @@ QStringList QemuVm::splitArgs(const QString &line)
     if (has) out << cur;
     return out;
 }
-
 QString QemuVm::joinArgs(const QStringList &args)
 {
     QStringList quoted;
     for (const QString &a : args) quoted << shQuote(a);
     return quoted.join(QLatin1Char(' '));
 }
-
-// ═══════════════════════════════════════════════════════════════
-//  scan
-// ═══════════════════════════════════════════════════════════════
-
+// scan。
 void QemuVm::invalidate()
 {
     g_cacheAt = 0;
 }
-
 QVector<PortalVM> QemuVm::scan(const QString &vmsPath)
 {
     const QString key = vmsPath;
@@ -465,11 +394,8 @@ QVector<PortalVM> QemuVm::scan(const QString &vmsPath)
     g_cacheKey = key;
     g_lastVmsPath = key;
     g_cacheAt = now;
-
     QVector<PortalVM> out = scanVmsConfig(vmsPath);
     const QHash<int, int> proxies = scanNoVNCProxies();
-
-    // 进程扫出来的实例
     const QStringList dirs = QDir("/proc").entryList(QDir::Dirs, QDir::NoSort);
     QVector<PortalVM> procs;
     for (const QString &d : dirs) {
@@ -486,9 +412,6 @@ QVector<PortalVM> QemuVm::scan(const QString &vmsPath)
         if (v.webPort <= 0 && v.vncPort > 0) v.webPort = proxies.value(v.vncPort, 0);
         procs << v;
     }
-
-    // 和虚机管理的配置对得上（-name 相同，或命令行里带着同一块系统盘）：
-    // 用配置那台（信息更全、开机命令跟着配置走），把运行状态并进去。
     for (const PortalVM &p : procs) {
         bool merged = false;
         for (PortalVM &v : out) {
@@ -507,43 +430,30 @@ QVector<PortalVM> QemuVm::scan(const QString &vmsPath)
         }
         if (!merged) out << p;
     }
-
     std::sort(out.begin(), out.end(), [](const PortalVM &a, const PortalVM &b) {
-        if (a.running != b.running) return a.running;   // 在跑的排前面
+        if (a.running != b.running) return a.running;
         return a.name < b.name;
     });
     g_cache = out;
     return out;
 }
-
-// ═══════════════════════════════════════════════════════════════
-//  开机 / 关机 / 强制停止
-// ═══════════════════════════════════════════════════════════════
-
+// 开机 / 关机 / 强制停止。
 bool QemuVm::start(const PortalVM &vm, QString *error)
 {
     const QStringList argv = vm.argv;
     if (vm.running) { *error = QString("「%1」已经在运行").arg(vm.name); return false; }
     if (argv.isEmpty()) { *error = QString("「%1」没有开机命令").arg(vm.name); return false; }
     if (!vm.blockStart.isEmpty()) { *error = vm.blockStart; return false; }
-
     QString program;
     QStringList prefix;
     if (!wrapBinary(argv.first(), &program, &prefix, error)) return false;
     QStringList args = prefix + remapArgs(argv.mid(1));
-
-    // 上次被 SIGKILL 的 monitor / QMP socket 文件还留着的话，QEMU 重绑会
-    // 直接 "Address already in use" 退出（start-vm.sh 里那句 rm -f "$mon"
-    // 就是干这个）。虚机现在没在跑（前面判过），残留 socket 直接删。
-    // -pidfile 同理：残留的 pid 文件会让新实例误判"已在运行"。
     for (int i = 0; i < args.size(); ++i) {
         const QString &a = args.at(i);
         if ((a == QLatin1String("-monitor") || a == QLatin1String("-qmp"))
             && i + 1 < args.size()) {
             const QString sock = unixSockOf(args.at(i + 1));
             if (sock.isEmpty()) continue;
-            // 目录不在（容器刚起来、/run 被清过）→ 先补出来，不然 QEMU 直接
-            // "Failed to bind socket … No such file or directory"
             const QFileInfo si(sock);
             if (!si.absoluteDir().exists()) QDir().mkpath(si.absolutePath());
             if (QFileInfo::exists(sock)) QFile::remove(sock);
@@ -553,27 +463,22 @@ bool QemuVm::start(const PortalVM &vm, QString *error)
                 QFile::remove(mapPath(args.at(i + 1)));
         }
     }
-
-    // 脱离会话跑（setsid），日志落文件：工具箱退出不能带走虚机
     QString logDir = QStandardPaths::writableLocation(QStandardPaths::AppConfigLocation);
     if (logDir.isEmpty()) logDir = QDir::tempPath();
-    QDir().mkpath(logDir);   // 目录不存在时 >> 重定向会整个失败，qemu 根本没起
+    QDir().mkpath(logDir);
     QString safeName = vm.name;
     safeName.replace(QRegularExpression("[^\\w\\-]"), "_");
     const QString log = logDir + QString("/vm-%1.log").arg(safeName);
-
     QString inner;
     QStringList quoted;
     quoted << shQuote(program);
     for (const QString &a : args) quoted << shQuote(a);
     inner = quoted.join(' ') + QString(" >> %1 2>&1 < /dev/null").arg(shQuote(log));
-
     const bool haveSetsid = QFileInfo::exists(QStringLiteral("/usr/bin/setsid"))
                          || QFileInfo::exists(QStringLiteral("/bin/setsid"));
     const QString shCmd = haveSetsid
         ? QString("setsid /bin/sh -c %1").arg(shQuote(inner))
         : inner;
-
     QProcess p;
     p.setProcessChannelMode(QProcess::MergedChannels);
     p.start("/bin/sh", QStringList{"-c", shCmd});
@@ -581,18 +486,15 @@ bool QemuVm::start(const PortalVM &vm, QString *error)
         *error = QString("起不了虚机：%1").arg(p.errorString());
         return false;
     }
-    p.waitForFinished(5000);   // setsid 会立刻返回；不带 setsid 时这条不生效就算了
+    p.waitForFinished(5000);
     const QString shOut = QString::fromUtf8(p.readAll()).trimmed();
-
-    // 确认真的起来了：最多等 6 秒，每 300ms 扫一次
     for (int i = 0; i < 20; ++i) {
-        g_cacheAt = 0;   // 绕开缓存
+        g_cacheAt = 0;
         const QVector<PortalVM> after = scan(g_lastVmsPath);
         bool found = false;
         for (const PortalVM &v : after)
             if (v.running && v.name == vm.name) { found = true; break; }
         if (!found) {
-            // 名字可能不在配置里（toolbox 来源）：按命令行里的 -name 再找一次
             const QStringList dirs = QDir("/proc").entryList(QDir::Dirs, QDir::NoSort);
             for (const QString &d : dirs) {
                 const QStringList argv2 = readCmdline(d.toInt());
@@ -606,19 +508,17 @@ bool QemuVm::start(const PortalVM &vm, QString *error)
         if (found) return true;
         QThread::msleep(300);
     }
-
     QString tail;
     QFile lf(log);
     if (lf.open(QIODevice::ReadOnly)) {
         const QByteArray all = lf.readAll();
         tail = QString::fromUtf8(all.right(400)).trimmed();
     }
-    if (tail.isEmpty() && !shOut.isEmpty()) tail = shOut;   // sh 自己就报错的情况
+    if (tail.isEmpty() && !shOut.isEmpty()) tail = shOut;
     *error = QString("6 秒内没看到「%1」的进程。日志最后：%2")
                  .arg(vm.name, tail.isEmpty() ? QString("（%1 是空的）").arg(log) : tail);
     return false;
 }
-
 bool QemuVm::powerdown(const PortalVM &vm, QString *error)
 {
     if (!vm.running) { *error = QString("「%1」没在运行").arg(vm.name); return false; }
@@ -629,7 +529,6 @@ bool QemuVm::powerdown(const PortalVM &vm, QString *error)
                          "只能用「强制停止」").arg(vm.name);
         return false;
     }
-
     QLocalSocket s;
     s.connectToServer(sock, QIODevice::ReadWrite);
     if (!s.waitForConnected(2000)) {
@@ -638,16 +537,13 @@ bool QemuVm::powerdown(const PortalVM &vm, QString *error)
     }
     QByteArray greeting;
     if (s.waitForReadyRead(2000)) greeting = s.readAll();
-
     auto writeRead = [&](const QByteArray &cmd) -> QByteArray {
         s.write(cmd);
         if (!s.waitForBytesWritten(1500)) return {};
         if (s.waitForReadyRead(2000)) return s.readAll();
         return {};
     };
-
     if (greeting.contains("\"QMP\"")) {
-        // QMP 要先握手 capabilities 才能发命令
         writeRead("{\"execute\":\"qmp_capabilities\"}\n");
         const QByteArray resp = writeRead("{\"execute\":\"system_powerdown\"}\n");
         s.disconnectFromServer();
@@ -657,13 +553,11 @@ bool QemuVm::powerdown(const PortalVM &vm, QString *error)
         }
         return true;
     }
-    // HMP：直接发命令
     const QByteArray resp = writeRead("system_powerdown\n");
     s.disconnectFromServer();
     Q_UNUSED(resp);
     return true;
 }
-
 bool QemuVm::forceStop(const PortalVM &vm, QString *error)
 {
     int pid = vm.pid;
@@ -672,9 +566,8 @@ bool QemuVm::forceStop(const PortalVM &vm, QString *error)
         if (procAlive(p)) pid = p;
     }
     if (!procAlive(pid)) { *error = QString("「%1」没在运行").arg(vm.name); return false; }
-
     ::kill(pid, SIGTERM);
-    for (int i = 0; i < 17; ++i) {          // 最多 5 秒
+    for (int i = 0; i < 17; ++i) {
         if (!procAlive(pid)) break;
         QThread::msleep(300);
     }
