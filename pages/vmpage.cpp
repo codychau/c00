@@ -26,14 +26,27 @@
 #include <QLocalSocket>
 #include <QTemporaryDir>
 #include <QTextStream>
+#include <QDialog>
+#include <QShortcut>
+#include <QKeySequence>
 
 #include "logger.h"
 
 #include <unistd.h>
+#include <csignal>
 
 // 与 MainWindow 顶栏高度一致：主窗口的页面堆栈铺满整块主区，顶栏以浮层
 // 形式盖在内容上做毛玻璃，因此正文要自行让出这段顶部空间。
 static constexpr int kTopbarInset = 52;
+
+// 倒计时关机的「Ctrl+C 取消」：
+//   倒计时窗口有焦点时 → QShortcut 接 Ctrl+C；
+//   从终端启动、终端有焦点时 → Ctrl+C 是 SIGINT。装一个只置标志位的处理函数，
+//   让倒计时自己取消，而不是把整个管理器进程杀掉。
+namespace {
+volatile std::sig_atomic_t g_countdownSigint = 0;
+void onCountdownSigint(int) { g_countdownSigint = 1; }
+} // namespace
 
 // 列索引
 enum Col { ColName = 0, ColCPU, ColMem, ColDisk, ColNet, ColVNC, ColStatus, ColExtra, ColCount };
@@ -227,6 +240,10 @@ void VMPage::refreshTable()
             extras << "⊙UEFI";
         if (vm.displayNone)
             extras << "🖵none";
+        if (vm.fullscreen)
+            extras << "⛶全屏";
+        if (vm.shutdownOnExit)
+            extras << "⏻退出关机";
         if (vm.qemuRunRoot)
             extras << "🔒root";
         if (vm.ramfb)
@@ -289,6 +306,9 @@ void VMPage::refreshStatus()
     const QSet<QString> vboxRunning =
         (m_mgr.vms().isEmpty() ? QSet<QString>() : VirtualBox::runningVMs());
 
+    QSet<QString> runningNowSet;              // 本次判定为「运行中」的虚机名
+    QStringList   pendingExitShutdown;     // 刚刚退出、需要倒计时关机的虚机
+
     for (int i = 0; i < m_mgr.vms().size(); ++i) {
         const auto &vm = m_mgr.vms()[i];
         bool running = false;
@@ -319,6 +339,33 @@ void VMPage::refreshStatus()
                 m_runningProcs.remove(vm.name);
             }
         }
+
+        if (running) runningNowSet.insert(vm.name);
+
+        // 服务化虚机没有 QProcess::finished 可接，用两次轮询的差异判断「刚刚退出」。
+        // 只有正常退出（systemd Result=success）才倒计时关机；被杀/崩溃不关。
+        if (!running && vm.runAsService && vm.vmType == QLatin1String("qemu")
+            && vm.shutdownOnExit && m_knownRunning.contains(vm.name)) {
+            QProcess r;
+            r.start("systemctl", {"show", serviceUnitName(vm.name), "-p", "Result", "--value"});
+            r.waitForFinished(2000);
+            const QString result = QString::fromUtf8(r.readAllStandardOutput()).trimmed();
+            if (result == QLatin1String("success")) {
+                pendingExitShutdown << vm.name;
+            } else {
+                Logger::log("VM", QString("⏻ 虚机 %1 已退出 (服务 Result=%2)，非正常退出，跳过倒计时关机")
+                                       .arg(vm.name, result.isEmpty() ? QStringLiteral("?") : result));
+            }
+        }
+    }
+
+    m_knownRunning = runningNowSet;
+
+    // 服务化虚机的退出是轮询里发现的：延迟到事件循环下一拍再弹倒计时，
+    // 避免在定时器回调里直接进入模态循环。
+    if (!pendingExitShutdown.isEmpty()) {
+        const QString name = pendingExitShutdown.first();
+        QTimer::singleShot(0, this, [this, name]() { showExitShutdownCountdown(name); });
     }
 
     // 状态变化时更新按钮文字
@@ -634,7 +681,9 @@ bool VMPage::startVMAt(int row, bool quiet)
     updateStartButton();
 
     connect(proc, QOverload<int, QProcess::ExitStatus>::of(&QProcess::finished),
-            this, [this, proc, name = vm.name, startedAt, quiet, postHook = vm.postStopRoot](int exitCode, QProcess::ExitStatus status) {
+            this, [this, proc, name = vm.name, startedAt, quiet,
+                   shutdownOnExit = vm.shutdownOnExit,
+                   postHook = vm.postStopRoot](int exitCode, QProcess::ExitStatus status) {
         auto elapsed = QDateTime::currentSecsSinceEpoch() - startedAt;
         QString stderr = QString::fromUtf8(proc->readAll()).trimmed();
 
@@ -686,6 +735,11 @@ bool VMPage::startVMAt(int row, bool quiet)
                 else
                     Logger::log("VM", QString("⚠️ %1 退出后 root 脚本失败: %2").arg(name, hookErr.left(500)));
             });
+        }
+
+        // 虚机正常退出后倒计时关机 (可选)。崩溃/强制结束不触发。
+        if (shutdownOnExit && status == QProcess::NormalExit && elapsed >= 5) {
+            QTimer::singleShot(0, this, [this, name]() { showExitShutdownCountdown(name); });
         }
 
         m_runningProcs.remove(name);
@@ -1047,6 +1101,103 @@ void VMPage::sendQemuPowerdown(const QString &vmName, const QString &sockPath)
 
     socket->disconnectFromServer();
     socket->deleteLater();
+}
+
+// ── 虚机退出后倒计时关机 ──
+
+void VMPage::showExitShutdownCountdown(const QString &vmName)
+{
+    if (m_shutdownCountdownActive) return;   // 同一时间只弹一个倒计时
+    m_shutdownCountdownActive = true;
+
+    constexpr int kSeconds = 10;
+    Logger::log("VM", QString("⏻ 虚机 %1 已退出，%2 秒后关机主机（点取消 / 按 Ctrl+C 可留下）")
+                           .arg(vmName).arg(kSeconds));
+
+    // 不要父窗口：父窗口停在主区某个工作区时，子对话框会跟着开在那个工作区，
+    // 而用户可能正在另一个工作区看全屏虚机 —— 会看不到倒计时、10 秒后被突然关机。
+    // 顶层窗口由合成器放到当前工作区，再配置顶 + 抢焦点，确保看得见。
+    QDialog dlg;
+    dlg.setModal(true);
+    dlg.setWindowTitle("虚机已退出");
+    dlg.setWindowFlag(Qt::WindowStaysOnTopHint, true);
+    dlg.setMinimumWidth(360);
+
+    auto *lay = new QVBoxLayout(&dlg);
+    auto *title = new QLabel(QString("虚机「%1」已退出").arg(vmName), &dlg);
+    title->setStyleSheet("font-size: 14px; font-weight: bold;");
+    auto *count = new QLabel(QString::number(kSeconds), &dlg);
+    count->setAlignment(Qt::AlignCenter);
+    count->setStyleSheet("font-size: 44px; font-weight: bold; color: #dc2626;");
+    auto *hint = new QLabel(&dlg);
+    hint->setWordWrap(true);
+    auto *row = new QHBoxLayout();
+    auto *cancelBtn = new QPushButton("取消 (Ctrl+C)", &dlg);
+    auto *nowBtn = new QPushButton("立即关机", &dlg);
+    row->addWidget(cancelBtn);
+    row->addWidget(nowBtn);
+    row->addStretch();
+    lay->addWidget(title);
+    lay->addWidget(count);
+    lay->addWidget(hint);
+    lay->addLayout(row);
+
+    const auto setHint = [hint](int sec) {
+        hint->setText(QString("将在 %1 秒后关闭主机。\n点「取消」或按 Ctrl+C 留在 Linux 桌面；"
+                              "点「立即关机」马上关。").arg(sec));
+    };
+    setHint(kSeconds);
+
+    // 倒计时窗口有焦点时，Ctrl+C 也当取消（终端里 Ctrl+C 走下面的 SIGINT 通道）
+    auto *sc = new QShortcut(QKeySequence("Ctrl+C"), &dlg);
+    sc->setContext(Qt::ApplicationShortcut);
+    connect(sc, &QShortcut::activated, &dlg, &QDialog::reject);
+
+    int remaining = kSeconds;
+    QTimer tick;
+    tick.setInterval(1000);
+    connect(&tick, &QTimer::timeout, &dlg, [&]() {
+        --remaining;
+        if (remaining <= 0) { tick.stop(); dlg.accept(); return; }
+        count->setText(QString::number(remaining));
+        setHint(remaining);
+    });
+
+    // 从终端启动时 Ctrl+C 是 SIGINT：转成标志位，让倒计时取消而不是杀进程
+    g_countdownSigint = 0;
+    auto oldSigintHandler = std::signal(SIGINT, onCountdownSigint);
+    QTimer sigPoll;
+    sigPoll.setInterval(100);
+    connect(&sigPoll, &QTimer::timeout, &dlg, [&]() {
+        if (g_countdownSigint) { g_countdownSigint = 0; dlg.reject(); }
+    });
+
+    connect(cancelBtn, &QPushButton::clicked, &dlg, &QDialog::reject);
+    connect(nowBtn, &QPushButton::clicked, &dlg, &QDialog::accept);
+
+    tick.start();
+    sigPoll.start();
+    dlg.raise();
+    dlg.activateWindow();
+    const int rc = dlg.exec();
+
+    std::signal(SIGINT, oldSigintHandler);
+    tick.stop();
+    sigPoll.stop();
+    m_shutdownCountdownActive = false;
+
+    if (rc != QDialog::Accepted) {
+        Logger::log("VM", "⏹️ 已取消倒计时关机，留在 Linux 桌面");
+        return;
+    }
+
+    Logger::log("VM", "🔌 倒计时结束，正在关机主机…");
+    QString out, err;
+    if (!AdminHelper::runAsRootScript("shutdown -h now", this, &out, &err)) {
+        Logger::log("VM", QString("❌ 关机失败: %1").arg(err.left(400)));
+        QMessageBox::warning(this, "关机失败",
+            QString("倒计时结束，但关机命令执行失败：\n%1").arg(err.left(500)));
+    }
 }
 
 // ── 自动启动 ──

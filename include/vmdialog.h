@@ -88,6 +88,8 @@ private:
 
     // 显示 (无显示, 与 VNC 互斥)
     QCheckBox      *m_displayNoneCb;
+    QCheckBox      *m_fullscreenCb;      // 本地 GTK 窗口全屏 (无菜单栏)
+    QCheckBox      *m_shutdownOnExitCb;  // 虚机退出后倒数 10 秒关机主机
     QCheckBox      *m_runRootCb;         // 以 root 运行 QEMU (sudo)
 
     // 音频 (QEMU audiodev)

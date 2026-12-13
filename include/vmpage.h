@@ -7,6 +7,7 @@
 #include <QPushButton>
 #include <QTimer>
 #include <QMap>
+#include <QSet>
 #include <QProcess>
 
 #include "vmconfig.h"
@@ -53,6 +54,8 @@ private:
     QString qmpSocketPath(const QString &vmName) const;
     bool checkPermissionError(const QString &stderr);
     void configureQemuSudoers(const QString &vmName);
+    // 虚机退出后倒数 10 秒关机主机（倒数期间点取消或按 Ctrl+C 即可留下）
+    void showExitShutdownCountdown(const QString &vmName);
 
     VMConfigManager m_mgr;
     QTableWidget   *m_table;
@@ -68,6 +71,11 @@ private:
 
     // 跟踪运行的虚机进程，用于停止操作
     QMap<QString, QProcess*> m_runningProcs;
+
+    // 上一次状态轮询时「运行中」的虚机名：服务化虚机没有 QProcess 可接
+    // finished 信号，只能靠它两次轮询的差异发现「刚刚退出」。
+    QSet<QString> m_knownRunning;
+    bool m_shutdownCountdownActive = false;   // 同一时间只允许一个倒计时窗口
 };
 
 #endif // VMPAGE_H

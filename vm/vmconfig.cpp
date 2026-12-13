@@ -124,6 +124,7 @@ bool VMConfigManager::load()
             if (auto *v = vmTbl->get("pci_multifunction")) vm.vfioMultifunction = v->value_or(false);
             if (auto *v = vmTbl->get("pci_hole64"))        vm.pciHole64 = QString::fromStdString(v->value_or(""));
             if (auto *v = vmTbl->get("display_none"))      vm.displayNone = v->value_or(false);
+            if (auto *v = vmTbl->get("fullscreen"))        vm.fullscreen  = v->value_or(false);
             if (auto *v = vmTbl->get("audio_backend")) {
                 QString ab = QString::fromStdString(v->value_or("none")).toLower();
                 vm.audioBackend = (ab == "pa" || ab == "pipewire" || ab == "alsa"
@@ -214,6 +215,7 @@ bool VMConfigManager::load()
 
             // 随管理器启动
             if (auto *v = vmTbl->get("auto_start")) vm.autoStart = v->value_or(false);
+            if (auto *v = vmTbl->get("shutdown_on_exit")) vm.shutdownOnExit = v->value_or(false);
             if (auto *v = vmTbl->get("wait_mount")) vm.waitMount = v->value_or(false);
 
             // 硬件直通
@@ -281,6 +283,7 @@ bool VMConfigManager::save() const
         tbl.emplace("pci_multifunction", vm.vfioMultifunction);
         tbl.emplace("pci_hole64", vm.pciHole64.toStdString());
         tbl.emplace("display_none", vm.displayNone);
+        tbl.emplace("fullscreen",   vm.fullscreen);
         tbl.emplace("audio_backend", vm.audioBackend.toStdString());
         tbl.emplace("audio_model",   vm.audioModel.toStdString());
         tbl.emplace("usb_xhci",      vm.usbXhci);
@@ -307,6 +310,7 @@ bool VMConfigManager::save() const
 
         // 随管理器启动
         tbl.emplace("auto_start", vm.autoStart);
+        tbl.emplace("shutdown_on_exit", vm.shutdownOnExit);
         tbl.emplace("wait_mount", vm.waitMount);
 
         // 磁盘列表 (系统盘 + 数据盘)

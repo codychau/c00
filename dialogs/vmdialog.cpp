@@ -533,6 +533,8 @@ void VMDialog::updateVmTypeUI()
     syncGroup(m_usbGroup,    !vbox);
     syncGroup(m_rootHookGroup, !vbox);
     m_displayNoneCb->setVisible(!vbox);
+    m_fullscreenCb->setVisible(!vbox);
+    m_shutdownOnExitCb->setVisible(!vbox);
     m_runRootCb->setVisible(!vbox);
     m_runAsServiceCb->setVisible(!vbox);
     m_serviceUnitLabel->setVisible(!vbox);
@@ -1097,6 +1099,26 @@ VMDialog::VMDialog(QWidget *parent)
         "与 VNC 互斥 —— 勾选后 VNC 置为「禁用」; VNC 编号 ≥ 0 时本项不可勾选.\n"
         "虚机画面改由直通显卡输出到物理显示器 (需要下方 Root 钩子先把显卡交给虚机).");
     advForm->addRow("", m_displayNoneCb);
+
+    // 全屏运行 (本地 GTK 窗口, 无菜单栏)
+    m_fullscreenCb = new QCheckBox("以全屏模式运行 (无菜单栏)");
+    m_fullscreenCb->setToolTip(
+        "勾选后，无论手动点击启动、随管理器自动启动，还是以 systemd 服务启动，\n"
+        "QEMU 都会以 -display gtk,full-screen=on 全屏运行，GTK 菜单栏隐藏。\n"
+        "窗口内按 Ctrl+Alt+F 可临时切回带菜单的窗口模式。\n"
+        "仅对本地 GTK 窗口生效：勾选「无显示」时不可用；VNC 编号 ≥ 0 时以 VNC 为准。");
+    advForm->addRow("", m_fullscreenCb);
+
+    // 虚机退出后倒数关机
+    m_shutdownOnExitCb = new QCheckBox("当虚机退出时倒数 10 秒关机（倒数期间按 Ctrl+C 取消）");
+    m_shutdownOnExitCb->setToolTip(
+        "勾选后，本程序启动的这台虚机一旦退出（Windows 里关机/重启、管理器里正常关机），\n"
+        "会弹出 10 秒倒计时，倒计时结束就关机主机。\n"
+        "倒计时期间：点「取消」或按 Ctrl+C 可以留下，点「立即关机」立刻关。\n"
+        "以服务文件执行的虚机由状态轮询发现退出（最多延迟约 5 秒）；\n"
+        "强制停止 / 异常崩溃不触发倒计时关机。");
+    advForm->addRow("", m_shutdownOnExitCb);
+
     m_runRootCb = new QCheckBox("以 root 运行 QEMU (sudo)");
     m_runRootCb->setToolTip(
         "PCI 直通 (/dev/vfio/*) 与 evdev 透传 (/dev/input/*) 都需要 root.\n"
@@ -1365,6 +1387,8 @@ VMDialog::VMDialog(QWidget *parent)
         } else {
             m_vncSpin->setEnabled(true);
         }
+        // 全屏只对本地 GTK 窗口有意义: 无显示时不适用
+        m_fullscreenCb->setEnabled(!on && m_vncSpin->value() < 0);
     });
     connect(m_vncSpin, QOverload<int>::of(&QSpinBox::valueChanged), this, [this](int v) {
         if (v >= 0 && m_displayNoneCb->isChecked()) {
@@ -1372,6 +1396,8 @@ VMDialog::VMDialog(QWidget *parent)
             m_displayNoneCb->setChecked(false);
             m_vncSpin->setEnabled(true);
         }
+        // VNC 启用时 QEMU 不建本地窗口, 全屏选项无意义
+        m_fullscreenCb->setEnabled(v < 0 && !m_displayNoneCb->isChecked());
     });
 
     // ── USB 直通: 添加 / 移除 / 扫描 ──
@@ -1629,6 +1655,8 @@ void VMDialog::setVMConfig(const VMConfig &vm)
         m_vncSpin->setEnabled(!(vm.displayNone && vm.vnc < 0));
         QSignalBlocker bd(m_displayNoneCb);
         m_displayNoneCb->setChecked(vm.displayNone);
+        m_fullscreenCb->setChecked(vm.fullscreen);
+        m_fullscreenCb->setEnabled(!vm.displayNone && vm.vnc < 0);
     m_runRootCb->setChecked(vm.qemuRunRoot);
     m_runAsServiceCb->setChecked(vm.runAsService);
     }
@@ -1672,6 +1700,7 @@ void VMDialog::setVMConfig(const VMConfig &vm)
 
     // 自动启动
     m_autoStartCb->setChecked(vm.autoStart);
+    m_shutdownOnExitCb->setChecked(vm.shutdownOnExit);
     m_waitMountCb->setChecked(vm.waitMount);
 
     // 硬件直通
@@ -1758,6 +1787,7 @@ VMConfig VMDialog::vmConfig() const
     const QString h64 = m_hole64Combo->currentText().trimmed();
     vm.pciHole64 = (h64 == "留空 (不设)") ? QString() : h64;
     vm.displayNone = m_displayNoneCb->isChecked();
+    vm.fullscreen  = m_fullscreenCb->isChecked();
     vm.qemuRunRoot = m_runRootCb->isChecked();
     vm.runAsService = m_runAsServiceCb->isChecked();
     vm.audioBackend = m_audioBackendCombo->currentData().toString();
@@ -1774,6 +1804,7 @@ VMConfig VMDialog::vmConfig() const
     vm.preStartRoot  = m_preRootEdit->toPlainText().trimmed();
     vm.postStopRoot  = m_postRootEdit->toPlainText().trimmed();
     vm.autoStart  = m_autoStartCb->isChecked();
+    vm.shutdownOnExit = m_shutdownOnExitCb->isChecked();
     vm.waitMount  = m_waitMountCb->isChecked();
 
     // 端口转发

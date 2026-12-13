@@ -97,6 +97,9 @@ struct VMConfig {
     // ── 显示 (QEMU) ──
     // 无虚拟显卡的纯直通 VM 需要 -display none; 与 VNC 互斥 (vnc >= 0 时不输出).
     bool    displayNone = false;
+    // 本地 GTK 窗口全屏 (无菜单栏): 生成 -display gtk,full-screen=on.
+    // 手动启动、随管理器自动启动、systemd 服务化三种方式都走同一个参数生成函数.
+    bool    fullscreen  = false;
 
     // ── 音频 (QEMU audiodev) ──
     QString audioBackend = "none";   // none, pa, pipewire, alsa, oss, sndio
@@ -125,6 +128,9 @@ struct VMConfig {
 
     // 自动随管理器启动
     bool autoStart = false;
+
+    // 虚机退出后倒数 10 秒关机主机（倒数期间可取消）
+    bool shutdownOnExit = false;
 
     // 尝试主动等待所有挂载点成功再启动
     bool waitMount = false;

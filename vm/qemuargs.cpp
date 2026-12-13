@@ -66,7 +66,11 @@ QStringList buildQemuArgs(const VMConfig &vm, const QString &sockPath)
     for (const auto &dd : vm.disks) {
         if (dd.path.isEmpty()) continue;
         QString if_ = dd.iface;
-        if (if_ != "sata" && if_ != "ide") if_ = "virtio";
+        // -drive 的 if= 只认 virtio/ide/scsi/...，没有 sata：QEMU 会直接报
+        // "unsupported bus type 'sata'"。q35 的 ide 总线就是 ich9-ahci 的 SATA
+        // 端口，所以 SATA 盘落到 if=ide，Windows 里看到的仍是 SATA 控制器。
+        if (if_ == "sata") if_ = "ide";
+        if (if_ != "ide" && if_ != "virtio") if_ = "virtio";
         args << "-drive" << QString("id=drive%1,file=%2,format=%3,if=%4,index=%5,cache=%6,aio=%7")
             .arg(diskIdx).arg(dd.path, dd.format).arg(if_).arg(diskIdx).arg(dd.cache, dd.aio);
         ++diskIdx;
@@ -97,6 +101,10 @@ QStringList buildQemuArgs(const VMConfig &vm, const QString &sockPath)
     } else if (vm.vnc >= 0) {
         // vnc 存的是显示编号 (0~99)，直接传给 QEMU
         args << "-vnc" << QString(":%1").arg(vm.vnc);
+    } else if (vm.fullscreen) {
+        // 本地 GTK 窗口全屏: full-screen=on 会隐藏 GTK 菜单栏.
+        // 手动启动 / 随管理器自动启动 / systemd 服务化都走这个函数, 一处生效三处.
+        args << "-display" << "gtk,full-screen=on";
     }
 
     // PCI 直通 (列表顺序 = 命令行顺序 = function 递增顺序)
@@ -140,7 +148,8 @@ QStringList buildQemuArgs(const VMConfig &vm, const QString &sockPath)
         for (const auto &vp : vm.usbHostVendors) {
             const QString frag = usbHostArg(vp);
             if (frag.isEmpty()) continue;
-            args << "-device" << QString("%1,bus=xh0.0").arg(frag);
+            // 驱动名 usb-host 必须有, 少了会被 QEMU 报 "Parameter 'driver' is missing"
+            args << "-device" << QString("usb-host,%1,bus=xh0.0").arg(frag);
         }
     }
     // evdev 透传是 PCI 设备, 不挂 xhci 总线
