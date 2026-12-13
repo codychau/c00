@@ -1,6 +1,7 @@
 #include "vmdialog.h"
 #include "pcidialog.h"
 #include "qemuargs.h"
+#include "displaydetect.h"
 #include <QFormLayout>
 #include <QVBoxLayout>
 #include <QHBoxLayout>
@@ -458,6 +459,13 @@ void VMDialog::updateVmTypeUI()
     if (m_vboxNicTypeCombo && m_vboxBridgeEdit)
         m_vboxBridgeEdit->setVisible(vbox
             && m_vboxNicTypeCombo->currentData().toString() == "bridged");
+    updateVgaResRow();
+}
+// xres/yres 输入行只在 VGA 走 -device 时显示。
+void VMDialog::updateVgaResRow()
+{
+    const bool vbox = (m_vmTypeCombo->currentData() == "virtualbox");
+    m_vgaResRow->setVisible(!vbox && vgaIsDeviceType(m_vgaCombo->currentData().toString()));
 }
 // 初始尺寸：宽度最多 1240（再宽只是把输入框拉长），高度按「刚好一屏放下全部 内容」开 —— 三列自然高度 + 按钮行 + 边距。
 void VMDialog::fitToScreen()
@@ -882,6 +890,43 @@ VMDialog::VMDialog(QWidget *parent)
         "以 -gl 结尾的类型走 -device，并自动追加 -display gtk,gl=on。\n"
         "需要 QEMU 编译时开启 OpenGL；未开启时 QEMU 报 \"does not have OpenGL support\"。");
     advForm->addRow("VGA 类型:", m_vgaCombo);
+    QString resSrc;
+    m_desktopRes = detectDesktopResolution(&resSrc);
+    m_vgaXresSpin = new QSpinBox();
+    m_vgaXresSpin->setRange(0, 8192);
+    m_vgaXresSpin->setSpecialValueText("自动");
+    m_vgaXresSpin->setValue(m_desktopRes.isValid() ? m_desktopRes.width() : 1920);
+    m_vgaYresSpin = new QSpinBox();
+    m_vgaYresSpin->setRange(0, 8192);
+    m_vgaYresSpin->setSpecialValueText("自动");
+    m_vgaYresSpin->setValue(m_desktopRes.isValid() ? m_desktopRes.height() : 1080);
+    m_resDetectBtn = new QPushButton("取桌面分辨率");
+    m_resHintLabel = new QLabel(m_desktopRes.isValid()
+        ? QString("桌面: %1×%2 (%3)").arg(m_desktopRes.width()).arg(m_desktopRes.height()).arg(resSrc)
+        : QString("未检测到桌面分辨率，手动输入 (默认 1920×1080)"));
+    m_resHintLabel->setStyleSheet("color:#666;font-size:12px");
+    m_vgaResRow = new QWidget();
+    auto *resLay = new QHBoxLayout(m_vgaResRow);
+    resLay->addWidget(m_vgaXresSpin);
+    resLay->addWidget(new QLabel("×"));
+    resLay->addWidget(m_vgaYresSpin);
+    resLay->addWidget(m_resDetectBtn);
+    resLay->addWidget(m_resHintLabel);
+    resLay->addStretch();
+    advForm->addRow("显卡分辨率 xres×yres:", m_vgaResRow);
+    connect(m_resDetectBtn, &QPushButton::clicked, this, [this]() {
+        QString src;
+        m_desktopRes = detectDesktopResolution(&src);
+        if (m_desktopRes.isValid()) {
+            m_vgaXresSpin->setValue(m_desktopRes.width());
+            m_vgaYresSpin->setValue(m_desktopRes.height());
+            m_resHintLabel->setText(QString("桌面: %1×%2 (%3)")
+                                    .arg(m_desktopRes.width()).arg(m_desktopRes.height()).arg(src));
+        } else {
+            m_resHintLabel->setText("检测不到桌面分辨率，请手动输入");
+        }
+    });
+    connect(m_vgaCombo, &QComboBox::currentTextChanged, this, [this]() { updateVgaResRow(); });
     m_venusCb = new QCheckBox("Venus 显卡扩展 (venus=on)");
     m_venusCb->setToolTip(
         "VGA 类型是 -device 形式 (如 virtio-vga-gl / virtio-gpu) 时，venus=on 直接追加在该设备上。\n"
@@ -1431,6 +1476,10 @@ void VMDialog::setVMConfig(const VMConfig &vm)
     int vIdx = m_vgaCombo->findData(vm.vga);
     if (vIdx >= 0) m_vgaCombo->setCurrentIndex(vIdx);
     m_venusCb->setChecked(vm.venus);
+    m_vgaXresSpin->setValue(vm.vgaXres > 0 ? vm.vgaXres
+                                           : (m_desktopRes.isValid() ? m_desktopRes.width() : 1920));
+    m_vgaYresSpin->setValue(vm.vgaYres > 0 ? vm.vgaYres
+                                           : (m_desktopRes.isValid() ? m_desktopRes.height() : 1080));
     int nIdx = m_netCombo->findData(vm.net);
     if (nIdx >= 0) m_netCombo->setCurrentIndex(nIdx);
     m_nicCombo->setCurrentText(vm.nicModel);
@@ -1462,6 +1511,8 @@ VMConfig VMDialog::vmConfig() const
     vm.kvm        = m_kvmCb->isChecked();
     vm.vga        = m_vgaCombo->currentData().toString();
     vm.venus      = m_venusCb->isChecked();
+    vm.vgaXres    = vgaIsDeviceType(vm.vga) ? m_vgaXresSpin->value() : 0;
+    vm.vgaYres    = vgaIsDeviceType(vm.vga) ? m_vgaYresSpin->value() : 0;
     vm.net        = m_netCombo->currentData().toString();
     vm.nicModel   = m_nicCombo->currentText();
     vm.ramfb      = m_ramfbCb->isChecked();

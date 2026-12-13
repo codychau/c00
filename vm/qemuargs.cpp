@@ -1,5 +1,12 @@
 #include "qemuargs.h"
 #include <QRegularExpression>
+#include "displaydetect.h"
+// VGA 类型是否走 -device: QEMU 的 -vga 只接受 none/std/virtio/cirrus/qxl。
+bool vgaIsDeviceType(const QString &vga)
+{
+    static const QStringList aliases = {"none", "std", "virtio", "cirrus", "qxl"};
+    return !vga.isEmpty() && !aliases.contains(vga);
+}
 // BDF / vid:pid 归一。
 QString normalizeBDF(const QString &bdf)
 {
@@ -67,10 +74,18 @@ QStringList buildQemuArgs(const VMConfig &vm, const QString &sockPath)
         args << "-netdev" << "tap,id=net0";
         args << "-device" << QString("%1,netdev=net0").arg(vm.nicModel);
     }
-    static const QStringList vgaAliases = {"none", "std", "virtio", "cirrus", "qxl"};
-    const bool vgaIsDevice = !vm.vga.isEmpty() && !vgaAliases.contains(vm.vga);
+    const bool vgaIsDevice = vgaIsDeviceType(vm.vga);
     if (vgaIsDevice) {
-        args << "-device" << QString("%1%2").arg(vm.vga).arg(vm.venus ? ",venus=on" : QString());
+        int xres = vm.vgaXres, yres = vm.vgaYres;
+        if (xres <= 0 || yres <= 0) {
+            const QSize d = detectDesktopResolution();
+            if (xres <= 0) xres = d.width();
+            if (yres <= 0) yres = d.height();
+        }
+        QString dev = vm.vga;
+        if (vm.venus) dev += ",venus=on";
+        if (xres > 0 && yres > 0) dev += QString(",xres=%1,yres=%2").arg(xres).arg(yres);
+        args << "-device" << dev;
     } else {
         if (!vm.vga.isEmpty()) args << "-vga" << vm.vga;
         if (vm.venus) args << "-device" << "virtio-gpu,venus=on";

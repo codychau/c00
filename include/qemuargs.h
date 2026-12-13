@@ -7,6 +7,8 @@
 QStringList buildQemuArgs(const VMConfig &vm, const QString &sockPath);
 // 归一 PCI BDF: 缺域时补 0000: 前缀; 非法返回空串。
 QString normalizeBDF(const QString &bdf);
+// VGA 类型是否走 -device (非 -vga 别名)。
+bool vgaIsDeviceType(const QString &vga);
 // "vid:pid" (如 046d:c53f) → "vendorid=0x046d,productid=0xc53f"; 非法返回空串。
 QString usbHostArg(const QString &vidpid);
 // ── systemd 服务化执行 (虚机作为系统服务跑, 不依赖桌面会话) ── 单元名: vm-<slug>.service (systemd 只接受。

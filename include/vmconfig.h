@@ -33,6 +33,8 @@ struct VMConfig {
     bool    kvm       = true;
     QString vga       = "virtio";
     bool    venus     = false;
+    int     vgaXres   = 0;
+    int     vgaYres   = 0;
     QString graphicsController = "vmsvga";
     QString net       = "user";
     QString nicModel  = "virtio-net-pci";

@@ -64,6 +64,8 @@ set(APP_SOURCES
     include/vmdialog.h
     vm/qemuargs.cpp
     include/qemuargs.h
+    vm/displaydetect.cpp
+    include/displaydetect.h
     vm/virtualbox.cpp
     include/virtualbox.h
     dialogs/pcidialog.cpp

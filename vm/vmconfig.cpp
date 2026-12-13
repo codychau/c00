@@ -60,6 +60,8 @@ bool VMConfigManager::load()
             if (auto *v = vmTbl->get("kvm"))        vm.kvm      = v->value_or(true);
             if (auto *v = vmTbl->get("vga"))        vm.vga      = QString::fromStdString(v->value_or("virtio"));
             if (auto *v = vmTbl->get("venus"))      vm.venus    = v->value_or(false);
+            if (auto *v = vmTbl->get("vga_xres"))   vm.vgaXres  = v->value_or(0);
+            if (auto *v = vmTbl->get("vga_yres"))   vm.vgaYres  = v->value_or(0);
             if (auto *v = vmTbl->get("nic_model"))  vm.nicModel = QString::fromStdString(v->value_or("virtio-net-pci"));
             if (auto *v = vmTbl->get("graphics_controller")) {
                 QString gc = QString::fromStdString(v->value_or("vmsvga")).toLower();
@@ -215,6 +217,8 @@ bool VMConfigManager::save() const
         tbl.emplace("kvm",        vm.kvm);
         tbl.emplace("vga",        vm.vga.toStdString());
         tbl.emplace("venus",      vm.venus);
+        tbl.emplace("vga_xres",   vm.vgaXres);
+        tbl.emplace("vga_yres",   vm.vgaYres);
         tbl.emplace("nic_model",  vm.nicModel.toStdString());
         tbl.emplace("graphics_controller", vm.graphicsController.toStdString());
         tbl.emplace("vm_type",        vm.vmType.toStdString());

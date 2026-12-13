@@ -25,6 +25,7 @@ public:
 protected:
     void showEvent(QShowEvent *event) override;
 private:
+    void updateVgaResRow();
     QLineEdit      *m_nameEdit;
     QSpinBox       *m_cpuSpin;
     QSpinBox       *m_memSpin;
@@ -36,6 +37,12 @@ private:
     QCheckBox      *m_kvmCb;
     QComboBox      *m_vgaCombo;
     QCheckBox      *m_venusCb;
+    QWidget        *m_vgaResRow;
+    QSpinBox       *m_vgaXresSpin;
+    QSpinBox       *m_vgaYresSpin;
+    QPushButton    *m_resDetectBtn;
+    QLabel         *m_resHintLabel;
+    QSize          m_desktopRes;
     QComboBox      *m_netCombo;
     QComboBox      *m_nicCombo;
     QSpinBox       *m_vncSpin;
