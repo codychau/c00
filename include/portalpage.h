@@ -55,7 +55,7 @@ private:
     int hiddenCardCount() const;
     // 端口速查表右键：按这一行直接建卡片（一行多个端口时列出/全部创建）。
     void portTableMenu(const QPoint &pos);
-    bool createCardFromNote(quint16 port, const QString &name,
+    bool createCardFromNote(quint16 port, Ports::Proto proto, const QString &name,
                             const QString &note, bool quiet = false);
     // 输当前用户密码 → 换 token（只存在内存里，关掉程序就没了）。
     void unlockToken(quint16 port);

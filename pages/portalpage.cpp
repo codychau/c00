@@ -226,8 +226,9 @@ PortalPage::PortalPage(const QString &configPath, QWidget *parent)
                                       &m_diskVal, &m_diskDetail, &m_diskBar));
     v->addLayout(metrics);
     v->addWidget(sectionTitle("服务入口"));
-    auto *hint2 = new QLabel("扫描的是本机正在监听的端口；名字与用途来自门户那份端口表，"
-                             "表里没有的用进程名。卡片可以改名、隐藏、删除（真在监听的端口"
+    auto *hint2 = new QLabel("扫描的是本机正在监听的端口；名字与用途按进程识别规则现认"
+                             "（sshd / smbd / jellyfin / websockify 这些进程名与命令行），"
+                             "认不出的用进程名。卡片可以改名、隐藏、删除（真在监听的端口"
                              "删除 = 不显示，不会停服务），也可以加手动项（「新增卡片」）。");
     hint2->setProperty("role", "mute");
     hint2->setWordWrap(true);
@@ -242,6 +243,11 @@ PortalPage::PortalPage(const QString &configPath, QWidget *parent)
     m_cardHost = new QWidget();
     v->addWidget(m_cardHost);
     v->addWidget(sectionTitle("端口速查表"));
+    auto *hint3 = new QLabel("表里只有本机真在监听的端口：每一行的名字与用途都是按进程认出来的。"
+                             "服务没在跑的条目不进表（要留着建卡片请用「新增卡片」）。");
+    hint3->setProperty("role", "mute");
+    hint3->setWordWrap(true);
+    v->addWidget(hint3);
     m_table = new QTableWidget(0, 3);
     m_table->setHorizontalHeaderLabels({"端口", "用途", "说明"});
     m_table->horizontalHeader()->setStretchLastSection(true);
@@ -316,31 +322,16 @@ void PortalPage::refreshPortTable()
     }
     m_table->verticalHeader()->setDefaultSectionSize(24);
 }
-// 「6080 / 6081」「33901-33903」这种端口标签 → 具体的端口列表。
-static QVector<quint16> portsInLabel(const QString &label)
-{
-    QVector<quint16> out;
-    static const QRegularExpression re(QStringLiteral("(\\d{1,5})(?:\\s*[-~]\\s*(\\d{1,5}))?"));
-    QRegularExpressionMatchIterator it = re.globalMatch(label);
-    while (it.hasNext()) {
-        const QRegularExpressionMatch m = it.next();
-        int a = m.captured(1).toInt();
-        int b = m.captured(2).isEmpty() ? a : m.captured(2).toInt();
-        if (b < a) std::swap(a, b);
-        if (b - a > 64) b = a;
-        for (int p = qMax(a, 1); p <= b && p <= 65535; ++p) out << quint16(p);
-    }
-    return out;
-}
-// 按速查表的一行建卡片：名字与说明都用表里的，manual=true 保证服务没在跑 的时候卡片也还在（表里有些端口本来就是「备用 / 临时」的）。
-bool PortalPage::createCardFromNote(quint16 port, const QString &name,
-                                    const QString &note, bool quiet)
+// 按速查表的一行建卡片：名字与说明用表里的，manual=true 让卡片在端口停掉后也留着。
+bool PortalPage::createCardFromNote(quint16 port, Ports::Proto proto,
+                                    const QString &name, const QString &note,
+                                    bool quiet)
 {
     if (port == 0) return false;
     PortalCardEdit e;
     e.kind = QStringLiteral("port");
     e.port = port;
-    e.proto = Ports::Proto::Tcp;
+    e.proto = proto;
     e.manual = true;
     e.name = name;
     e.note = note;
@@ -352,7 +343,8 @@ bool PortalPage::createCardFromNote(quint16 port, const QString &name,
     }
     if (quiet) return true;
     refreshAll();
-    setStatus(QString("已从速查表创建卡片：%1（%2/TCP）").arg(name).arg(port));
+    setStatus(QString("已从速查表创建卡片：%1（%2/%3）")
+                  .arg(name).arg(port).arg(Ports::protoLabel(proto)));
     return true;
 }
 // 速查表右键菜单：一行一个端口就直接建，一行多个端口就列出来（可单选也可全部）。
@@ -369,11 +361,13 @@ void PortalPage::portTableMenu(const QPoint &pos)
     const bool onRow = idx.isValid() && idx.row() >= 0 && idx.row() < notes.size();
     QString noteName, noteDetail;
     QVector<quint16> ports;
+    Ports::Proto noteProto = Ports::Proto::Tcp;
     if (onRow) {
         const Ports::PortNote note = notes.at(idx.row());
         noteName = note.name;
         noteDetail = note.detail;
-        ports = portsInLabel(note.portLabel);
+        ports = note.ports;
+        noteProto = note.proto;
         QAction *head = menu.addAction(QString("%1 · %2").arg(note.portLabel, note.name));
         head->setEnabled(false);
         menu.addSeparator();
@@ -383,7 +377,8 @@ void PortalPage::portTableMenu(const QPoint &pos)
                 QAction *a = menu.addAction(QString("编辑卡片「%1」…").arg(have->name));
                 a->setData(QString("edit:%1").arg(port));
             } else if (port) {
-                QAction *a = menu.addAction(QString("创建卡片（%1/TCP）").arg(port));
+                QAction *a = menu.addAction(QString("创建卡片（%1/%2）")
+                                                .arg(port).arg(Ports::protoLabel(noteProto)));
                 a->setData(QString("create:%1").arg(port));
             }
         } else {
@@ -394,7 +389,8 @@ void PortalPage::portTableMenu(const QPoint &pos)
                                        .arg(port).arg(have->name))
                         ->setData(QString("edit:%1").arg(port));
                 else
-                    sub->addAction(QString("端口 %1").arg(port))
+                    sub->addAction(QString("端口 %1（%2）")
+                                       .arg(port).arg(Ports::protoLabel(noteProto)))
                         ->setData(QString("create:%1").arg(port));
             }
             sub->addSeparator();
@@ -419,7 +415,7 @@ void PortalPage::portTableMenu(const QPoint &pos)
     if (cmd == "all") {
         int made = 0;
         for (const quint16 port : ports)
-            if (!existing(port) && createCardFromNote(port, noteName, noteDetail, true)) ++made;
+            if (!existing(port) && createCardFromNote(port, noteProto, noteName, noteDetail, true)) ++made;
         refreshAll();
         setStatus(made ? QString("已从速查表创建 %1 张卡片：%2").arg(made).arg(noteName)
                        : QString("这一行的端口都已经有卡片了"));
@@ -431,17 +427,19 @@ void PortalPage::portTableMenu(const QPoint &pos)
     if (parts.first() == "edit") {
         if (const PortalCard *have = existing(port)) editCard(*have);
     } else if (parts.first() == "create") {
-        createCardFromNote(port, noteName, noteDetail);
+        createCardFromNote(port, noteProto, noteName, noteDetail);
     }
 }
 void PortalPage::refreshAll()
 {
     m_data.refresh(m_udp && m_udp->isChecked());
     m_gateInfo.clear();
-    if (const quint16 gatePort = m_data.store().gatePort())
+    if (const quint16 gatePort = m_data.gatePort())
         m_gateInfo.insert(gatePort, Gate::token());
     rebuildCards();
     refreshResources();
+    // 表由扫描生成，端口起落时行要跟着变
+    refreshPortTable();
     refreshHint();
     refreshHostBox();
     refreshWebUi();
@@ -546,7 +544,7 @@ QWidget *PortalPage::makeCard(const PortalCard &v)
     url->setToolTip(v.url);
     url->setTextInteractionFlags(Qt::TextSelectableByMouse);
     lay->addWidget(url);
-    const bool gated = v.port == m_data.store().gatePort();
+    const bool gated = v.port == m_data.gatePort();
     const bool unlocked = gated && m_tokens.contains(v.port);
     if (gated) {
         const Gate::TokenInfo ti = m_gateInfo.value(v.port);
@@ -587,7 +585,7 @@ QWidget *PortalPage::makeCard(const PortalCard &v)
         const bool canOpen = !v.isSpecial() && (v.web || v.manual);
         open->setEnabled(canOpen);
         open->setToolTip(canOpen ? QString("交给本机浏览器打开；本机没有浏览器时会明确报错")
-                                 : QString("端口表里这个端口不是网页服务，打开也没意义"));
+                                 : QString("识别规则说这个端口不是网页服务（也可能只是没命中规则），打开也没意义"));
         if (canOpen)
             connect(open, &QPushButton::clicked, this, [this, u = v.url]() { openUrl(u); });
         btns->addWidget(open);
@@ -868,16 +866,15 @@ void PortalPage::editCard(const PortalCard &v)
         defName = PortalData::defaultSpecialName(v.kind);
         defNote = PortalData::defaultSpecialNote(v.kind);
     } else {
-        const Ports::KnownPort kp = Ports::knownPort(v.port);
         const Ports::Listener *l = nullptr;
         for (const Ports::Listener &x : m_data.listeners())
             if (x.port == v.port && x.proto == v.proto) { l = &x; break; }
-        defName = kp.port != 0 ? kp.name
-                 : (l && !l->process.isEmpty() ? l->process
-                                               : QString("端口 %1").arg(int(v.port)));
-        defNote = kp.port != 0 ? kp.purpose
-                 : (l && !l->cmdline.isEmpty() ? l->cmdline
-                                               : QString("端口表里没有这个端口"));
+        defName = l && l->known ? l->knownName
+                : (l && !l->process.isEmpty() ? l->process
+                                              : QString("端口 %1").arg(int(v.port)));
+        defNote = l && l->known ? l->purpose
+                : (l && !l->cmdline.isEmpty() ? l->cmdline
+                                              : QString("识别规则没命中，这个端口现在也没在监听"));
         defUrl = l ? Ports::urlFor(*l, m_data.host())
                    : QString("http://%1:%2").arg(m_data.host()).arg(int(v.port));
     }
@@ -1430,7 +1427,7 @@ void PortalPage::openUrl(const QString &url)
 }
 void PortalPage::unlockToken(quint16 port)
 {
-    if (port != m_data.store().gatePort()) return;
+    if (port != m_data.gatePort()) return;
     const QString user = m_data.store().gateUser();
     bool ok = false;
     const QString pw = QInputDialog::getText(

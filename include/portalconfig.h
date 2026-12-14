@@ -42,8 +42,8 @@ public:
     // 解锁 token 用哪个"当前用户"的登录密码（默认 cody）。密码本身不存这里， 校验走宿主 /etc/shadow。
     QString gateUser() const { return m_gateUser; }
     void setGateUser(const QString &u) { m_gateUser = u.trimmed().isEmpty() ? QStringLiteral("cody") : u.trimmed(); }
-    // 需要 token 解锁的卡片端口（DSH Web GUI）。
-    quint16 gatePort() const { return m_gatePort ? m_gatePort : Ports::dshPort(); }
+    // 需要 token 解锁的卡片端口（配置里的 [gate] port）。没配返回 0，由 PortalData::gatePort() 认扫出来的 DSH。
+    quint16 gatePort() const { return m_gatePort; }
     void    setGatePort(quint16 p) { m_gatePort = p; }
     // 卡片顺序（拖动排序的结果）。空 = 用默认顺序（在监听的在前面，按端口号）。
     const QStringList &order() const { return m_order; }

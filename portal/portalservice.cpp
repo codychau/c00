@@ -94,7 +94,7 @@ static QString cardUrlHost(const QString &url)
     return u.host().toLower();
 }
 
-// 给卡片地址补上协议。Ports::urlFor() 对端口表里没有的口只给 "host:port"
+// 给卡片地址补上协议。Ports::urlFor() 对识别规则没命中的口只给 "host:port"。
 // （没协议），网页版又把它原样塞进 href —— 浏览器会把没协议的值当**相对路径**，
 // 拼到门户自己的地址后面，变成 http://<门户>/10.0.0.5:5666 这种鬼东西。
 // 所以凡是会给「打开 / 复制」的卡片，地址一律补成 http://。
@@ -107,41 +107,46 @@ static QString absoluteUrl(const QString &url)
     return QStringLiteral("http://") + t;
 }
 
+// 速查表行：扫描生成 + 机器专属信息（IPMI 机型名、虚机归属）补进去。
 QVector<Ports::PortNote> PortalData::notes()
 {
-    QVector<Ports::PortNote> out = Ports::portNotes();
+    QVector<Ports::PortNote> out = Ports::tableFromScan(m_listeners);
 
-    // 「带内 IPMI」这一行跟机器有关：真有 IPMI 才列出来，名字按机型写
-    // （Dell 才叫 iDRAC）。公开分发的程序不能把作者的服务器型号写死在表里。
     const PortalAct::IpmiEnv env = PortalAct::ipmiEnv();
     if (env.ok) {
-        Ports::PortNote ipmi;
-        ipmi.portLabel = QStringLiteral("8093");
-        ipmi.name = QString("带内 IPMI（%1）").arg(env.name);
-        ipmi.detail = QString("门户的动作卡片走这里：127.0.0.1:8093 bmc-ctl → "
-                              "本机 ipmitool / racadm（sudo -n 白名单）");
-        int at = out.size();
-        for (int i = 0; i < out.size(); ++i)
-            if (out.at(i).portLabel == QLatin1String("8088")) { at = i + 1; break; }
-        out.insert(at, ipmi);
+        const quint16 bmc = Ports::bmcPort(m_listeners);
+        for (Ports::PortNote &n : out) {
+            if (bmc == 0 || !n.ports.contains(bmc)) continue;
+            n.name = QString("带内 IPMI（%1）").arg(env.name);
+            n.detail += QString(" · 门户的动作卡片走它：ipmitool / racadm（sudo -n 白名单）");
+            break;
+        }
     }
 
-    // QEMU 虚机的控制台 / 转发口：一台虚机一行。6090 那种"第几台虚机"的
-    // 号码是某台机器上的约定，不是通用知识 —— 从这台机器现在跑的东西现算。
+    // 虚机的网页 / VNC / 转发口从这台机器现扫，"第几台虚机用 6090"那种号码不写死。
     for (const PortalVM &v : QemuVm::scan(VMConfigManager::defaultConfigPath())) {
-        QStringList labels, which;
-        if (v.webPort > 0) { labels << QString::number(v.webPort); which << QString("%1 网页控制台").arg(v.webPort); }
-        if (v.vncPort > 0) { labels << QString::number(v.vncPort); which << QString("%1 VNC").arg(v.vncPort); }
-        for (int p : v.fwdPorts) { labels << QString::number(p); which << QString("%1 转发进虚机").arg(p); }
-        if (labels.isEmpty()) continue;
-        Ports::PortNote vm;
-        vm.portLabel = labels.join(QStringLiteral(" / "));
-        vm.name = QString("QEMU 虚机 %1（控制台）").arg(v.name);
-        vm.detail = QString("%1；服务门户的虚机卡片可以直接给它开关机")
-                        .arg(which.join(QStringLiteral("，")));
-        out << vm;
+        QVector<int> ports;
+        if (v.webPort > 0) ports << v.webPort;
+        if (v.vncPort > 0) ports << v.vncPort;
+        ports << v.fwdPorts;
+        for (int p : ports) {
+            for (Ports::PortNote &n : out) {
+                if (!n.ports.contains(quint16(p))) continue;
+                const QString what = p == v.webPort ? QString("%1 网页控制台").arg(p)
+                                 : p == v.vncPort   ? QString("%1 VNC").arg(p)
+                                                    : QString("%1 转发进虚机").arg(p);
+                n.detail += QString(" · QEMU 虚机「%1」%2").arg(v.name, what);
+                break;
+            }
+        }
     }
     return out;
+}
+// 要 token 的卡片端口：配置里的 [gate] port 优先，没配就认扫出来的 DSH。
+quint16 PortalData::gatePort() const
+{
+    const quint16 cfg = m_store.gatePort();
+    return cfg ? cfg : Ports::dshPort(m_listeners);
 }
 
 void PortalData::refresh(bool includeUdp)
@@ -173,7 +178,7 @@ void PortalData::refresh(bool includeUdp)
         else if (l.known)
             c.note = l.purpose;
         else
-            c.note = l.cmdline.isEmpty() ? QString("端口表里没有这个端口，按 HTTP 试打开")
+            c.note = l.cmdline.isEmpty() ? QString("识别规则没命中，归属进程也看不到，按 HTTP 试打开")
                                          : l.cmdline;
         c.url = (e && !e->url.isEmpty()) ? e->url : Ports::urlFor(l, host);
         c.hidden = e && e->hidden;
@@ -284,7 +289,7 @@ void PortalData::refresh(bool includeUdp)
         m_cards << c;
     }
 
-    // 有「打开」按钮的卡片（web / 手动）地址必须是绝对地址：扫描出来、端口表里
+    // 有「打开」按钮的卡片（web / 手动）地址必须是绝对地址：扫描出来、识别规则
     // 又没有的口，urlFor() 只给 "host:port"，不补协议的话网页版会把它当相对路径
     // （见 absoluteUrl）。桌面页与网页版共用这一层，两边的「打开 / 复制」拿到的是
     // 同一个能直接用的地址。

@@ -162,7 +162,7 @@ QVector<Step> planRaidfsUnmount(const QString &mountPoint) const;
     QVector<Step> planJellyfinService(const QString &verb, const Env &env) const;
     // jellyfin 用户**能不能读到**某个媒体目录。
     QVector<Step> planJellyfinReadCheck(const QString &path, const Env &env) const;
-    // Jellyfin 的界面地址（本机回环）。端口只在这一处算"知道"，与 portscan 那张表里 8096 那条同源。
+    // Jellyfin 的界面地址（本机回环）。8096 是上游默认口，与识别规则库里 Jellyfin 那条同源。
     static QString jellyfinLocalUrl();
 // SMB：把单个分区路径作为共享导出。
 QVector<Step> planSmbExport(const QString &shareName,

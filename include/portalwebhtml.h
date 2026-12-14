@@ -161,7 +161,7 @@ inline const char *kHtml = R"HTML(<!doctype html>
   </header>
   <h2>服务与资源 <span class="hint">按住卡片右上角的抓手可以拖动排序——性能卡也能拖到服务卡片后面，顺序存在工具箱里（换浏览器也一样）</span></h2>
   <section class="grid" id="grid"><div class="empty">加载中…</div></section>
-  <h2>端口速查表</h2>
+  <h2>端口速查表 <span class="hint">表由扫描生成：只列本机真在监听的端口，名字与用途按进程识别规则现认；服务没在跑的条目不进表（要留着建卡片请用「新增卡片」）</span></h2>
   <section><table id="notes"><tr><th>端口</th><th>用途</th><th>说明</th></tr></table></section>
   <footer>
     <span>工具箱自带的服务门户 · 只读（不启停、不改任何服务）</span>
@@ -331,7 +331,7 @@ function serviceCard(c){
   } else if (c.web || c.manual){
     open = '<a class="btn" href="' + esc(url) + '" target="_blank" rel="noopener">打开</a>';
   } else {
-    open = '<span class="btn disabled" title="端口表里这个不是网页服务">打开</span>';
+    open = '<span class="btn disabled" title="识别规则说这个端口不是网页服务">打开</span>';
   }
   let desc = c.note;
   if (gated){

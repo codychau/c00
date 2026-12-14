@@ -65,8 +65,10 @@ public:
     QString host() const;
     static QString detectHost();
     static QStringList detectAddresses();
-    // 端口速查表的行：内置表 + 按本机环境现算的行（带内 IPMI 有没有、 什么机型、QEMU 虚机的控制台/转发口）。桌面页和网页版都从这里取， 两处不会各写一份。
+    // 端口速查表的行：由扫描生成，只列本机真在监听的端口；IPMI 机型与虚机归属按机器现算。
     QVector<Ports::PortNote> notes();
+    // 要 token 的卡片端口：配置里的 [gate] port 优先，没配就认扫出来的 DSH。
+    quint16 gatePort() const;
     // QEMU 虚机卡片的动作：verb = "start" / "stop"（优雅，走 monitor）/ "force"（SIGTERM→SIGKILL）。
     bool vmAction(const QString &vmName, const QString &verb, QString *error);
     // 动作卡片的默认名字/说明（没在配置里覆盖时用）。

@@ -56,7 +56,7 @@ A Qt6 desktop tool for Linux, for driving the various jobs a home server has to 
 - **🤖 AI options** — AI chat
 - **⚙️ Services** — manage system services
 - **🌐 Service portal** — scans the ports this machine is listening on and turns them into cards (no `ss`/`netstat`/`lsof` needed — this image has none of them)
-  - **Port → card** — each card shows the name, port, process and bind addresses, and an address you can open. Names and purposes come from the portal's port table (8088 portal, 63569 DSH, 6080 noVNC, 6090-6092 guests …); unknown ports fall back to the process name, then to "port N"
+  - **Port → card** — each card shows the name, port, process and bind addresses, and an address you can open. Names and purposes come from **process identification rules**: a rule looks at `/proc/<pid>/comm` and the command line (`sshd` / `smbd` / `jellyfin` / `websockify` / `qemu-system` …); an unrecognized port falls back to the process name, then to "port N". Standard and upstream default ports (22 / 445 / 8096 …) are used only as a last resort, when the owning process is invisible (running as non-root)
   - **Copy / Open** — copy the address, or hand it to the local browser. When the image has no browser (and no `xdg-open`), **Open** says so and how to fix it instead of doing nothing
   - **Every card has its own "edit"** — rename, add a note, change the address, hide it; action cards can be deleted too. A separate **"add card"** button adds either a hand-written port card (a stopped service, an external link) or an **action card**: IPMI power (on / off / cycle / locate LED, through the local bmc-ctl), IPMI fans (auto / low / medium / high plus a custom minimum speed), IPMI power profile (ThermalProfile: default / max performance / min power), host shutdown or host reboot (`systemctl poweroff/reboot`). Action buttons ask for confirmation again, and on the web version they also require the current user's password (the same check as the DSH unlock). **IPMI cards are gated by detection**: the toolbox probes for bmc-ctl plus passwordless permission and disables those three types (saying what is missing) when the machine has no IPMI; the model name comes from DMI, so only Dell machines say "iDRAC (model)" and everything else says IPMI/BMC — this is public software and must not assume the user runs a server. Stored in `~/.config/ServerToolbox/portal.toml` (inside the container that is the host's `c00-app/config`)
   - **QEMU VM cards (power them on and off)** — detection order: first the toolbox's own VM
@@ -88,17 +88,9 @@ A Qt6 desktop tool for Linux, for driving the various jobs a home server has to 
     is never touched (the toolbox is read-only). Hidden cards show up as "hidden: N (restore)" under the
     service grid — one click brings them all back.
   - **Resource cards** — CPU (interval usage from two `/proc/stat` samples), memory (`MemAvailable`), the fullest disk volume (one entry per block device)
-  - **Port lookup table** — the portal's port → purpose table plus the extra rows this machine needs (22 / 111 / 6801).
-    **Right-click any row to create a card straight from it**: a single-port row becomes one card; a row
-    covering several ports (say 6080 / 6081) lists them so you can pick one or "create all". The row's name and
-    note are carried into the card, which stays even while the service is stopped (a manual card). A port that
-    already has a card is not duplicated — the menu offers "edit card".
-    The "in-band IPMI" and the "QEMU VM console / forwarded ports" rows are computed from the machine: the IPMI
-    row is hidden when no IPMI is detected and only Dell machines say "iDRAC (model)" (others say "in-band IPMI
-    (IPMI/BMC)"); the VM row lists the web / VNC / RDP ports of the VMs actually running here, instead of some
-    machine's private convention of VM1-3 sitting on 6090-6092. Out-of-band BMC links are not
-    local ports — they belong to one machine's config, so they live as a card in `portal.toml`, not in this
-    shared table.
+  - **Port lookup table** — **built from the scan**: only the ports this machine is actually listening on, and every row's name and purpose is derived from the process. Rows for services that are not running are not in the table (use "add card" to keep a card for them). Machine-specific detail is appended to the rows: the IPMI row appears only when IPMI is detected, Dell says "iDRAC (model)" and everything else says "in-band IPMI (IPMI/BMC)"; a running QEMU guest annotates the row its web / VNC / forwarded port belongs to (those ports come from scanning this machine — "which guest uses 6090" is one machine's private convention and is never hardcoded).
+    **Right-click any row to create a card straight from it**: a single-port row becomes one card; a row covering several ports (one process listening on several, say Samba's 445 / 139) lists them so you can pick one or "create all". The row's name and note are carried into the card, which is created as a manual card and stays after the service stops. A port that already has a card is not duplicated — the menu offers "edit card".
+    Out-of-band BMC links are not local ports — they belong to one machine's config, so they live as a card in `portal.toml`, not in this table.
   - **Web version (8088)** — the same data layer in a browser, styled and behaving like the old nginx
     portal: dark gradient background, an accent stripe on top of each card, breathing status dots, and a
     grip in the top-right corner for **drag-to-reorder** (saved on drop, plus a "restore default order"

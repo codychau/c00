@@ -480,7 +480,7 @@ QByteArray PortalWebServer::stateJson()
     {
         const Gate::TokenInfo ti = Gate::token();
         QJsonObject gate;
-        gate["port"] = int(m_data->store().gatePort());
+        gate["port"] = int(m_data->gatePort());
         gate["query"] = Gate::tokenQuery();
         gate["available"] = ti.ok;
         if (ti.ok) {
