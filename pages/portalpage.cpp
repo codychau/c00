@@ -350,9 +350,13 @@ bool PortalPage::createCardFromNote(quint16 port, Ports::Proto proto,
 // 速查表右键菜单：一行一个端口就直接建，一行多个端口就列出来（可单选也可全部）。
 void PortalPage::portTableMenu(const QPoint &pos)
 {
-    auto existing = [this](quint16 port) -> const PortalCard * {
+    // 「已有卡片」按配置条目判断，不按扫描出来的卡片：扫描会为每个监听端口
+    // 自动生成一张卡片，而速查表的行全都是监听端口 —— 按 m_rows 判断的话
+    // 「创建卡片」永远看不到（你只会看到「编辑卡片」）。
+    auto existing = [this](quint16 port, Ports::Proto proto) -> const PortalCard * {
+        if (!m_data.store().find(port, proto)) return nullptr;
         for (const PortalCard &c : m_rows)
-            if (!c.isSpecial() && c.port == port) return &c;
+            if (!c.isSpecial() && c.port == port && c.proto == proto) return &c;
         return nullptr;
     };
     QMenu menu(this);
@@ -373,7 +377,7 @@ void PortalPage::portTableMenu(const QPoint &pos)
         menu.addSeparator();
         if (ports.size() <= 1) {
             const quint16 port = ports.isEmpty() ? 0 : ports.first();
-            if (const PortalCard *have = port ? existing(port) : nullptr) {
+            if (const PortalCard *have = port ? existing(port, noteProto) : nullptr) {
                 QAction *a = menu.addAction(QString("编辑卡片「%1」…").arg(have->name));
                 a->setData(QString("edit:%1").arg(port));
             } else if (port) {
@@ -384,7 +388,7 @@ void PortalPage::portTableMenu(const QPoint &pos)
         } else {
             QMenu *sub = menu.addMenu(QString("创建卡片（这一行 %1 个端口）").arg(ports.size()));
             for (const quint16 port : ports) {
-                if (const PortalCard *have = existing(port))
+                if (const PortalCard *have = existing(port, noteProto))
                     sub->addAction(QString("端口 %1 — 已有卡片「%2」…")
                                        .arg(port).arg(have->name))
                         ->setData(QString("edit:%1").arg(port));
@@ -415,7 +419,7 @@ void PortalPage::portTableMenu(const QPoint &pos)
     if (cmd == "all") {
         int made = 0;
         for (const quint16 port : ports)
-            if (!existing(port) && createCardFromNote(port, noteProto, noteName, noteDetail, true)) ++made;
+            if (!existing(port, noteProto) && createCardFromNote(port, noteProto, noteName, noteDetail, true)) ++made;
         refreshAll();
         setStatus(made ? QString("已从速查表创建 %1 张卡片：%2").arg(made).arg(noteName)
                        : QString("这一行的端口都已经有卡片了"));
@@ -425,7 +429,7 @@ void PortalPage::portTableMenu(const QPoint &pos)
     const quint16 port = parts.size() == 2 ? parts.at(1).toUShort() : 0;
     if (port == 0) return;
     if (parts.first() == "edit") {
-        if (const PortalCard *have = existing(port)) editCard(*have);
+        if (const PortalCard *have = existing(port, noteProto)) editCard(*have);
     } else if (parts.first() == "create") {
         createCardFromNote(port, noteProto, noteName, noteDetail);
     }
