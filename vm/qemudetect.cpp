@@ -50,6 +50,21 @@ QString unixSockOf(const QString &val)
     if (v.startsWith(QLatin1String("unix:"))) v = v.mid(5);
     return v.section(QLatin1Char(','), 0, 0);
 }
+// 把 "unix:<path>,server=on,wait=off" 里的路径换成 newPath，参数部分原样保留。
+QString rewriteSocketArg(const QString &arg, const QString &newPath)
+{
+    // 第一个逗号之后才是参数（server=on,wait=off），路径本身不含逗号。
+    const int comma = arg.indexOf(QLatin1Char(','));
+    const QString params = comma >= 0 ? arg.mid(comma) : QString();
+    return QLatin1String("unix:") + newPath + params;
+}
+// socket 目录创建失败（普通用户建不了 /run/ServerToolbox）时，落到用户运行目录。
+QString fallbackSockDir()
+{
+    const QString dir = QString("/run/user/%1/ServerToolbox").arg(getuid());
+    if (QFileInfo::exists(dir)) return dir;
+    return QDir().mkpath(dir) ? dir : QString();
+}
 // "-vnc" 的值：":11" / "0.0.0.0:11" / "0.0.0.0::5911" → 绝对端口。
 int vncPortOf(const QString &val)
 {
@@ -452,10 +467,22 @@ bool QemuVm::start(const PortalVM &vm, QString *error)
         const QString &a = args.at(i);
         if ((a == QLatin1String("-monitor") || a == QLatin1String("-qmp"))
             && i + 1 < args.size()) {
-            const QString sock = unixSockOf(args.at(i + 1));
+            QString sock = unixSockOf(args.at(i + 1));
             if (sock.isEmpty()) continue;
             const QFileInfo si(sock);
             if (!si.absoluteDir().exists()) QDir().mkpath(si.absolutePath());
+            if (!si.absoluteDir().exists()) {
+                // 当前用户建不了 socket 目录（服务模式的 /run/ServerToolbox 只有
+                // systemd 单元以 root 跑时才会建），退回用户运行目录再拼路径。
+                const QString dir = fallbackSockDir();
+                if (dir.isEmpty()) {
+                    *error = QString("无法创建 socket 目录 %1（无权限，用户运行目录也不可用）")
+                                 .arg(sock);
+                    return false;
+                }
+                args[i + 1] = rewriteSocketArg(args.at(i + 1), dir + "/" + si.fileName());
+                sock = dir + "/" + si.fileName();
+            }
             if (QFileInfo::exists(sock)) QFile::remove(sock);
         } else if (a == QLatin1String("-pidfile") && i + 1 < args.size()) {
             const int oldPid = pidFromFile(args.at(i + 1));
