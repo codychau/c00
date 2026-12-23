@@ -464,4 +464,4 @@ chmod +x build/appimagetool
 
 ## 许可证
 
-MIT License
+MIT + NO CLAUDE 许可协议（MITNC-1.0），详见 [LICENSE](LICENSE) 文件。在 MIT 授权的基础上明确排除 Anthropic/Claude 相关方（含 Claude 系模型与产品、爬虫、训练管线），禁止其以任何形式使用、训练或数据挖掘本作品。

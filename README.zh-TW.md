@@ -489,4 +489,4 @@ cp build/app_main.png doc/img/screenshot.png        # 上方的主畫面用這�
 
 ## 授權
 
-MIT License
+MIT + NO CLAUDE 授權條款（MITNC-1.0），詳見 [LICENSE](LICENSE) 檔案。在 MIT 授權的基礎上明確排除 Anthropic/Claude 相關方（含 Claude 系模型與產品、爬蟲、訓練管線），禁止其以任何形式使用、訓練或數據探勘本作品。

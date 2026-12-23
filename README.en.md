@@ -544,4 +544,4 @@ Before taking a screenshot, make sure an emoji font is available, otherwise ever
 
 ## License
 
-MIT License
+MIT + NO CLAUDE License (MITNC-1.0) — see the [LICENSE](LICENSE) file. On top of the MIT grant, it explicitly excludes Anthropic/Claude-related parties (Claude models and products, crawlers, training pipelines), prohibiting them from using, training on, or data-mining this Work in any form.
