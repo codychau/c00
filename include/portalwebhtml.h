@@ -129,6 +129,8 @@ inline const char *kHtml = R"HTML(<!doctype html>
   th{color:var(--muted);font-weight:600;font-size:11.5px;letter-spacing:.3px}
   td{font-variant-numeric:tabular-nums}
   td.p{color:#7fd1ff;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;white-space:nowrap}
+  td.p a{color:inherit;text-decoration:none}
+  td.p a:hover{text-decoration:underline dotted}
   td.note{color:var(--muted)}
   footer{margin-top:26px;font-size:12px;color:var(--muted);display:flex;justify-content:space-between;
          gap:12px;flex-wrap:wrap}
@@ -161,7 +163,7 @@ inline const char *kHtml = R"HTML(<!doctype html>
   </header>
   <h2>服务与资源 <span class="hint">按住卡片右上角的抓手可以拖动排序——性能卡也能拖到服务卡片后面，顺序存在工具箱里（换浏览器也一样）</span></h2>
   <section class="grid" id="grid"><div class="empty">加载中…</div></section>
-  <h2>端口速查表 <span class="hint">表由扫描生成：只列本机真在监听的端口，名字与用途按进程识别规则现认；服务没在跑的条目不进表（要留着建卡片请用「新增卡片」）</span></h2>
+  <h2>端口速查表 <span class="hint">表由扫描生成：只列本机真在监听的端口，名字与用途按进程识别规则现认；服务没在跑的条目不进表（要留着建卡片请用「新增卡片」）· 点端口号会在新标签页打开「本机 IP + 该端口」</span></h2>
   <section><table id="notes"><tr><th>端口</th><th>用途</th><th>说明</th></tr></table></section>
   <footer>
     <span>工具箱自带的服务门户 · 只读（不启停、不改任何服务）</span>
@@ -202,6 +204,22 @@ function withToken(base, tok, q){
 }
 function esc(s){return String(s===undefined||s===null?'':s).replace(/[&<>"']/g,function(c){
   return {'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c];});}
+// 速查表里的端口链接：取当前页面地址里的 IP（或主机名），拼上端口号，点开新标签页。
+function portHref(port){
+  return location.protocol + '//' + location.hostname + ':' + port + '/';
+}
+// 一行速查表的端口格可能带多个端口（"5900 / 5901"）或 UDP 后缀（"3306/UDP"），
+// 每个端口号都做成链接；认不出的格式就原样显示。
+function portCell(label){
+  return String(label).split(' / ').map(function(part){
+    const m = part.match(/^(\d+)(\/UDP)?$/);
+    if (!m) return esc(part);
+    const udp = !!m[2];
+    return '<a href="' + portHref(m[1]) + '" target="_blank" rel="noopener"' +
+           (udp ? ' title="UDP 端口，浏览器打不开，点开只是占位"' : '') +
+           '>' + esc(part) + '</a>';
+  }).join(' / ');
+}
 function accentFor(key){
   let h = 0;
   for (let i=0;i<key.length;i++) h = (h*31 + key.charCodeAt(i)) >>> 0;
@@ -425,7 +443,7 @@ function render(s){
   grid.innerHTML = html.length ? html.join('') : '<div class="empty">没有可显示的端口</div>';
   const rows = ['<tr><th>端口</th><th>用途</th><th>说明</th></tr>'];
   (s.notes || []).forEach(function(n){
-    rows.push('<tr><td class="p">' + esc(n.port) + '</td><td>' + esc(n.name) +
+    rows.push('<tr><td class="p">' + portCell(n.port) + '</td><td>' + esc(n.name) +
               '</td><td class="note">' + esc(n.detail) + '</td></tr>');
   });
   document.getElementById('notes').innerHTML = rows.join('');
