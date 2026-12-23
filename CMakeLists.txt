@@ -6,6 +6,8 @@ set(CMAKE_AUTOMOC ON)
 find_package(Qt6 REQUIRED COMPONENTS Core Widgets Network)
 # 头文件统一放在 include/ 目录，加入头文件搜索路径后， 源码里的 #include "xxx.h" 保持原样不用改。
 include_directories(include)
+# toml++ 以 vendored 源码形式在 third_party/ 下，没有系统包，需显式加入头文件搜索路径。
+include_directories(third_party/tomlplusplus/include)
 # 共享源文件清单（不含各自的 main 文件）。
 set(APP_SOURCES
     core/theme.cpp
