@@ -811,14 +811,96 @@ function startClock() {
   tick();
   setInterval(tick, 1000);
 }
+// ── RSA（PKCS#1 v1.5）加密 ────────────────────────────────
+// 服务本身是明文 HTTP：账号与口令不能原样发出去。先取 /api/pubkey（n、e 是 base64
+// 大端字节），用 BigInt 做模幂，按 00 02 PS 00 M 的填充把每个字段加密后 POST。
+// 服务的私钥只在内存里，抓包的人拿到密文也解不开。BigInt 所有现代浏览器都有。
+function b64ToBytes(s) {
+  const bin = atob(s);
+  const out = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+  return out;
+}
+function bytesToB64(bytes) {
+  let bin = '';
+  for (let i = 0; i < bytes.length; i++) bin += String.fromCharCode(bytes[i]);
+  return btoa(bin);
+}
+function bytesToBig(bytes) {
+  let hex = '';
+  for (let i = 0; i < bytes.length; i++) hex += bytes[i].toString(16).padStart(2, '0');
+  return BigInt('0x' + (hex || '0'));
+}
+function bigToBytes(v, len) {
+  let hex = v.toString(16);
+  if (hex.length % 2) hex = '0' + hex;
+  if (hex.length < len * 2) hex = '0'.repeat(len * 2 - hex.length) + hex;
+  const out = new Uint8Array(len);
+  for (let i = 0; i < len; i++) out[i] = parseInt(hex.slice(i * 2, i * 2 + 2), 16);
+  return out;
+}
+function modPow(base, exp, mod) {
+  let result = 1n;
+  base %= mod;
+  while (exp > 0n) {
+    if (exp & 1n) result = (result * base) % mod;
+    base = (base * base) % mod;
+    exp >>= 1n;
+  }
+  return result;
+}
+function rsaEncryptB64(text, nB64, eB64) {
+  const nBytes = b64ToBytes(nB64);
+  const n = bytesToBig(nBytes);
+  const e = bytesToBig(b64ToBytes(eB64));
+  const k = nBytes.length;
+  const msg = new TextEncoder().encode(text);
+  if (msg.length + 11 > k) throw new Error('要加密的内容太长（超过 ' + (k - 11) + ' 字节）');
+  const psLen = k - msg.length - 3;
+  const em = new Uint8Array(k);
+  em[0] = 0; em[1] = 2;
+  const rnd = new Uint8Array(psLen);
+  crypto.getRandomValues(rnd);
+  for (let i = 0; i < psLen; i++) em[2 + i] = rnd[i] === 0 ? 1 : rnd[i];
+  em[2 + psLen] = 0;
+  em.set(msg, 3 + psLen);
+  const c = modPow(bytesToBig(em), e, n);
+  return bytesToB64(bigToBytes(c, k));
+}
+// 登录：auth = local 时先取公钥、加密账号与口令再 POST；none 时走原样（后端会如实拒绝）。
+function loginPost(u, p) {
+  // 还没从 /api/me 拿到认证模式时先问一次：不然会把明文账密直接 POST 上去，
+  // 后端（local）只会回「解密失败」。正常 boot() 里已经填过 S.auth，这里是兜底。
+  if (!S.auth) {
+    return jreq('GET', '/api/me').then(function (me) {
+      if (me.auth) S.auth = me.auth;
+      return loginPost(u, p);
+    });
+  }
+  if (S.auth === 'local') {
+    return jreq('GET', '/api/pubkey').then(function (pk) {
+      if (!pk.ok) return { ok: false, why: pk.why || '取公钥失败' };
+      let cu, cp;
+      try {
+        cu = rsaEncryptB64(u, pk.n, pk.e);
+        cp = rsaEncryptB64(p, pk.n, pk.e);
+      } catch (e) {
+        return { ok: false, why: '加密失败：' + e };
+      }
+      return jreq('POST', '/api/login', { u: cu, p: cp });
+    });
+  }
+  return jreq('POST', '/api/login', { u: u, p: p });
+}
 function authText(a) {
   if (a) S.auth = a;
-  if (S.auth === 'none') return '认证模式：没有认证（auth = none）。这一版谁连上这个端口都能读写共享目录。';
+  if (S.auth === 'none') return '认证模式：没有认证（auth = none，旧配置）。工具箱这一页现在只装自研账密 —— 重新安装一次才有账号密码。';
   if (S.auth === 'system') return '认证模式：跟随系统的账密（system）—— 用这台机器上已有的用户登录。';
-  if (S.auth === 'local') return '认证模式：本工具自研账密（local）—— 用 nasrs 自己保存的账密登录。';
+  if (S.auth === 'local') return '认证模式：本工具自研账密（local）—— 账号与口令经 RSA 加密后传输。';
   return '认证模式：未登录时尚未知（登录后由后端给出）。';
 }
-function showLogin(why) {
+function showLogin(why, auth) {
+  if (auth) S.auth = auth;
   $('login').hidden = false;
   $('desk').hidden = true;
   $('loginHint').textContent = authText();
@@ -839,7 +921,7 @@ function logout() {
   closeAll();
   $('startMenu').hidden = true; $('ctxMenu').hidden = true;
   $('startBtn').classList.remove('on');
-  S.user = ''; S.root = ''; S.auth = null; S.wallpaper = 'builtin:blue';
+  S.user = ''; S.root = ''; S.wallpaper = 'builtin:blue';
   showLogin('');
   jreq('POST', '/api/logout', {});
 }
@@ -851,7 +933,7 @@ function boot() {
     const u = $('lu').value, p = $('lp').value;
     $('loginBtn').disabled = true;
     $('loginWhy').textContent = '登录中…';
-    jreq('POST', '/api/login', { u: u, p: p }).then(function (r) {
+    loginPost(u, p).then(function (r) {
       $('loginBtn').disabled = false;
       if (r.ok) { enterDesktop(r); $('loginWhy').textContent = ''; }
       else {
@@ -862,8 +944,9 @@ function boot() {
     });
   });
   jreq('GET', '/api/me').then(function (me) {
+    if (me.auth) S.auth = me.auth;
     if (me.ok) { enterDesktop(me); return; }
-    showLogin(me.why);
+    showLogin(me.why, me.auth);
   });
 }
 window.addEventListener('resize', function () {

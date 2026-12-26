@@ -68,6 +68,9 @@ inline const char *kHtml = R"HTML(<!doctype html>
      地址），看不到自己改的东西生效没有。桌面版一直有这一行（portalpage.cpp）。 */
   .addr{font-size:11.5px;color:var(--text);opacity:.78;font-variant-numeric:tabular-nums;
         white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+  /* gate 卡片地址行是可点的：未解锁先弹密码框，解锁后直接带当前 token 打开 */
+  .addr a{color:inherit;text-decoration:none;border-bottom:1px dashed var(--line)}
+  .addr a:hover{opacity:1;border-bottom-color:var(--online)}
   .row{display:flex;align-items:center;gap:10px;margin-top:auto}
   .status{display:flex;align-items:center;gap:7px;font-size:12px;color:var(--muted);white-space:nowrap}
   .dot{width:8px;height:8px;border-radius:50%;background:var(--offline)}
@@ -195,7 +198,9 @@ const ICON_GAUGE = '<path d="M4 18a8 8 0 1 1 16 0"/><path d="M12 18l4.2-5"/><cir
 const GRIP = '<span class="grip" title="按住拖动可挪位置，顺序存在工具箱里" aria-label="拖动排序"><svg viewBox="0 0 12 16"><circle cx="4" cy="3.2" r="1.25"/><circle cx="8" cy="3.2" r="1.25"/><circle cx="4" cy="8" r="1.25"/><circle cx="8" cy="8" r="1.25"/><circle cx="4" cy="12.8" r="1.25"/><circle cx="8" cy="12.8" r="1.25"/></svg></span>';
 let state = null;
 let dragging = false;
-let unlocked = {};        // 端口 → token（只在本页内存里，刷新页面就没了）
+let unlocked = {};        // 端口 → token（存 sessionStorage，刷新页面不丢，tab 关闭即失效）
+try { unlocked = JSON.parse(sessionStorage.getItem('dshTokens') || '{}'); } catch (e) { unlocked = {}; }
+function saveUnlocked(){ try { sessionStorage.setItem('dshTokens', JSON.stringify(unlocked)); } catch (e) {} }
 let cfgSummary = { ipmi:'', fans:'', power:'' };   // 动作卡片上的状态（查一次更新一次）
 let pwSubmit = null;      // 密码模态框当前要执行的动作
 function withToken(base, tok, q){
@@ -215,8 +220,11 @@ function portCell(label){
     const m = part.match(/^(\d+)(\/UDP)?$/);
     if (!m) return esc(part);
     const udp = !!m[2];
-    return '<a href="' + portHref(m[1]) + '" target="_blank" rel="noopener"' +
-           (udp ? ' title="UDP 端口，浏览器打不开，点开只是占位"' : '') +
+    const g = (state && state.gate) ? state.gate : null;
+    const gated = !udp && g && parseInt(m[1], 10) === g.port;
+    const attrs = gated ? ' data-gated-open="' + m[1] + '" title="带当前 token 打开（需要先解锁）"'
+                         : ' title="UDP 端口，浏览器打不开，点开只是占位"';
+    return '<a href="' + portHref(m[1]) + '" target="_blank" rel="noopener"' + attrs +
            '>' + esc(part) + '</a>';
   }).join(' / ');
 }
@@ -370,7 +378,10 @@ function serviceCard(c){
     '</div>' +
     '<div class="desc" title="' + esc(desc) + '">' + esc(desc) + '</div>' +
     '<div class="meta2" title="' + esc(meta) + '">' + esc(meta) + '</div>' +
-    (c.url ? '<div class="addr" title="' + esc(c.url) + '">' + esc(c.url) + '</div>' : '') +
+    (c.url ? (gated
+        ? '<div class="addr"><a data-gated-open="' + c.port + '" href="' + esc(url) + '" title="' +
+            (locked ? '先解锁，再自动带当前 token 打开' : '带当前 token 打开') + '">' + esc(c.url) + '</a></div>'
+        : '<div class="addr" title="' + esc(c.url) + '">' + esc(c.url) + '</div>') : '') +
     '<div class="row">' +
       '<span class="status"><i class="dot ' + dotCls + '"></i>' + stateTxt + '</span>' +
       '<span class="acts"><button class="ghost" data-copy="' + esc(url) + '">复制</button>' + open + '</span>' +
@@ -476,6 +487,29 @@ async function load(){
 document.addEventListener('click', function(e){
   const b = e.target.closest('[data-copy]');
   if (b) { copyText(b.getAttribute('data-copy')); return; }
+  const go = e.target.closest('[data-gated-open]');
+  if (go) {
+    const port = parseInt(go.getAttribute('data-gated-open'), 10);
+    const g = (state && state.gate) || {};
+    const c = (state.cards || []).find(function(x){ return x.port === port; });
+    const base = c ? c.url : go.getAttribute('href');
+    if (unlocked[port]) {
+      window.open(withToken(base, unlocked[port], g.query || 'token'), '_blank');
+      return;
+    }
+    openPw('解锁 ' + port + ' 的 token', async function(pw){
+      const r = await fetch('api/dsh/token', {
+        method: 'POST', headers: {'Content-Type':'application/json'},
+        body: JSON.stringify({ password: pw })
+      });
+      const d = await r.json().catch(function(){ return {}; });
+      if (!r.ok) throw new Error(d.error || ('HTTP ' + r.status));
+      unlocked[port] = d.token; saveUnlocked(); render(state);
+      window.open(withToken(base, d.token, g.query || 'token'), '_blank');
+      toast('已解锁并打开：地址自动带上了当前 token');
+    });
+    return;
+  }
   const u = e.target.closest('[data-unlock]');
   if (u) {
     const port = parseInt(u.getAttribute('data-unlock'), 10);
@@ -487,7 +521,7 @@ document.addEventListener('click', function(e){
       const d = await r.json().catch(function(){ return {}; });
       if (r.status === 401) throw new Error(d.error || '密码不对');
       if (!r.ok) throw new Error(d.error || ('HTTP ' + r.status));
-      unlocked[port] = d.token;
+      unlocked[port] = d.token; saveUnlocked();
       render(state);
       toast('已解锁：卡片里的「打开」会带上 token');
     });

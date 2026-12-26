@@ -933,13 +933,18 @@ QString validateDocsPort(int port)
     return validateServicePort(port);
 }
 QString docsConfigText(const QString &root, int port, const QString &auth,
-                       const QString &wallpaper)
+                       const QString &wallpaper,
+                       const QVector<QPair<QString, QString>> &users)
 {
     QString t = QStringLiteral("# server-toolbox 网页文档管理（nasrs docs serve）\n");
     t += QStringLiteral("root = ") + root + QLatin1Char('\n');
     t += QStringLiteral("port = ") + QString::number(port) + QLatin1Char('\n');
     t += QStringLiteral("auth = ") + auth + QLatin1Char('\n');
     t += QStringLiteral("wallpaper = ") + wallpaper + QLatin1Char('\n');
+    // auth = local 的账号：一行一个 `user = 名字:$6$哈希`（哈希是 nasrs docs hash 算的，
+    // 配置里不存明文口令）。名字里不能有冒号/换行（解析是一行一条、按第一个冒号切）。
+    for (const auto &u : users)
+        t += QStringLiteral("user = ") + u.first + QLatin1Char(':') + u.second + QLatin1Char('\n');
     return t;
 }
 int parseSystemdVersion(const QString &text)
@@ -987,6 +992,9 @@ QString docsUnitText(const QString &bin, const QString &root, int systemdVersion
            .arg(v);
     }
     t += QStringLiteral("ProtectHome=yes\nPrivateTmp=yes\n");
+    // /run/nasrs-docs/port：服务把实际监听端口写在这里，端口速查表（非 root 跑）靠它
+    // 在自定义端口下也能认出这是 NAS 的网页文档管理（ProtectSystem=strict 下 RuntimeDirectory 可写）。
+    t += QStringLiteral("RuntimeDirectory=nasrs-docs\nRuntimeDirectoryMode=0755\n");
     if (noNewPriv) t += QStringLiteral("NoNewPrivileges=yes\n");
     if (restrictFam) t += QStringLiteral("RestrictAddressFamilies=AF_INET AF_INET6\n");
     if (restrictRt)  t += QStringLiteral("RestrictRealtime=yes\n");

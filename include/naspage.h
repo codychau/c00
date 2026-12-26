@@ -253,9 +253,10 @@ private:
     QStringList m_tvDirs;
     QComboBox   *m_docsRoot = nullptr;
     QSpinBox    *m_docsPort = nullptr;
-    QRadioButton *m_docsAuthNone = nullptr;
     QRadioButton *m_docsAuthSystem = nullptr;
     QRadioButton *m_docsAuthLocal = nullptr;
+    QLineEdit   *m_docsUser = nullptr;
+    QLineEdit   *m_docsPass = nullptr;
     QLabel      *m_docsAuthNote = nullptr;
     QLabel      *m_docsPill = nullptr;
     QLabel      *m_docsStatus = nullptr;

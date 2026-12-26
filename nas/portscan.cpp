@@ -69,6 +69,29 @@ QString processCmdline(int pid)
     if (s.size() > 180) s = s.left(177) + "...";
     return s;
 }
+// 网页文档管理（nasrs docs serve）把自己的实际监听端口写在 /run/nasrs-docs/port（port= / pid= 两行，0644）。
+// 服务以 root 跑时，非 root 的扫描器读不到 /proc/<pid>/fd 的归属进程 —— 没有这张小纸条，
+// 自定义端口就只能显示成「端口 N」。纸条里的 pid 必须还活着、命令行仍是 nasrs docs serve，
+// 否则当陈旧文件忽略（比如改了端口后旧文件/旧进程残留）。
+quint16 docsRuntimePort()
+{
+    QFile f(QStringLiteral("/run/nasrs-docs/port"));
+    if (!f.open(QIODevice::ReadOnly)) return 0;
+    const QString text = QString::fromUtf8(f.readAll());
+    int port = 0;
+    int pid = 0;
+    for (const QString &line : text.split('\n')) {
+        const QString t = line.trimmed();
+        if (t.startsWith(QLatin1String("port="))) port = t.mid(5).toInt();
+        else if (t.startsWith(QLatin1String("pid="))) pid = t.mid(4).toInt();
+    }
+    if (port < 1 || port > 65535 || pid <= 0) return 0;
+    const QString cmd = processCmdline(pid);
+    if (!cmd.contains(QLatin1String("nasrs"), Qt::CaseInsensitive)
+        || !cmd.contains(QLatin1String("docs serve"), Qt::CaseInsensitive))
+        return 0;
+    return static_cast<quint16>(port);
+}
 } // namespace
 QVector<Listener> parseProcNet(const QString &text, Proto proto)
 {
@@ -254,6 +277,10 @@ const QVector<PortRule> &rules()
         rule("服务门户（工具箱）",
              "工具箱自己起的网页版：服务卡片 / 资源卡 / 端口速查表。",
              "server-toolbox", "", 0, 0, true, "/", "http", true, Proto::Tcp, false),
+        rule("NAS 网页文档管理（nasrs docs）",
+             "工具箱 NAS 页「扩展服务」里的网页版文档管理：登录后浏览 / 上传 / 下载共享目录。"
+             "认命令行里的 nasrs docs serve，端口按 NAS 页填的那个（默认 8097）。",
+             "nasrs", "docs serve", 0, 0, true, "/", "http", true, Proto::Tcp, false),
         rule("opencode 服务",
              "opencode 的本地 API 与会话端口，不是给人看的网页。",
              "opencode", "", 0, 0, false, "", "http", true, Proto::Tcp, false),
@@ -368,6 +395,12 @@ const QVector<PortRule> &rules()
              "", "", 8443, 8443, true, "/", "https", true, Proto::Tcp, true),
         rule("Jellyfin 媒体服务器", "Jellyfin 的默认口（8096）；媒体库与串流端点。",
              "", "", 8096, 8096, true, "/", "http", true, Proto::Tcp, true),
+        // 默认口兜底（旧引擎/旧单元没有 /run/nasrs-docs/port 时用）：服务以 root 跑而扫描器
+        // 不是 root 时，读不到归属进程；自定义端口靠上面的运行时小纸条认，这一条只管 8097。
+        rule("NAS 网页文档管理（nasrs docs）",
+             "工具箱 NAS 页「扩展服务」里的网页版文档管理（默认口 8097）："
+             "登录后浏览 / 上传 / 下载共享目录。",
+             "", "", 8097, 8097, true, "/", "http", true, Proto::Tcp, true),
         rule("AriaNg 下载台", "aria2 面板的默认口（6800）；上游默认把面板与 RPC 都放这里。",
              "", "", 6800, 6800, true, "/", "http", true, Proto::Tcp, true),
         rule("aria2 RPC（JSON-RPC 端点）", "aria2c 的 RPC 端点（6801 是上游默认口），不是网页。",
@@ -398,6 +431,16 @@ const PortRule *matchRule(const QString &process, const QString &cmdline,
         if (!cmdlineMatches(r.cmdlineRe, cmdline)) continue;
         if (!commMatches(r.processRe, process)) continue;
         return &r;
+    }
+    // 扫描器读不到归属进程时（服务以 root 跑），靠 nasrs 写的运行时端口小纸条认自定义端口。
+    const quint16 docsPort = docsRuntimePort();
+    if (docsPort != 0 && proto == Proto::Tcp && port == docsPort) {
+        for (const PortRule &r : all) {
+            if (r.portOnly) continue;
+            if (r.processRe == QLatin1String("nasrs")
+                && r.cmdlineRe == QLatin1String("docs serve"))
+                return &r;
+        }
     }
     for (const PortRule &r : all) {
         if (!r.portOnly) continue;

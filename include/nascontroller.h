@@ -121,6 +121,7 @@ QVector<Step> planRaidfsUnmount(const QString &mountPoint) const;
     QVector<Step> planMirrorServiceRemove(const QString &volumeName) const;
     // 网页版文档管理（nasrs docs serve）：写配置 → 写 systemd 单元 → daemon-reload → enable --now →。
     QVector<Step> planDocsInstall(const QString &root, int port, const QString &auth,
+                                  const QVector<QPair<QString, QString>> &users,
                                   int systemdVersion, const Nas::FirewallEnv &fw) const;
     // 只停服务（单元与配置留着，重开网页不用重装）。
     QVector<Step> planDocsStop() const;

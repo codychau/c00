@@ -137,7 +137,8 @@ QString validateServicePort(int port);
 QString validateDocsPort(int port);
 // 配置正文（key = value 一行一条，与 Rust 侧 parse_cfg 的键一一对应）。用拼接而不是 .arg：路径里出现 % 会被 .arg 当占位符吃掉。
 QString docsConfigText(const QString &root, int port, const QString &auth,
-                       const QString &wallpaper);
+                       const QString &wallpaper,
+                       const QVector<QPair<QString, QString>> &users = {});
 // systemd 版本号（"systemd 255 (v255-69.oe2609)" 里的 255）。读不到返回 0。
 int parseSystemdVersion(const QString &text);
 // 这个引擎认不认 `docs`。判据是它自己的 usage 输出（旧版打"第一个参数必须是 mirror"）。

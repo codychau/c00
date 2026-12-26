@@ -4,12 +4,34 @@ use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 use crate::crypt;
+use crate::rsa;
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
 const MAX_UPLOAD: usize = 32 * 1024 * 1024;
 const MAX_TEXT: usize = 1024 * 1024;
 const MAX_COPY_BYTES: u64 = 8 * 1024 * 1024 * 1024;
 const MAX_COPY_FILES: u64 = 20_000;
 const MAX_COPY_DEPTH: usize = 24;
 pub const CONFIG_PATH: &str = "/etc/nasrs-docs.conf";
+// 运行时端口小纸条：服务以 root 跑时，非 root 的扫描器读不到 /proc/<pid>/fd 的 socket 归属，
+// 靠这份 0644 的小文件把「哪个端口是 nasrs docs」认出来 —— 端口可以自定义，不写死 8097。
+// 目录由 systemd 的 RuntimeDirectory=nasrs-docs 建（ProtectSystem=strict 下也可写）；
+// 手动跑服务时 write_runtime_info 会尝试自建，建不了就静默跳过（不影响服务本身）。
+pub const RUNTIME_DIR: &str = "/run/nasrs-docs";
+pub const RUNTIME_PORT_FILE: &str = "/run/nasrs-docs/port";
+pub fn runtime_info_text(port: u16, pid: u32) -> String {
+    format!("port={port}\npid={pid}\n")
+}
+fn write_runtime_info(port: u16) {
+    let _ = std::fs::create_dir_all(RUNTIME_DIR);
+    if std::fs::write(RUNTIME_PORT_FILE, runtime_info_text(port, std::process::id())).is_ok() {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(
+            RUNTIME_PORT_FILE,
+            std::fs::Permissions::from_mode(0o644),
+        );
+    }
+}
 #[derive(Debug, Clone, Default)]
 pub struct Cfg {
     pub root: String,
@@ -267,11 +289,54 @@ pub fn parse_flat_json(s: &str) -> Result<Vec<(String, String)>, String> {
 pub fn field<'a>(fields: &'a [(String, String)], key: &str) -> &'a str {
     fields.iter().find(|(k, _)| k == key).map(|(_, v)| v.as_str()).unwrap_or("")
 }
+// ── 认证（auth = local：本工具自研账密）───────────────────
+// 服务启动时在内存里生成 RSA 密钥（2048 位），私钥不落盘；浏览器取 /api/pubkey，
+// 用公钥加密账号和口令后再 POST /api/login —— 明文口令不会以可读形式走过 HTTP。
+// 登录成功发一个 HttpOnly 的会话 cookie（随机 token → 用户名），其余 API 凭它放行。
+pub struct AuthCtx {
+    pub key: rsa::RsaKey,
+    pub sessions: Mutex<HashMap<String, String>>, // token -> 用户名
+}
+impl AuthCtx {
+    pub fn new() -> AuthCtx {
+        AuthCtx { key: rsa::generate(), sessions: Mutex::new(HashMap::new()) }
+    }
+}
+fn hex_bytes(bytes: &[u8]) -> String {
+    let mut s = String::new();
+    for b in bytes {
+        s.push_str(&format!("{:02x}", b));
+    }
+    s
+}
+fn cookie_token(req: &Req) -> Option<String> {
+    for (k, v) in &req.headers {
+        if k == "cookie" {
+            for part in v.split(';') {
+                if let Some(tok) = part.trim().strip_prefix("docs_token=") {
+                    if !tok.is_empty() {
+                        return Some(tok.to_string());
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+fn authed_user(req: &Req, auth: &AuthCtx) -> Option<String> {
+    let tok = cookie_token(req)?;
+    let map = auth.sessions.lock().ok()?;
+    map.get(&tok).cloned()
+}
+fn err_json_auth<S: std::fmt::Display>(why: S, auth: &str) -> String {
+    format!("{{\"ok\":false,\"auth\":\"{}\",\"why\":\"{}\"}}", json_esc(auth), json_esc(&why.to_string()))
+}
 // ── HTTP ────────────────────────────────────────────────
 pub struct Req {
     pub method: String,
     pub path: String,
     pub query: Vec<(String, String)>,
+    pub headers: Vec<(String, String)>, // 名字小写；Cookie 在这里找
     pub body: Vec<u8>,
 }
 fn url_decode(s: &str) -> String {
@@ -329,10 +394,20 @@ pub fn parse_req(buf: &[u8]) -> Option<Req> {
         Some(i) => (target[..i].to_string(), parse_query(&target[i + 1..])),
         None => (target, Vec::new()),
     };
+    let mut headers = Vec::new();
+    for line in lines {
+        let l = trim_cr(line);
+        if let Some(i) = l.iter().position(|b| *b == b':') {
+            let name = String::from_utf8_lossy(&l[..i]).trim().to_lowercase();
+            let val = String::from_utf8_lossy(&l[i + 1..]).trim().to_string();
+            headers.push((name, val));
+        }
+    }
     Some(Req {
         method,
         path,
         query,
+        headers,
         body,
     })
 }
@@ -914,6 +989,9 @@ fn current_cfg(cfg: &Cfg, config_path: &str) -> Cfg {
     }
 }
 pub fn route(req: &Req, cfg: &Cfg, config_path: &str) -> Out {
+    route_with(req, cfg, config_path, None)
+}
+pub fn route_with(req: &Req, cfg: &Cfg, config_path: &str, auth: Option<&AuthCtx>) -> Out {
     let cfg = &current_cfg(cfg, config_path);
     // 共享根在这里再算一次（canon_root），不信任配置里写的那一条：配置文件
     // 是人在终端里能改的东西。算不出合法根 = 一个请求都不服务。
@@ -921,29 +999,201 @@ pub fn route(req: &Req, cfg: &Cfg, config_path: &str) -> Out {
         Ok(p) => p,
         Err(e) => return respond(500, "application/json; charset=utf-8", err_json(&e).as_bytes(), &[]),
     };
+    let local = cfg.auth == "local";
+    let authed: Option<String> = if local {
+        auth.and_then(|a| authed_user(req, a))
+    } else {
+        Some("guest".to_string())
+    };
+    // 登录页相关接口是公开的；其余 API 在 local 模式下一律要求有效会话。
+    let is_public = matches!(
+        req.path.as_str(),
+        "/" | "/desktop.css" | "/desktop.js" | "/api/me" | "/api/pubkey" | "/api/login" | "/api/logout"
+    );
+    if local && !is_public && authed.is_none() {
+        return respond(
+            401,
+            "application/json; charset=utf-8",
+            err_json_auth("请先登录（账号或会话已失效）", "local").as_bytes(),
+            &[],
+        );
+    }
     match (req.method.as_str(), req.path.as_str()) {
         ("GET", "/") => respond(200, "text/html; charset=utf-8", INDEX.as_bytes(), &[]),
         ("GET", "/desktop.css") => respond(200, "text/css; charset=utf-8", CSS.as_bytes(), &[]),
         ("GET", "/desktop.js") => respond(200, "application/javascript; charset=utf-8", JS.as_bytes(), &[]),
-        ("GET", "/api/me") => respond(
-            200,
-            "application/json; charset=utf-8",
-            ok_json(&format!(
-                ",\"user\":\"guest\",\"auth\":\"none\",\"root\":\"{}\",\"wallpaper\":\"{}\"",
-                json_esc(&cfg.root),
-                json_esc(&cfg.wallpaper)
-            ))
-            .as_bytes(),
-            &[],
-        ),
-        // 认证占位：如实说没有。返回 401 + 实话，不返回"登录成功"。
-        ("POST", "/api/login") | ("POST", "/api/logout") => respond(
-            401,
-            "application/json; charset=utf-8",
-            err_json("这一版没有认证（auth = none）。同网段知道端口的人就能读写这个目录。")
+        ("GET", "/api/me") => {
+            if local {
+                if let Some(user) = &authed {
+                    return respond(
+                        200,
+                        "application/json; charset=utf-8",
+                        ok_json(&format!(
+                            ",\"user\":\"{}\",\"auth\":\"local\",\"root\":\"{}\",\"wallpaper\":\"{}\"",
+                            json_esc(user),
+                            json_esc(&cfg.root),
+                            json_esc(&cfg.wallpaper)
+                        ))
+                        .as_bytes(),
+                        &[],
+                    );
+                }
+                return respond(
+                    401,
+                    "application/json; charset=utf-8",
+                    err_json_auth("需要登录", "local").as_bytes(),
+                    &[],
+                );
+            }
+            respond(
+                200,
+                "application/json; charset=utf-8",
+                ok_json(&format!(
+                    ",\"user\":\"guest\",\"auth\":\"none\",\"root\":\"{}\",\"wallpaper\":\"{}\"",
+                    json_esc(&cfg.root),
+                    json_esc(&cfg.wallpaper)
+                ))
                 .as_bytes(),
-            &[],
-        ),
+                &[],
+            )
+        }
+        // 公钥（n, e，base64 大端）：登录页用它 RSA 加密账号与口令。
+        ("GET", "/api/pubkey") => {
+            if local {
+                if let Some(a) = auth {
+                    return respond(
+                        200,
+                        "application/json; charset=utf-8",
+                        ok_json(&format!(
+                            ",\"n\":\"{}\",\"e\":\"{}\"",
+                            a.key.n_b64(),
+                            a.key.e_b64()
+                        ))
+                        .as_bytes(),
+                        &[],
+                    );
+                }
+            }
+            respond(
+                404,
+                "application/json; charset=utf-8",
+                err_json("没有启用 RSA 登录（auth 不是 local）").as_bytes(),
+                &[],
+            )
+        }
+        ("POST", "/api/login") => {
+            if !local {
+                // 占位：如实说没有认证。返回 401 + 实话，不返回"登录成功"。
+                return respond(
+                    401,
+                    "application/json; charset=utf-8",
+                    err_json("这一版没有认证（auth = none）。同网段知道端口的人就能读写这个目录。")
+                        .as_bytes(),
+                    &[],
+                );
+            }
+            let Some(actx) = auth else {
+                return respond(
+                    401,
+                    "application/json; charset=utf-8",
+                    err_json_auth("认证未初始化", "local").as_bytes(),
+                    &[],
+                );
+            };
+            let fields = match parse_flat_json(&String::from_utf8_lossy(&req.body)) {
+                Ok(f) => f,
+                Err(e) => {
+                    return respond(400, "application/json; charset=utf-8", err_json(&e).as_bytes(), &[])
+                }
+            };
+            let dec = |b64: &str| -> Option<String> {
+                let raw = rsa::b64_decode(b64)?;
+                let pt = rsa::decrypt_pkcs1v15(&raw, &actx.key)?;
+                String::from_utf8(pt).ok()
+            };
+            let (Some(user), Some(pass)) = (dec(field(&fields, "u")), dec(field(&fields, "p"))) else {
+                return respond(
+                    401,
+                    "application/json; charset=utf-8",
+                    err_json_auth("账号或口令不对（解密失败）", "local").as_bytes(),
+                    &[],
+                );
+            };
+            let Some((_, hash)) = cfg.users.iter().find(|(n, _)| n == &user) else {
+                return respond(
+                    401,
+                    "application/json; charset=utf-8",
+                    err_json_auth("账号或口令不对", "local").as_bytes(),
+                    &[],
+                );
+            };
+            match crypt::verify(&pass, hash) {
+                Ok(true) => {}
+                Ok(false) => {
+                    return respond(
+                        401,
+                        "application/json; charset=utf-8",
+                        err_json_auth("账号或口令不对", "local").as_bytes(),
+                        &[],
+                    )
+                }
+                Err(e) => {
+                    return respond(
+                        401,
+                        "application/json; charset=utf-8",
+                        err_json_auth(format!("这个账号的口令哈希不能用：{e}"), "local").as_bytes(),
+                        &[],
+                    )
+                }
+            }
+            let tok = hex_bytes(&crypt::read_random(16));
+            if tok.len() != 32 {
+                return respond(
+                    500,
+                    "application/json; charset=utf-8",
+                    err_json("生成会话 token 失败（读不到随机源）").as_bytes(),
+                    &[],
+                );
+            }
+            if let Ok(mut m) = actx.sessions.lock() {
+                m.insert(tok.clone(), user.clone());
+            }
+            let extra = vec![format!(
+                "Set-Cookie: docs_token={tok}; HttpOnly; SameSite=Lax; Path=/; Max-Age=43200"
+            )];
+            respond(
+                200,
+                "application/json; charset=utf-8",
+                ok_json(&format!(
+                    ",\"user\":\"{}\",\"auth\":\"local\",\"root\":\"{}\",\"wallpaper\":\"{}\"",
+                    json_esc(&user),
+                    json_esc(&cfg.root),
+                    json_esc(&cfg.wallpaper)
+                ))
+                .as_bytes(),
+                &extra,
+            )
+        }
+        ("POST", "/api/logout") => {
+            if !local {
+                return respond(
+                    401,
+                    "application/json; charset=utf-8",
+                    err_json("这一版没有认证（auth = none）。同网段知道端口的人就能读写这个目录。")
+                        .as_bytes(),
+                    &[],
+                );
+            }
+            if let (Some(actx), Some(tok)) = (auth, cookie_token(req)) {
+                if let Ok(mut m) = actx.sessions.lock() {
+                    m.remove(&tok);
+                }
+            }
+            let extra = vec![
+                "Set-Cookie: docs_token=; HttpOnly; SameSite=Lax; Path=/; Max-Age=0".to_string(),
+            ];
+            respond(200, "application/json; charset=utf-8", ok_json("").as_bytes(), &extra)
+        }
         ("GET", "/api/ls") => {
             let rel = q(req, "d");
             respond(200, "application/json; charset=utf-8", list_json(&root, rel).as_bytes(), &[])
@@ -1282,7 +1532,7 @@ fn stream_file(s: &mut TcpStream, path: &Path, len: u64) -> std::io::Result<()> 
     }
     Ok(())
 }
-/// 起服务（前台、由 systemd 管）。监听 0.0.0.0：这一版没有认证，同网段能连。
+/// 起服务（前台、由 systemd 管）。监听 0.0.0.0；auth = local 时除登录页与登录接口外都要会话。
 pub fn serve(cfg: Cfg, config_path: &str) -> i32 {    match canon_root(&cfg.root) {
         Ok(r) => println!("[nasrs docs] 共享根 = {}", r.display()),
         Err(e) => {
@@ -1294,10 +1544,29 @@ pub fn serve(cfg: Cfg, config_path: &str) -> i32 {    match canon_root(&cfg.root
         eprintln!("[nasrs docs] 端口不合法（0 不是可监听端口）");
         return 2;
     }
-    if cfg.auth != "none" {
-        // 认证是占位。配置写了别的，不假装它生效：如实打印 + 按 none 跑。
-        eprintln!("[nasrs docs] 认证模式 {} 未实现，按 none（不认证）跑", cfg.auth);
-    }
+    let auth_ctx: Option<Arc<AuthCtx>> = match cfg.auth.as_str() {
+        "local" => {
+            if cfg.users.is_empty() {
+                eprintln!(
+                    "[nasrs docs] auth = local 但没有配置任何账号（配置里要有 user = 名字:$6$哈希 行）；\
+                     现在谁也登录不了。先在终端运行 `nasrs docs hash` 生成哈希。"
+                );
+            }
+            println!("[nasrs docs] 正在生成 RSA 密钥（2048 位，只在内存里，不落盘）…");
+            let ctx = Arc::new(AuthCtx::new());
+            println!(
+                "[nasrs docs] 认证 = local（自研账号密码：账号与口令经 RSA 加密后传输，已配置 {} 个账号）",
+                cfg.users.len()
+            );
+            Some(ctx)
+        }
+        "none" => None,
+        other => {
+            // 未知模式不假装生效：如实打印 + 按 none 跑。
+            eprintln!("[nasrs docs] 认证模式 {} 未实现，按 none（不认证）跑", other);
+            None
+        }
+    };
     let listener = match TcpListener::bind(("0.0.0.0", cfg.port)) {
         Ok(l) => l,
         Err(e) => {
@@ -1305,11 +1574,17 @@ pub fn serve(cfg: Cfg, config_path: &str) -> i32 {    match canon_root(&cfg.root
             return 1;
         }
     };
-    println!("[nasrs docs] 监听 0.0.0.0:{}（这一版没有认证）", cfg.port);
+    println!(
+        "[nasrs docs] 监听 0.0.0.0:{}（{}）",
+        cfg.port,
+        if auth_ctx.is_some() { "认证 = local" } else { "没有认证" }
+    );
+    write_runtime_info(cfg.port);
     for stream in listener.incoming() {
         let Ok(mut s) = stream else { continue };
         let cfg2 = cfg.clone();
         let cp = config_path.to_string();
+        let auth2 = auth_ctx.clone();
         std::thread::spawn(move || {
             let _ = s.set_read_timeout(Some(Duration::from_secs(10)));
             let _ = s.set_write_timeout(Some(Duration::from_secs(30)));
@@ -1342,7 +1617,7 @@ pub fn serve(cfg: Cfg, config_path: &str) -> i32 {    match canon_root(&cfg.root
                     // 写超时给下载放宽：733 GB 的文件要写很久，30 秒的写超时
                     // 会把一次正常的下载掐断。读超时不变（10 秒够读完请求）。
                     let _ = s.set_write_timeout(Some(Duration::from_secs(600)));
-                    let out = route(&req, &cfg2, &cp);
+                    let out = route_with(&req, &cfg2, &cp, auth2.as_deref());
                     match out {
                         Out::Full(b) => {
                             let _ = s.write_all(&b);
@@ -1384,6 +1659,10 @@ mod tests {
     /// 只看得到头，所以这里把头和 body 拼起来给断言用。
     fn route_text(req: &Req, cfg: &Cfg, path: &str) -> String {
         let out = route(req, cfg, path);
+        String::from_utf8_lossy(out.head_bytes()).to_string()
+    }
+    fn route_with_text(req: &Req, cfg: &Cfg, path: &str, auth: Option<&AuthCtx>) -> String {
+        let out = route_with(req, cfg, path, auth);
         String::from_utf8_lossy(out.head_bytes()).to_string()
     }
     #[test]
@@ -1642,7 +1921,7 @@ mod tests {
             wallpaper: "builtin:blue".into(),
             users: vec![],
         };
-        let req_me = Req { method: "GET".into(), path: "/api/me".into(), query: vec![], body: vec![] };
+        let req_me = Req { method: "GET".into(), path: "/api/me".into(), query: vec![], headers: vec![], body: vec![] };
         let s = route_text(&req_me, &snapshot, p);
         assert!(s.contains("builtin:blue"), "初始读到的应是配置里的值");
         // 把壁纸改成 dark（模拟 /api/wallpaper 落盘后的状态），不改快照
@@ -1675,6 +1954,7 @@ mod tests {
             method: "GET".into(),
             path: "/api/ls".into(),
             query: vec![("d".into(), "..".into())],
+            headers: vec![],
             body: vec![],
         };
         let out = route(&req, &cfg, CONFIG_PATH);
@@ -1686,14 +1966,14 @@ mod tests {
         let cfg = Cfg { root: "/mnt/vol1".into(), port: 8097, auth: "none".into(),
                         wallpaper: "builtin:blue".into(), users: vec![] };
         if canon_root("/mnt/vol1").is_err() { return; }
-        let req = Req { method: "POST".into(), path: "/api/login".into(), query: vec![], body: vec![] };
+        let req = Req { method: "POST".into(), path: "/api/login".into(), query: vec![], headers: vec![], body: vec![] };
         let out = route(&req, &cfg, CONFIG_PATH);
         // 401，不是"登录成功"
         assert!(out.head_bytes().starts_with(b"HTTP/1.1 401"));
         let s = String::from_utf8_lossy(out.head_bytes()).to_string();
         assert!(s.contains("没有认证"), "占位必须说清没有认证: {s}");
         // /api/me 的 auth 是 none（前端据此直接显示桌面，不显示登录页）
-        let req2 = Req { method: "GET".into(), path: "/api/me".into(), query: vec![], body: vec![] };
+        let req2 = Req { method: "GET".into(), path: "/api/me".into(), query: vec![], headers: vec![], body: vec![] };
         let s2 = route_text(&req2, &cfg, CONFIG_PATH);
         assert!(s2.contains("\"auth\":\"none\""));
     }
@@ -1704,6 +1984,7 @@ mod tests {
         if canon_root("/mnt/vol1").is_err() { return; }
         let req = Req { method: "POST".into(), path: "/api/put".into(),
                         query: vec![("d".into(), "".into()), ("name".into(), "x.bin".into())],
+                        headers: vec![],
                         body: vec![0u8; MAX_UPLOAD + 1] };
         let out = route(&req, &cfg, CONFIG_PATH);
         assert!(out.head_bytes().starts_with(b"HTTP/1.1 413"));
@@ -1824,6 +2105,7 @@ mod tests {
                         auth: "none".into(), wallpaper: "builtin:blue".into(), users: vec![] };
         let body = format!("{{\"d\":\"\",\"n\":\"{}\",\"t\":\"目标\"}}", "源.txt");
         let req = Req { method: "POST".into(), path: "/api/copy".into(), query: vec![],
+                        headers: vec![],
                         body: body.into_bytes() };
         let s = route_text(&req, &cfg, CONFIG_PATH);
         assert!(s.contains("\"ok\":true"), "复制要成功: {s}");
@@ -1832,6 +2114,7 @@ mod tests {
         // 复制到同一个目录：自动换名，不覆盖
         let body2 = format!("{{\"d\":\"\",\"n\":\"{}\",\"t\":\"\"}}", "源.txt");
         let req2 = Req { method: "POST".into(), path: "/api/copy".into(), query: vec![],
+                         headers: vec![],
                          body: body2.into_bytes() };
         let s2 = route_text(&req2, &cfg, CONFIG_PATH);
         assert!(s2.contains("\"ok\":true"), "复制要成功: {s2}");
@@ -1854,6 +2137,7 @@ mod tests {
                         auth: "none".into(), wallpaper: "builtin:blue".into(), users: vec![] };
         let body = "{\"d\":\"\",\"n\":\"源.txt\",\"t\":\"目标\"}";
         let req = Req { method: "POST".into(), path: "/api/move".into(), query: vec![],
+                        headers: vec![],
                         body: body.as_bytes().to_vec() };
         let s = route_text(&req, &cfg, CONFIG_PATH);
         assert!(s.contains("\"ok\":true"), "移动要成功: {s}");
@@ -1864,6 +2148,7 @@ mod tests {
         std::fs::write(real.join("目标/源2.txt"), "y").unwrap();
         let body2 = "{\"d\":\"\",\"n\":\"源2.txt\",\"t\":\"目标\"}";
         let req2 = Req { method: "POST".into(), path: "/api/move".into(), query: vec![],
+                         headers: vec![],
                          body: body2.as_bytes().to_vec() };
         let s2 = route_text(&req2, &cfg, CONFIG_PATH);
         assert!(s2.contains("409"), "重名要拒: {s2}");
@@ -1883,15 +2168,96 @@ mod tests {
         // 目标目录跑到根外面
         let body = "{\"d\":\"\",\"n\":\"x.txt\",\"t\":\"../../etc\"}";
         let req = Req { method: "POST".into(), path: "/api/copy".into(), query: vec![],
+                        headers: vec![],
                         body: body.as_bytes().to_vec() };
         let s = route_text(&req, &cfg, CONFIG_PATH);
         assert!(!s.contains("\"ok\":true"), "越界必须拒: {s}");
         // 名字里带斜杠
         let body2 = "{\"d\":\"\",\"n\":\"a/b\",\"t\":\"\"}";
         let req2 = Req { method: "POST".into(), path: "/api/copy".into(), query: vec![],
+                         headers: vec![],
                          body: body2.as_bytes().to_vec() };
         let s2 = route_text(&req2, &cfg, CONFIG_PATH);
         assert!(!s2.contains("\"ok\":true"), "名字带斜杠必须拒: {s2}");
         let _ = std::fs::remove_dir_all(&real);
+    }
+    /// auth = local（自研账密 + RSA 加密账号口令 + 会话 cookie）整条链路。
+    #[test]
+    fn runtime_info_text_is_parseable() {
+        let t = runtime_info_text(18097, 1234);
+        assert_eq!(t, "port=18097\npid=1234\n");
+    }
+    #[test]
+    fn local_auth_rsa_login_and_gate() {
+        if canon_root("/mnt/vol1").is_err() {
+            return;
+        }
+        let cfg = Cfg {
+            root: "/mnt/vol1".into(),
+            port: 8097,
+            auth: "local".into(),
+            wallpaper: "builtin:blue".into(),
+            users: vec![("cody".into(), crypt::hash_password("hunter2 你好"))],
+        };
+        let ctx = AuthCtx::new();
+        let enc = |s: &str| -> String {
+            let ct = rsa::encrypt_pkcs1v15(s.as_bytes(), &ctx.key.n, &ctx.key.e).unwrap();
+            rsa::b64_encode(&ct)
+        };
+        let nopath = "/nonexistent/nasrs-auth-test.conf";
+        // 未登录：/api/ls 必须 401；/api/me 401 且带 auth=local
+        let req_ls = Req { method: "GET".into(), path: "/api/ls".into(), query: vec![],
+                           headers: vec![], body: vec![] };
+        let out = route_with(&req_ls, &cfg, nopath, Some(&ctx));
+        assert!(out.head_bytes().starts_with(b"HTTP/1.1 401"), "未登录不能读目录");
+        let req_me = Req { method: "GET".into(), path: "/api/me".into(), query: vec![],
+                           headers: vec![], body: vec![] };
+        let s = route_with_text(&req_me, &cfg, nopath, Some(&ctx));
+        assert!(s.contains("HTTP/1.1 401") && s.contains("\"auth\":\"local\""), "{s}");
+        assert!(route_with_text(&req_ls, &cfg, nopath, None).contains("HTTP/1.1 401"),
+                "local 模式没有 AuthCtx 时也必须拒");
+        // 公钥下发
+        let req_pk = Req { method: "GET".into(), path: "/api/pubkey".into(), query: vec![],
+                           headers: vec![], body: vec![] };
+        let pk = route_with_text(&req_pk, &cfg, nopath, Some(&ctx));
+        assert!(pk.contains("\"ok\":true") && pk.contains("\"n\":\"") && pk.contains("\"e\":\""), "{pk}");
+        // 口令错 -> 401
+        let body_bad = format!("{{\"u\":\"{}\",\"p\":\"{}\"}}", enc("cody"), enc("wrong"));
+        let req_bad = Req { method: "POST".into(), path: "/api/login".into(), query: vec![],
+                            headers: vec![], body: body_bad.into_bytes() };
+        assert!(route_with(&req_bad, &cfg, nopath, Some(&ctx)).head_bytes().starts_with(b"HTTP/1.1 401"));
+        // 明文口令（未加密）不能被当成合法密文
+        let body_plain = "{\"u\":\"cody\",\"p\":\"hunter2 你好\"}";
+        let req_plain = Req { method: "POST".into(), path: "/api/login".into(), query: vec![],
+                              headers: vec![], body: body_plain.as_bytes().to_vec() };
+        assert!(route_with(&req_plain, &cfg, nopath, Some(&ctx)).head_bytes().starts_with(b"HTTP/1.1 401"));
+        // 正确口令 -> 200 + Set-Cookie
+        let body_ok = format!("{{\"u\":\"{}\",\"p\":\"{}\"}}", enc("cody"), enc("hunter2 你好"));
+        let req_ok = Req { method: "POST".into(), path: "/api/login".into(), query: vec![],
+                           headers: vec![], body: body_ok.into_bytes() };
+        let ok = route_with(&req_ok, &cfg, nopath, Some(&ctx));
+        let head = String::from_utf8_lossy(ok.head_bytes()).to_string();
+        assert!(head.starts_with("HTTP/1.1 200"), "登录应成功: {head}");
+        assert!(head.contains("Set-Cookie: docs_token="), "要发会话 cookie: {head}");
+        assert!(head.contains("HttpOnly"), "cookie 要 HttpOnly: {head}");
+        let tok = head.split("docs_token=").nth(1).unwrap().split(';').next().unwrap().to_string();
+        assert_eq!(tok.len(), 32, "token 应是 16 字节 hex");
+        // 带 cookie：/api/ls 放行、/api/me 给用户名
+        let cookie = format!("docs_token={tok}");
+        let req_ls2 = Req { method: "GET".into(), path: "/api/ls".into(), query: vec![],
+                            headers: vec![("cookie".into(), cookie.clone())], body: vec![] };
+        let s2 = route_with_text(&req_ls2, &cfg, nopath, Some(&ctx));
+        assert!(s2.contains("HTTP/1.1 200"), "{s2}");
+        let req_me2 = Req { method: "GET".into(), path: "/api/me".into(), query: vec![],
+                            headers: vec![("cookie".into(), cookie.clone())], body: vec![] };
+        let s3 = route_with_text(&req_me2, &cfg, nopath, Some(&ctx));
+        assert!(s3.contains("\"user\":\"cody\"") && s3.contains("\"auth\":\"local\""), "{s3}");
+        // 注销后 cookie 失效
+        let req_lo = Req { method: "POST".into(), path: "/api/logout".into(), query: vec![],
+                           headers: vec![("cookie".into(), cookie.clone())], body: vec![] };
+        let s4 = route_with_text(&req_lo, &cfg, nopath, Some(&ctx));
+        assert!(s4.contains("Max-Age=0"), "{s4}");
+        let s5 = route_with_text(&req_ls2, &cfg, nopath, Some(&ctx));
+        assert!(s5.contains("HTTP/1.1 401"), "注销后应 401: {s5}");
     }
 }

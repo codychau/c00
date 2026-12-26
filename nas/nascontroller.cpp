@@ -1471,6 +1471,7 @@ QVector<NasController::Step> NasController::planFirewallOpen(int port,
 // 网页文档服务：共享根与端口先过 Nas:: 那两条判据（判据在页面里也被用一次， 这里再挡一次 —— 页面被改、被绕过时，计划本身不该生成一条会写坏配置的链）。
 QVector<NasController::Step>
 NasController::planDocsInstall(const QString &root, int port, const QString &auth,
+                               const QVector<QPair<QString, QString>> &users,
                                int systemdVersion, const Nas::FirewallEnv &fw) const
 {
     QVector<Step> steps;
@@ -1494,10 +1495,10 @@ NasController::planDocsInstall(const QString &root, int port, const QString &aut
     Step cfg;
     cfg.program = privProgram(privPrefix(), "tee");
     cfg.args = privArgs(privPrefix(), "tee", { QString::fromUtf8(Nas::kDocsConfigPath) });
-    cfg.stdinLines = QStringList{ Nas::docsConfigText(root, port, auth, "builtin:blue").trimmed() };
-    cfg.describe = QString::fromUtf8("写配置 %1（共享根 %2，端口 %3，认证 %4）")
+    cfg.stdinLines = QStringList{ Nas::docsConfigText(root, port, auth, "builtin:blue", users).trimmed() };
+    cfg.describe = QString::fromUtf8("写配置 %1（共享根 %2，端口 %3，认证 %4，账号 %5 个）")
                        .arg(QString::fromUtf8(Nas::kDocsConfigPath), root)
-                       .arg(port).arg(auth);
+                       .arg(port).arg(auth).arg(users.size());
     cfg.destructive = false;
     steps.append(cfg);
     Step mod;

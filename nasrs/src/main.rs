@@ -29,9 +29,11 @@ nasrs docs —— 网页版文档管理（一个仿 Windows 桌面的共享目�
 配置（key = value 一行一条）：
   root = /mnt/mfs        共享根。**必须是 /mnt 下的目录**（/mnt 本身不行）
   port = 8097            监听端口
-  auth = none            认证。当前只有 none（不认证）实现了
+  auth = local           认证：local = 本工具自研账密（账号与口令经 RSA 加密传输，
+                         明文口令不过 HTTP；登录成功发 HttpOnly 会话 cookie）。
+                         none 是老配置留下的写法，谁连上端口都能读写，界面已不再提供这一档。
   wallpaper = builtin:blue   壁纸：builtin:* 是内置渐变，f:<相对路径> 是共享里的图片
-  user = 名字:$6$哈希     给真认证留着（当前没人读它）
+  user = 名字:$6$哈希     auth = local 的账号（可多行）。哈希用 `nasrs docs hash` 生成（从 stdin 读口令）
 网页：http://这台机器:端口 —— 桌面、任务栏、`文档管理` 图标、窗口（JS/CSS）。
 \n";
 fn cmd_docs(args: &[String]) -> i32 {
@@ -47,7 +49,15 @@ fn cmd_docs(args: &[String]) -> i32 {
                 Ok(c) => {
                     println!("配置：{cfg_path}");
                     println!("  port = {}", c.port);
-                    println!("  auth = {}（只有 none 实现了）", c.auth);
+                    println!("  auth = {}（{}）", c.auth, match c.auth.as_str() {
+                        "none" => "不认证",
+                        "local" => "自研账号密码（RSA 保护传输）",
+                        _ => "未实现，服务会按 none 跑",
+                    });
+                    if c.auth == "local" {
+                        let names: Vec<&str> = c.users.iter().map(|(n, _)| n.as_str()).collect();
+                        println!("  账号 = {}（{} 个）", if names.is_empty() { "（无）".to_string() } else { names.join("、") }, c.users.len());
+                    }
                     println!("  wallpaper = {}", c.wallpaper);
                     match webdocs::canon_root(&c.root) {
                         Ok(p) => println!("  root = {}（合法：/mnt 下的真目录）", p.display()),

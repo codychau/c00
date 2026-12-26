@@ -1646,9 +1646,9 @@ void NasPage::onAllFinished(bool success)
             QString note;
             if (kind == RunKind::DocsInstall)
                 note = QString("共享根 %1，端口 %2。本机地址 http://127.0.0.1:%2，"
-                               "局域网里换成 本机IP:%2。\n这一版没有认证：同网段知道端口的人"
-                               "就能读写这个目录。上传落盘的文件属主是 root。")
-                       .arg(m_pendingDocsRoot).arg(m_pendingDocsPort);
+                               "局域网里换成 本机IP:%2。\n自研账密已启用（auth = local，账号 %3）：不"
+                               "登录只能看到登录页。上传落盘的文件属主是 root。")
+                       .arg(m_pendingDocsRoot).arg(m_pendingDocsPort).arg(m_docsUser->text().trimmed());
             else if (kind == RunKind::DocsStop)
                 note = "服务已停。单元与配置留着，重开不用重装；开机自启仍然开着，重启会"
                        "自己起来。要连自启一起关掉，点「拆除」。";
@@ -2725,21 +2725,33 @@ QWidget *NasPage::buildExtensionsTab()
     m_docsPort = new QSpinBox();
     m_docsPort->setRange(1024, 65535);
     m_docsPort->setValue(Nas::kDocsDefaultPort);
-    m_docsPort->setToolTip("1024–65535。这一版没有认证，端口只在内网里暴露。");
+    m_docsPort->setToolTip("1024–65535。内网里暴露的网页端口。");
     dRow->addWidget(m_docsPort);
     docsv->addLayout(dRow);
-    m_docsAuthNone = new QRadioButton("暂时不认证（占位）");
-    m_docsAuthNone->setChecked(true);
+    // 「不认证」这一档已经删掉：没有账号密码的共享目录等于同网段谁都能读写，
+    // 这一页只提供自研账密（local）。跟随系统账密仍然未实现，所以是灰的。
+    m_docsAuthLocal = new QRadioButton("本工具自研账密（账号与口令经 RSA 加密传输）");
+    m_docsAuthLocal->setChecked(true);
+    m_docsAuthLocal->setToolTip("账号存在服务端配置里（口令只存 SHA-512 crypt 哈希）；"
+                                "登录时浏览器用服务端公钥把账号与口令做 RSA 加密后再 POST，"
+                                "明文 HTTP 上抓不到明文口令。");
     m_docsAuthSystem = new QRadioButton("跟随系统账密（验 /etc/shadow 里的 SHA-512 crypt）");
     m_docsAuthSystem->setEnabled(false);
     m_docsAuthSystem->setToolTip("未实现。算法在 nasrs 里已经对着 openssl 验过，"
                                  "登录链路还没接。这一项点了不会生效，所以是灰的。");
-    m_docsAuthLocal = new QRadioButton("本工具自研账密（nasrs 自己保存哈希）");
-    m_docsAuthLocal->setEnabled(false);
-    m_docsAuthLocal->setToolTip("未实现。同上。");
-    docsv->addWidget(m_docsAuthNone);
-    docsv->addWidget(m_docsAuthSystem);
     docsv->addWidget(m_docsAuthLocal);
+    docsv->addWidget(m_docsAuthSystem);
+    auto *dAuthRow = new QHBoxLayout();
+    dAuthRow->addWidget(new QLabel("账号"));
+    m_docsUser = new QLineEdit();
+    m_docsUser->setPlaceholderText("登录用户名（必填，不能有冒号）");
+    dAuthRow->addWidget(m_docsUser, 1);
+    dAuthRow->addWidget(new QLabel("口令"));
+    m_docsPass = new QLineEdit();
+    m_docsPass->setEchoMode(QLineEdit::Password);
+    m_docsPass->setPlaceholderText("登录口令（不落盘，只存哈希）");
+    dAuthRow->addWidget(m_docsPass, 1);
+    docsv->addLayout(dAuthRow);
     m_docsAuthNote = new QLabel();
     m_docsAuthNote->setWordWrap(true);
     m_docsAuthNote->setTextFormat(Qt::RichText);
@@ -3358,13 +3370,22 @@ void NasPage::refreshDocsStatus()
                                                   "这一份是从 %4 读出来的，不是从界面填的值推的。")
                                               .arg(real).arg(pr)
                                               .arg(au).arg(QString::fromUtf8(Nas::kDocsConfigPath)));
-                    m_docsAuthNote->setText(au == QLatin1String("none")
-                        ? QString("<b>这一版没有认证（auth = none）。</b>同网段里知道这个端口的人"
-                                  "就能读写共享目录。<br>「跟随系统账密」用的 SHA-512 crypt 已对着 "
-                                  "openssl 逐字符验过（nasrs 的 cargo test），登录链路还没接，"
-                                  "所以那两项是灰的。")
-                        : QString("配置写的认证模式是 %1。<b>本服务只实现 none（不认证）</b>，"
-                                  "服务起时会如实打印「未实现，按 none 跑」。").arg(au));
+                    if (au == QLatin1String("none")) {
+                        m_docsAuthNote->setText(
+                            "<b>当前配置是旧的不认证模式（auth = none）。</b>同网段里知道这个端口的人"
+                            "就能读写共享目录。<br>这一页已经没有「不认证」这一档：重新安装一次就会"
+                            "换成自研账密（账号与口令经 RSA 加密传输）。");
+                    } else if (au == QLatin1String("local")) {
+                        m_docsAuthNote->setText(
+                            "<b>当前配置是自研账密（auth = local）。</b>未登录只能看到登录页；"
+                            "账号与口令经 RSA 加密后传输，配置里只存 SHA-512 crypt 哈希。"
+                            "要加/改账号：重新安装并填新账号口令。");
+                    } else {
+                        m_docsAuthNote->setText(
+                            QString("配置写的认证模式是 %1。<b>本服务只实现 local</b>，"
+                                    "其余值服务起时会如实打印「未实现，按 none 跑」，"
+                                    "等于没有认证 —— 重新安装一次把它改回 local。").arg(au));
+                    }
                 } else {
                     const QString root = m_docsRoot->currentData().toString();
                     m_docsStatus->setText(QString("这一格现在填的：共享根 %1，端口 %2。配置文件 %3 是 "
@@ -3373,9 +3394,8 @@ void NasPage::refreshDocsStatus()
                                               .arg(root).arg(m_docsPort->value())
                                               .arg(QString::fromUtf8(Nas::kDocsConfigPath)));
                     m_docsAuthNote->setText(
-                        "<b>这一版没有认证（后端只实现 auth = none）。</b>同网段里知道这个端口的人"
-                        "就能读写共享目录。<br>「跟随系统账密」用的 SHA-512 crypt 已对着 openssl "
-                        "逐字符验过（nasrs 的 cargo test 全过），登录链路还没接，所以那两项是灰的。");
+                        "<b>这一页只有自研账密（auth = local）</b>：账号与口令经 RSA 加密传输，"
+                        "配置里只存 SHA-512 crypt 哈希。「跟随系统账密」还没接，是灰的。");
                 }
             });
     // 一次 show 拿齐三个属性。
@@ -3450,6 +3470,30 @@ void NasPage::readFirewallEnv()
                         "运行时根本不拦，加与不加一样。所以这一格选的是上面那套。");
     m_docsFw->setText(text);
 }
+// 用引擎把口令算成 $6$ SHA-512 crypt 哈希。口令走子进程的 stdin（不进命令行参数，
+// 进程表里看不到）；输出拿去写配置，配置里不存明文。
+static QString docsHashPassword(const QString &password, QString *err)
+{
+    const QString bin = NasController::nasrsBinaryPath();
+    if (bin.isEmpty()) { *err = "找不到 nasrs 引擎"; return QString(); }
+    QProcess p;
+    p.start(bin, { "docs", "hash" });
+    if (!p.waitForStarted(5000)) { *err = "nasrs docs hash 起不来"; return QString(); }
+    p.write(password.toUtf8());
+    p.closeWriteChannel();
+    if (!p.waitForFinished(15000)) { p.kill(); *err = "nasrs docs hash 超时"; return QString(); }
+    if (p.exitStatus() != QProcess::NormalExit || p.exitCode() != 0) {
+        *err = QString::fromUtf8(p.readAllStandardError()).trimmed();
+        if (err->isEmpty()) *err = "nasrs docs hash 退出码非 0";
+        return QString();
+    }
+    const QString h = QString::fromUtf8(p.readAllStandardOutput()).trimmed();
+    if (!h.startsWith(QStringLiteral("$6$"))) {
+        *err = "nasrs docs hash 没有给出 $6$ 哈希：" + h;
+        return QString();
+    }
+    return h;
+}
 void NasPage::onDocsInstallClicked()
 {
     const QString root = m_docsRoot->currentData().toString();
@@ -3463,15 +3507,30 @@ void NasPage::onDocsInstallClicked()
                   "这一格不能凭空起服务 —— 先把引擎装上。", true);
         return;
     }
-    const QString auth = "none";
+    // 这一页只有自研账密：账号与口令是必填项，安装出来的配置永远是 auth = local。
+    const QString auth = QStringLiteral("local");
+    const QString user = m_docsUser->text().trimmed();
+    const QString pass = m_docsPass->text();
+    if (user.isEmpty()) { setStatus("账号不能为空。", true); return; }
+    if (user.contains(':') || user.contains('\n') || user.contains('\r')) {
+        setStatus("账号里不能有冒号或换行（配置一行一条、按第一个冒号切）。", true);
+        return;
+    }
+    if (pass.isEmpty()) { setStatus("口令不能为空。", true); return; }
+    QString herr;
+    const QString hash = docsHashPassword(pass, &herr);
+    if (hash.isEmpty()) { setStatus("口令哈希失败：" + herr, true); return; }
+    const QVector<QPair<QString, QString>> users{ qMakePair(user, hash) };
     const QVector<NasController::Step> steps =
-        m_ctl.planDocsInstall(root, port, auth, m_docsSystemdVersion, m_fwEnv);
+        m_ctl.planDocsInstall(root, port, auth, users, m_docsSystemdVersion, m_fwEnv);
     if (steps.isEmpty()) {
         setStatus("计划没生成（引擎找不到，或共享根/端口不合法），已中止。", true);
         return;
     }
-    const auto go = confirmSteps(steps, "安装并启动网页文档服务（这一版没有认证）");
+    const auto go = confirmSteps(steps, QString::fromUtf8(
+        "安装并启动网页文档服务（自研账号密码，RSA 加密传输）"));
     if (go.isEmpty()) return;
+    m_docsPass->clear();
     m_pendingDocsRoot = root;
     m_pendingDocsPort = port;
     m_pendingRun = RunKind::DocsInstall;
@@ -3536,8 +3595,8 @@ void NasPage::onJellyfinFirewallClicked()
 void NasPage::onDocsOpenClicked()
 {
     const QString url = QString("http://127.0.0.1:%1").arg(m_docsPort->value());
-    openLocalUrl(url, QString::fromUtf8("这一版没有认证。端口是这一格填的值；"
-                                        "局域网里换成 本机IP:同样的端口。"));
+    openLocalUrl(url, QString::fromUtf8("端口是这一格填的值；局域网里换成 本机IP:同样的端口。"
+                                        "如果配置的是自研账密，页面会先让你登录。"));
 }
 // jellyfin 能不能读建库要填的那个目录。以 jellyfin 自己的身份问内核， 不是从权限模式推。
 void NasPage::onJellyfinCheckClicked()
